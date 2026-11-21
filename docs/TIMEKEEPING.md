@@ -93,8 +93,10 @@ daylight-saving rules are unchanged.
 - last successful synchronization epoch;
 - clock validity and source;
 - PMIC RTC availability; and
-- whether the latest synchronized time was persisted to the RTC.
+- whether the latest synchronized time was persisted to the RTC, or to
+  userdata on a board without one.
 
 The runtime status file is under `/run` and intentionally disappears on reboot,
 so a new boot never claims an NTP synchronization that happened in an earlier
-session.
+session. A board without an RTC is the exception: `timed` restores the last
+valid epoch it saved in userdata and reports the clock source as `persisted`.
