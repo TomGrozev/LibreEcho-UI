@@ -16,6 +16,7 @@
 
 #include "adapter.h"
 #include "event_sound.h"
+#include "audio_profile.h"
 #include "log.h"
 #include "owner_eq.h"
 #include "sleep_generator.h"
@@ -220,6 +221,8 @@ static volatile sig_atomic_t g_stop;
 static volatile sig_atomic_t g_sleep_stop;
 /* Raised by SIGTERM in a sample child: finish on a faded chunk and exit. */
 static volatile sig_atomic_t g_sample_stop;
+
+static struct le_audio_profile audio_profile;
 
 struct audio_control {
     int found;
@@ -1351,9 +1354,10 @@ static void audio_init(struct audio_hw *audio, int card)
     (void)snprintf(audio->system_audio_bus, sizeof(audio->system_audio_bus),
                    "%s", LE_SYSTEM_AUDIO_BUS);
     (void)snprintf(audio->ctl_path, sizeof(audio->ctl_path),
-                   "/dev/snd/controlC%d", card);
+                   "/dev/snd/controlC%d", audio_profile.playback_card);
     (void)snprintf(audio->pcm_path, sizeof(audio->pcm_path),
-                   "/dev/snd/pcmC%dD23p", card);
+                   "/dev/snd/pcmC%dD%dp", audio_profile.playback_card,
+                   audio_profile.playback_device);
 
     audio->ctl_fd = open(audio->ctl_path, O_RDWR | O_CLOEXEC);
     if (audio->ctl_fd < 0)
@@ -3594,7 +3598,9 @@ int main(int argc, char **argv)
 {
     const char *socket_path = LE_DEFAULT_SOCKET;
     const char *system_bus = LE_SYSTEM_AUDIO_BUS;
+    const char *profile_path = NULL;
     int card = 0;
+    int card_set = 0;
     int foreground = 0;
     int listen_fd;
     int i;
@@ -3618,6 +3624,9 @@ int main(int argc, char **argv)
                 return EXIT_FAILURE;
             }
             card = (int)parsed;
+            card_set = 1;
+        } else if (!strcmp(argv[i], "--profile") && i + 1 < argc) {
+            profile_path = argv[++i];
         } else if (!strcmp(argv[i], "--system-bus") && i + 1 < argc) {
             system_bus = argv[++i];
         } else if (!strcmp(argv[i], "--foreground")) {
@@ -3631,6 +3640,15 @@ int main(int argc, char **argv)
         }
     }
     (void)foreground; /* daemonization is intentionally not implicit */
+    le_audio_profile_defaults(&audio_profile);
+    if (profile_path
+            ? le_audio_profile_read(profile_path, &audio_profile) < 0
+            : le_audio_profile_load(&audio_profile) < 0) {
+        le_log_warn("audiod: audio profile invalid; using MT8163 layout");
+        le_audio_profile_defaults(&audio_profile);
+    }
+    if (!card_set)
+        card = audio_profile.playback_card;
     le_log_info("audiod: starting (socket=%s, card=%d)", socket_path, card);
 
     memset(&action, 0, sizeof(action));
