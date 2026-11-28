@@ -122,6 +122,17 @@ long long le_service_monotonic_ms(void)
     return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
+void le_service_group_signal(pid_t pgid, int sig)
+{
+    if (pgid <= 0)
+        return;
+    /* A negative pid addresses the process group whose id is its absolute
+       value. The plain signal that follows covers a group that was never
+       created (kill(-pgid) would then have no target). */
+    (void)kill(-pgid, sig);
+    (void)kill(pgid, sig);
+}
+
 void le_service_group_terminate(pid_t pgid)
 {
     struct timespec tick = { 0, 100000000L };   /* 100 ms */
@@ -129,16 +140,11 @@ void le_service_group_terminate(pid_t pgid)
 
     if (pgid <= 0)
         return;
-    /* A negative pid addresses the process group whose id is its absolute
-       value. The plain signal that follows covers a group that was never
-       created (kill(-pgid) would then have no target). */
-    (void)kill(-pgid, SIGTERM);
-    (void)kill(pgid, SIGTERM);
+    le_service_group_signal(pgid, SIGTERM);
     for (polls = 0; polls < 10 && le_service_group_is_live(pgid); ++polls)
         (void)nanosleep(&tick, NULL);
     if (le_service_group_is_live(pgid)) {
-        (void)kill(-pgid, SIGKILL);
-        (void)kill(pgid, SIGKILL);
+        le_service_group_signal(pgid, SIGKILL);
         for (polls = 0; polls < 10 && le_service_group_is_live(pgid); ++polls)
             (void)nanosleep(&tick, NULL);
     }

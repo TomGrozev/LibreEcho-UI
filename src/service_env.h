@@ -46,9 +46,17 @@ long long le_service_monotonic_ms(void);
  * terminated: SIGTERM, a grace period for the group to have no runnable member,
  * then SIGKILL what is left. The leader is not reaped here because the caller
  * owns that waitpid; a leader that has finished reads as dead already (see
- * le_service_group_is_live).
+ * le_service_group_is_live). This waits up to about two seconds, so it is for
+ * a worker process (le_service_command_timeout); an event loop such as the web
+ * daemon's must step through le_service_group_signal instead.
  */
 void le_service_group_terminate(pid_t pgid);
+
+/*
+ * Send `sig` to the process group led by `pgid`, and to `pgid` itself in case
+ * the group was never created. Never waits.
+ */
+void le_service_group_signal(pid_t pgid, int sig);
 
 /*
  * The same command, for a caller that can be asked to stop while the child is

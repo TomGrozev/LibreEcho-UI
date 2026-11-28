@@ -484,6 +484,10 @@ static int valid_pipeline_token(const char *value)
    spends up to two seconds there (SIGTERM grace, then SIGKILL); the tick must
    not get there first or a rollback could start while a script is alive. */
 #define LE_VOICE_PIPELINE_RESTART_ESCALATE_MS 3000
+/* Grace between the tick's SIGTERM and its SIGKILL. The tick never waits for
+   the group: it signals, returns, and checks again on a later tick, so the web
+   daemon's event loop is not held while a wedged worker dies. */
+#define LE_VOICE_PIPELINE_RESTART_KILL_GRACE_MS 1000
 static pid_t voice_pipeline_restart_pid = -1;
 static int voice_pipeline_restart_result = LE_OK;
 /* Snapshot only voice-owned state. Restoring a whole api_context would lose
@@ -500,6 +504,8 @@ static int voice_pipeline_rollback_failed;
 static int voice_pipeline_restart_timed_out;
 static long long voice_pipeline_restart_deadline_ms;
 static long long voice_pipeline_restart_escalate_ms;
+/* 0 until the tick escalates, 1 once SIGTERM was sent, 2 once SIGKILL was. */
+static int voice_pipeline_restart_kill_stage;
 static int voice_pipeline_restart(const char *mode);
 static int esphome_satellite_ready(void);
 static void voice_transition_capture(struct api_context *c)
@@ -559,12 +565,22 @@ static int voice_pipeline_restart_advance(int allow_rollback)
             /* The child enforces the same deadline on its own script group,
                so it normally exits just after it. Escalating is the backstop
                for a child wedged outside a service command; give it the grace
-               it needs to stop that script group first. */
+               it needs to stop that script group first. One step per tick:
+               SIGTERM, then SIGKILL a grace later if it is still there. The
+               waitpid above reaps it on a later tick or request. */
             if (allow_rollback && voice_pipeline_restart_escalate_ms &&
                 now >= voice_pipeline_restart_escalate_ms) {
                 voice_pipeline_restart_timed_out = 1;
-                le_service_group_terminate(voice_pipeline_restart_pid);
-                voice_pipeline_restart_escalate_ms = 0;
+                if (!voice_pipeline_restart_kill_stage) {
+                    le_service_group_signal(voice_pipeline_restart_pid, SIGTERM);
+                    voice_pipeline_restart_kill_stage = 1;
+                    voice_pipeline_restart_escalate_ms =
+                        now + LE_VOICE_PIPELINE_RESTART_KILL_GRACE_MS;
+                } else {
+                    le_service_group_signal(voice_pipeline_restart_pid, SIGKILL);
+                    voice_pipeline_restart_kill_stage = 2;
+                    voice_pipeline_restart_escalate_ms = 0;
+                }
             }
             return LE_BUSY;
         }
@@ -575,6 +591,7 @@ static int voice_pipeline_restart_advance(int allow_rollback)
         voice_pipeline_restart_pid = -1;
         voice_pipeline_restart_deadline_ms = 0;
         voice_pipeline_restart_escalate_ms = 0;
+        voice_pipeline_restart_kill_stage = 0;
         if (voice_pipeline_rolling_back) {
             if (result < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
                 voice_pipeline_rollback_failed = 1;
@@ -631,6 +648,7 @@ static int voice_pipeline_restart_advance(int allow_rollback)
             voice_pipeline_restart_deadline_ms = deadline;
             voice_pipeline_restart_escalate_ms = deadline +
                 LE_VOICE_PIPELINE_RESTART_ESCALATE_MS;
+            voice_pipeline_restart_kill_stage = 0;
         }
     }
     return voice_pipeline_restart_result;
@@ -784,6 +802,7 @@ static int apply_voice_pipeline_mode(const char *mode)
         LE_VOICE_PIPELINE_RESTART_TIMEOUT_MS;
     voice_pipeline_restart_escalate_ms = voice_pipeline_restart_deadline_ms +
         LE_VOICE_PIPELINE_RESTART_ESCALATE_MS;
+    voice_pipeline_restart_kill_stage = 0;
     return LE_BUSY;
 }
 static int pipeline_endpoint_reachable(const struct api_context *c,
