@@ -81,7 +81,13 @@ class StartupReadinessTests(unittest.TestCase):
             self.holders.append(holder)
 
     def start(self, integrations, esphomed_status=0) -> None:
-        self.config.write_text(json.dumps({"integrations": integrations}))
+        # None writes a config without the key; a string is written verbatim.
+        if integrations is None:
+            self.config.write_text(json.dumps({"hostname": "fixture"}))
+        elif isinstance(integrations, str):
+            self.config.write_text(integrations)
+        else:
+            self.config.write_text(json.dumps({"integrations": integrations}))
         environment = {
             **os.environ,
             "VAR_RUN": str(self.var_run),
@@ -144,6 +150,56 @@ class StartupReadinessTests(unittest.TestCase):
         self.publish(VOICE_SERVICES, VOICE_SOCKETS)
         self.start(integrations=1, esphomed_status=1)
         self.wait_for_marker(False, "home assistant with stale voice stack")
+
+    def test_missing_integrations_still_requires_airplay(self) -> None:
+        # The historical default: no integrations mask counts AirPlay as
+        # enabled, so airplayd must be up, and Home Assistant as disabled, so
+        # the local assistant is the graph to wait for.
+        self.publish(VOICE_SERVICES, VOICE_SOCKETS)
+        self.start(integrations=None)
+        self.wait_for_marker(False, "missing mask without airplayd")
+
+    def test_missing_integrations_ready_with_airplay(self) -> None:
+        self.publish((*VOICE_SERVICES, "airplayd"), (*VOICE_SOCKETS, "airplay"))
+        self.start(integrations=None)
+        self.wait_for_marker(True, "missing mask with airplayd")
+
+    def test_malformed_integrations_still_requires_airplay(self) -> None:
+        self.publish(VOICE_SERVICES, VOICE_SOCKETS)
+        # Bluetooth reads this empty value as disabled, so only the AirPlay
+        # default decides the outcome.
+        self.start(integrations='{"integrations":}')
+        self.wait_for_marker(False, "malformed mask without airplayd")
+
+    def test_airplay_bit_requires_airplay(self) -> None:
+        self.publish(VOICE_SERVICES, VOICE_SOCKETS)
+        self.start(integrations=16)
+        self.wait_for_marker(False, "airplay bit without airplayd")
+
+    def test_gate_opens_promptly_after_the_last_service(self) -> None:
+        # The probe must stay fast through boot: the marker follows the last
+        # service within a fraction of a second, not a multi-second backoff.
+        self.publish(("sttd", "ttsd"), ("stt", "tts"))
+        self.start(integrations=0)
+        time.sleep(4)
+        self.assertFalse(self.marker.exists(), "gate opened early")
+        self.publish_more(("agentd",), ("agent",))
+        published = time.monotonic()
+        deadline = published + 3
+        while time.monotonic() < deadline and not self.marker.exists():
+            time.sleep(0.02)
+        self.assertTrue(self.marker.exists(), "gate never opened")
+        self.assertLess(time.monotonic() - published, 1.0,
+                        "gate opened too long after the last service")
+
+    def publish_more(self, services, sockets) -> None:
+        for name in services:
+            (self.var_run / f"libreecho-{name}.pid").write_text(
+                f"{os.getpid()}\n")
+        for name in sockets:
+            holder = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            holder.bind(str(self.socket_dir / f"{name}.sock"))
+            self.holders.append(holder)
 
 
 if __name__ == "__main__":

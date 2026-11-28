@@ -27,7 +27,8 @@ ARGS=${ARGS:---backend linux --config $CONFIG_FILE --web-root /usr/local/share/l
 USERS_FILE=${USERS_FILE:-/data/libreecho/config/users}
 ARGS="$ARGS --users-file $USERS_FILE"
 STARTUP_READY=${STARTUP_READY:-/run/libreecho/startup-ready}
-STARTUP_READY_MAX_DELAY=${STARTUP_READY_MAX_DELAY:-5}
+STARTUP_READY_TIMEOUT_TICKS=${STARTUP_READY_TIMEOUT_TICKS:-600}
+STARTUP_READY_SLOW_DELAY=${STARTUP_READY_SLOW_DELAY:-1}
 VAR_RUN=${VAR_RUN:-/var/run}
 SOCKET_DIR=${SOCKET_DIR:-/run/libreecho}
 BT_READY_PATH=${BT_READY_PATH:-/run/libreecho/bluetooth-ready}
@@ -80,10 +81,13 @@ terminate() {
 }
 
 # Prints enabled when the given bit is set in the configuration's integrations
-# mask, disabled otherwise.  A missing or malformed mask reads as disabled,
-# matching the reconciler's select_topology, which treats it as no integration.
+# mask, disabled otherwise.  A missing or malformed mask prints the caller's
+# default: AirPlay (16) keeps its historical "enabled", and Home Assistant (1)
+# reads as disabled, matching the reconciler's select_topology, which treats
+# such a mask as no Home Assistant integration.
 integration_state() {
     bit=$1
+    default=$2
     integrations=
     if [ -r "$CONFIG_FILE" ]; then
         integrations=$(sed -n \
@@ -91,7 +95,7 @@ integration_state() {
             "$CONFIG_FILE" 2>/dev/null | sed -n '1p' | tr -d '[:space:]')
     fi
     case "$integrations" in
-        ''|*[!0-9]*) printf '%s\n' disabled ;;
+        ''|*[!0-9]*) printf '%s\n' "$default" ;;
         *)
             if [ $((integrations & bit)) -ne 0 ]; then
                 printf '%s\n' enabled
@@ -163,7 +167,7 @@ startup_services_ready() {
     for socket in network audio mic led; do
         [ -S "$SOCKET_DIR/$socket.sock" ] || return 1
     done
-    case "$(integration_state 16)" in
+    case "$(integration_state 16 enabled)" in
         disabled) ;;
         enabled)
             service_alive airplayd || return 1
@@ -188,7 +192,7 @@ startup_services_ready() {
     # agentd) or the ESPHome satellite, chosen by the Home Assistant
     # integration bit.  Wait for the graph the configured topology runs; the
     # other one is stopped by the reconciler and must not hold the gate.
-    if [ "$(integration_state 1)" = enabled ]; then
+    if [ "$(integration_state 1 disabled)" = enabled ]; then
         esphome_service_ready
     else
         for service in sttd ttsd agentd; do
@@ -208,7 +212,7 @@ esphome_service_ready() {
 }
 
 mark_startup_ready() {
-    delay=1
+    count=0
     while :; do
         if startup_services_ready; then
             tmp="$STARTUP_READY.tmp"
@@ -216,12 +220,17 @@ mark_startup_ready() {
             mv -f "$tmp" "$STARTUP_READY"
             return 0
         fi
-        # Each probe forks several helpers.  Ten probes a second forever cost
-        # more than the UI this gate protects, so back off to a fixed ceiling
-        # while waiting for services that may never be mounted.
-        sleep "$delay"
-        delay=$((delay * 2))
-        [ "$delay" -le "$STARTUP_READY_MAX_DELAY" ] || delay=$STARTUP_READY_MAX_DELAY
+        # Probe ten times a second through the boot window (60 s by default,
+        # long enough for WMT/CONSYS while btd retries), so a normal boot
+        # opens the gate within 0.1 s of its last service.  Each probe forks
+        # several helpers, so past that window, while waiting for services
+        # that may never come, probe once a second instead of forever at 10 Hz.
+        if [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ]; then
+            count=$((count + 1))
+            sleep 0.1
+        else
+            sleep "$STARTUP_READY_SLOW_DELAY"
+        fi
     done
 }
 
