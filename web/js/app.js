@@ -2320,7 +2320,7 @@ $('#auth-control').onclick=()=>state.token?signOut():redirectToLogin();
  * asynchronous history collection/detail/clear requests are generation-scoped
  * so a stale response can never overwrite a newer page.
  * ========================================================================= */
-const IDLE_MODES=[['indicator','Green front light (default)'],['off','All off'],['always','Whole ring on']];
+const IDLE_MODES=[['indicator','Green front light (default)'],['off','All off'],['always','Whole ring on'],['aurora','Aurora (slow colour cycle)']];
 const SLEEP_MODES=[['off','Off'],['solid','Solid dim'],['pulse','Slow pulse']];
 const NOISE_SOURCES=[['white','White noise'],['pink','Pink noise'],['brown','Brown noise'],['heartbeat','Heartbeat']];
 const SLEEP_PERIODS=[[3000,'3 s'],[5000,'5 s'],[8000,'8 s'],[12000,'12 s'],[15000,'15 s']];
@@ -2363,7 +2363,7 @@ function ledBasePanels(l){
  const idle=l.idle_mode||'indicator';
  return panel('Idle behaviour',
   `<label class="field"><span>When the ring is idle</span><select id="led-idle-mode">${IDLE_MODES.map(([v,lab])=>opt(v,lab,idle)).join('')}</select></label>`+
-  `<p class="muted">Green front light (the default) lights the two front LEDs dimly in green so you can see the device is on and listening for the wake word. All off keeps the ring dark until something happens. Whole ring on keeps the ring lit in the chosen colour. Wake word, volume and alerts light the ring in every mode.</p>`+
+  `<p class="muted">Green front light (the default) lights the two front LEDs dimly in green so you can see the device is on and listening for the wake word. All off keeps the ring dark until something happens. Whole ring on keeps the ring lit in the chosen colour. Aurora gently cycles the whole ring through warm and cool tones without light blue at the chosen brightness, so listening stays easy to tell apart. Wake word, volume and alerts light the ring in every mode.</p>`+
   `<label class="field"><span>Turn the idle light off after</span><select id="led-idle-auto-off">${IDLE_AUTO_OFF.map(([v,lab])=>opt(String(v),lab,String(l.idle_auto_off_minutes||0))).join('')}</select></label>`+
   `<p class="muted">After this long with nothing happening the idle light goes dark; a button press, the wake word, playback or a volume change brings it back. Mute, setup and errors always show.${idle==='off'?' Has no effect while the idle ring is All off.':''}${l.idle_asleep?' The idle light is off now.':''}</p>`+
   saveButton('save-led-idle'))+

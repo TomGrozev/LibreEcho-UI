@@ -1681,6 +1681,8 @@ static int led(struct le_backend *b, struct le_led_state *o)
             o->idle_mode = 1;
         else if (!strcmp(object, "always"))
             o->idle_mode = 2;
+        else if (!strcmp(object, "aurora"))
+            o->idle_mode = 3;
         else
             o->idle_mode = 0;
     }
@@ -3430,7 +3432,7 @@ static int led_idle_mode(struct le_backend *b, const char *mode, int auto_off)
 
     (void)b;
     if (!mode || (strcmp(mode, "off") && strcmp(mode, "indicator") &&
-                  strcmp(mode, "always")))
+                  strcmp(mode, "always") && strcmp(mode, "aurora")))
         return LE_INVALID;
     if (auto_off != -1 && auto_off != 0 && auto_off != 5 && auto_off != 10 &&
         auto_off != 30 && auto_off != 60)

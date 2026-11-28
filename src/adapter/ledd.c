@@ -102,6 +102,15 @@
 #define IDLE_MODE_OFF       0
 #define IDLE_MODE_INDICATOR 1
 #define IDLE_MODE_ALWAYS    2
+#define IDLE_MODE_AURORA    3
+/* Slow cyan-free ambient colour cycle across the whole ring when idle_mode is
+   IDLE_MODE_AURORA.  Twelve evenly spaced stops form a 4-minute pendulum loop
+   (emerald -> gold -> amber -> coral -> ruby -> magenta -> violet -> back);
+   200 ms pacing keeps transitions smooth while output_flush() skips unchanged
+   frames. */
+#define IDLE_AURORA_FRAME_MS 200
+#define IDLE_AURORA_STEP_SECONDS 20.0
+#define IDLE_AURORA_STOPS 12U
 /* The two pixels either side of the ring's front centre, green at 20%
    brightness.  Pixel 0 sits one step off centre; pixels 10 and 11 were
    identified on hardware as the front-centre pair. */
@@ -257,6 +266,8 @@ struct daemon_context {
     /* Idle auto-off (UI #323), runtime only. */
     double idle_last_activity;
     int idle_base_asleep;
+    /* Continuous phase anchor for IDLE_MODE_AURORA, runtime only. */
+    double idle_aurora_started;
     char startup_ready_path[MAX_PATH];
     double startup_animation_started;
     double startup_animation_next_frame;
@@ -1837,7 +1848,7 @@ static void load_state(struct led_state *state)
             json_span_is_object(object)) {
             struct request r = { .args = object, .have_args = 1 };
             unsigned int v;
-            if (get_arg_unsigned(&r, "mode", &v, IDLE_MODE_ALWAYS) == 0)
+            if (get_arg_unsigned(&r, "mode", &v, IDLE_MODE_AURORA) == 0)
                 mode = v;
             if (get_arg_unsigned(&r, "policy", &v, 0xffffU) == 0)
                 policy = v;
@@ -2670,6 +2681,57 @@ static void apply_sunrise_light(struct daemon_context *ctx, double now)
     hardware_apply(ctx, &c);
 }
 
+static unsigned int aurora_mix(unsigned int from, unsigned int to, double p)
+{
+    double v = (double)from + ((double)to - (double)from) * p;
+
+    return v <= 0.0 ? 0U : v >= 255.0 ? 255U : (unsigned int)(v + 0.5);
+}
+
+/* Calm ambient colour cycle across the whole ring: emerald, warm gold, amber,
+   coral, ruby, magenta and deep violet, gliding back in a pendulum loop.
+   Light blue / cyan is deliberately omitted so the Listening state stays
+   unmistakably distinct. Drawn through hardware_apply(), so master brightness,
+   night mode, calibration, gamma-2 and IS31 fine smoothing all apply. */
+static void apply_idle_aurora(struct daemon_context *ctx, double now)
+{
+    static const struct led_rgb palette[IDLE_AURORA_STOPS] = {
+        { 32U, 255U, 112U}, /* emerald */
+        {112U, 255U,  48U}, /* moss emerald */
+        {255U, 204U,  26U}, /* warm gold */
+        {255U, 109U,  15U}, /* amber */
+        {255U,  66U,  58U}, /* coral */
+        {255U,  38U, 135U}, /* ruby */
+        {255U,  36U, 255U}, /* magenta */
+        {150U,  30U, 255U}, /* deep violet */
+        {255U,  36U, 255U}, /* magenta (return) */
+        {255U,  38U, 135U}, /* ruby (return) */
+        {255U,  80U,  36U}, /* warm amber (return) */
+        {255U, 255U,  39U}  /* gold-green (return) */
+    };
+    double elapsed = now - ctx->idle_aurora_started;
+    double period = IDLE_AURORA_STEP_SECONDS * (double)IDLE_AURORA_STOPS;
+    double cycles, phase, pos, frac;
+    size_t idx, next;
+    struct colour c;
+
+    if (elapsed < 0.0)
+        elapsed = 0.0;
+    cycles = elapsed / period;
+    phase = cycles - (double)(unsigned long long)cycles;
+    pos = phase * (double)IDLE_AURORA_STOPS;
+    idx = (size_t)pos;
+    if (idx >= IDLE_AURORA_STOPS)
+        idx = IDLE_AURORA_STOPS - 1U;
+    next = (idx + 1U) % IDLE_AURORA_STOPS;
+    frac = pos - (double)idx;
+    c.r = aurora_mix(palette[idx].r, palette[next].r, frac);
+    c.g = aurora_mix(palette[idx].g, palette[next].g, frac);
+    c.b = aurora_mix(palette[idx].b, palette[next].b, frac);
+    c.brightness = ctx->state.current.brightness;
+    hardware_apply(ctx, &c);
+}
+
 static void apply_base_state(struct daemon_context *ctx, double now)
 {
     struct pixel pixels[RING_PIXELS];
@@ -2690,6 +2752,10 @@ static void apply_base_state(struct daemon_context *ctx, double now)
         for (i = 0; i < RING_PIXELS; i++)
             pixels[i] = (struct pixel){0, 0, 0};
         output_pixels(ctx, pixels, 0U);
+        return;
+    }
+    if (ctx->state.idle_mode == IDLE_MODE_AURORA) {
+        apply_idle_aurora(ctx, now);
         return;
     }
     if (ctx->state.idle_mode == IDLE_MODE_ALWAYS) {
@@ -2722,6 +2788,20 @@ static int base_layer_visible(const struct daemon_context *ctx)
     return !ctx->visualizer_active && !ctx->animation_active &&
            !ctx->pattern_active && !ctx->test_active && !ctx->meter_active &&
            !ctx->startup_animation_active;
+}
+
+static int idle_aurora_active(const struct daemon_context *ctx)
+{
+    return ctx->state.idle_mode == IDLE_MODE_AURORA &&
+           base_layer_visible(ctx) && !ctx->sunrise_active &&
+           !ctx->sleep_active && !ctx->idle_base_asleep &&
+           ctx->state.current.brightness > 0U;
+}
+
+/* Milliseconds until the next Aurora idle frame, or -1 when inactive. */
+static int idle_aurora_timeout(const struct daemon_context *ctx)
+{
+    return idle_aurora_active(ctx) ? IDLE_AURORA_FRAME_MS : -1;
 }
 
 static double idle_auto_off_deadline(const struct daemon_context *ctx)
@@ -3286,6 +3366,8 @@ static void update_animation(struct daemon_context *ctx, double now)
     } else if (ctx->sleep_active &&
                ctx->state.sleep_mode == SLEEP_MODE_PULSE) {
         apply_sleep_light(ctx, now);
+    } else if (idle_aurora_active(ctx)) {
+        apply_idle_aurora(ctx, now);
     }
 }
 
@@ -3306,7 +3388,8 @@ static unsigned int sleep_remaining_ms(const struct daemon_context *ctx)
 static const char *idle_mode_name(int mode)
 {
     return mode == IDLE_MODE_INDICATOR ? "indicator" :
-           mode == IDLE_MODE_ALWAYS ? "always" : "off";
+           mode == IDLE_MODE_ALWAYS ? "always" :
+           mode == IDLE_MODE_AURORA ? "aurora" : "off";
 }
 
 static const char *sleep_mode_name(int mode)
@@ -3785,9 +3868,11 @@ static int handle_request(struct daemon_context *ctx, int fd,
             ctx->state.idle_mode = IDLE_MODE_INDICATOR;
         else if (!strcmp(mode, "always"))
             ctx->state.idle_mode = IDLE_MODE_ALWAYS;
+        else if (!strcmp(mode, "aurora"))
+            ctx->state.idle_mode = IDLE_MODE_AURORA;
         else
             return send_response(fd, request.id, 0, NULL,
-                                 "idle mode must be off, indicator or always");
+                                 "idle mode must be off, indicator, always or aurora");
         if (json_object_find(request.args, "auto_off_minutes",
                              &auto_off_field) == 1 &&
             (get_arg_unsigned(&request, "auto_off_minutes", &auto_off, 60U) != 0 ||
@@ -3809,6 +3894,9 @@ static int handle_request(struct daemon_context *ctx, int fd,
             return send_response(fd, request.id, 0, NULL,
                                  "cannot persist idle mode");
         }
+        if (ctx->state.idle_mode == IDLE_MODE_AURORA &&
+            previous_idle_mode != IDLE_MODE_AURORA)
+            ctx->idle_aurora_started = now;
         if (!ctx->visualizer_active && !ctx->animation_active &&
             !ctx->pattern_active && !ctx->test_active && !ctx->meter_active &&
             !ctx->startup_animation_active)
@@ -4270,7 +4358,8 @@ int main(int argc, char **argv)
     hardware_detect(&ctx.hw, force_stub);
     if (hardware_claim(&ctx.hw) != 0)
         return EXIT_FAILURE;
-    apply_base_state(&ctx, monotonic_seconds());
+    ctx.idle_aurora_started = monotonic_seconds();
+    apply_base_state(&ctx, ctx.idle_aurora_started);
     if (startup_animation_requested && !path_is_file(ctx.startup_ready_path)) {
         ctx.startup_animation_active = 1;
         ctx.startup_animation_started = monotonic_seconds();
@@ -4338,9 +4427,12 @@ int main(int argc, char **argv)
                 timeout = auto_off_timeout;
             {
                 int sunrise_wait = sunrise_timeout(&ctx, now);
+                int aurora_wait = idle_aurora_timeout(&ctx);
 
                 if (sunrise_wait >= 0 && (timeout < 0 || sunrise_wait < timeout))
                     timeout = sunrise_wait;
+                if (aurora_wait >= 0 && (timeout < 0 || aurora_wait < timeout))
+                    timeout = aurora_wait;
             }
         }
 
@@ -4374,7 +4466,8 @@ int main(int argc, char **argv)
             ctx.animation_active || ctx.pattern_active ||
             ctx.visualizer_active || ctx.meter_active ||
             (ctx.sleep_active &&
-             ctx.state.sleep_mode == SLEEP_MODE_PULSE))
+             ctx.state.sleep_mode == SLEEP_MODE_PULSE) ||
+            idle_aurora_active(&ctx))
             update_animation(&ctx, now);
         sleep_tick(&ctx, now);
         sunrise_tick(&ctx, now);
