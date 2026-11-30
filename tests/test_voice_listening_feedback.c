@@ -28,15 +28,20 @@ static char audio_command[32];
 static char audio_args[128];
 static int ring_shows;
 static char ring_owner[64];
+static char ring_default[256];
 static char led_args[2][256];
 
 /* The real helper is covered by test-listening-ring.  Here we only need to
-   know that the production listening path asks for the Alexa-style cue. */
-int le_listening_ring_show(const char *led_socket, const char *owner)
+   know that the production listening path asks for the listening cue with
+   the red pulse as its default (the direction ring is opt-in). */
+int le_listening_ring_show(const char *led_socket, const char *owner,
+                           const char *default_args)
 {
     (void)led_socket;
     ++ring_shows;
     snprintf(ring_owner, sizeof(ring_owner), "%s", owner ? owner : "");
+    snprintf(ring_default, sizeof(ring_default), "%s",
+             default_args ? default_args : "");
     return 0;
 }
 
@@ -82,6 +87,7 @@ static void reset_calls(void)
     audio_args[0] = '\0';
     ring_shows = 0;
     ring_owner[0] = '\0';
+    ring_default[0] = '\0';
     memset(led_args, 0, sizeof(led_args));
 }
 
@@ -93,6 +99,9 @@ int main(void)
     CHECK(led_calls == 0);
     CHECK(ring_shows == 1);
     CHECK(strcmp(ring_owner, "voice-listening") == 0);
+    CHECK(strstr(ring_default, "\"name\":\"pulse\"") != NULL);
+    CHECK(strstr(ring_default, "\"r\":255,\"g\":0,\"b\":0") != NULL);
+    CHECK(strstr(ring_default, "\"owner\":\"voice-listening\"") != NULL);
 
     reset_calls();
     le_voice_listening_feedback_set(1);

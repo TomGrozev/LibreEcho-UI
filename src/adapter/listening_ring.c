@@ -3,11 +3,15 @@
 #include "adapter.h"
 #include "../json.h"
 
+#include <stddef.h>
 #include <stdio.h>
 
 /* The beam snapshot is only useful for a cue if the field is directional
    enough that one beam stands out from the average. */
 #define LISTENING_RING_MIN_CONTRAST_DB 2
+/* micd refreshes the snapshot every 8 ms hop; an older one means the
+   beamformed stream has stalled and its direction is not the talker's now. */
+#define LISTENING_RING_MAX_AGE_MS 500
 
 /* The beam snapshot is a shared-memory read in micd's main process, so a
    healthy daemon answers at once.  Keep the timeout short: this runs on the
@@ -32,6 +36,7 @@ static int read_direction(int *azimuth)
     struct le_adapter *mic;
     char beams[LE_ADAPTER_MSG_MAX];
     int running;
+    long long age_ms;
     int selected;
     int contrast;
     int result;
@@ -49,6 +54,9 @@ static int read_direction(int *azimuth)
         return -1;
     if (json_get_bool(beams, "running", &running) != 1 || !running)
         return -1;
+    if (json_get_int64(beams, "age_ms", &age_ms) != 1 || age_ms < 0 ||
+        age_ms > LISTENING_RING_MAX_AGE_MS)
+        return -1;
     if (json_get_int(beams, "contrast_db", &contrast) != 1 ||
         contrast < LISTENING_RING_MIN_CONTRAST_DB)
         return -1;
@@ -59,36 +67,41 @@ static int read_direction(int *azimuth)
     return 0;
 }
 
-int le_listening_ring_show(const char *led_socket, const char *owner)
+static int direction_args(char *args, size_t size, const char *owner)
 {
-    struct le_adapter *led;
-    char args[256];
     int azimuth;
-    int has_direction;
-    int result;
     int length;
 
-    if (!led_socket || !led_socket[0] || !owner || owner[0] == '\0')
-        return LE_ADAPTER_ERR_PROTO;
-    has_direction = read_direction(&azimuth) == 0;
-    if (has_direction) {
+    if (read_direction(&azimuth) == 0)
         length = snprintf(
-            args, sizeof(args),
+            args, size,
             "{\"name\":\"direction\",\"azimuth\":%d,"
             "\"r\":%d,\"g\":%d,\"b\":%d,\"brightness\":100,"
             "\"repeats\":0,\"profile\":\"listening\",\"owner\":\"%s\"}",
             azimuth, LISTENING_RING_FALLBACK_R,
             LISTENING_RING_FALLBACK_G, LISTENING_RING_FALLBACK_B, owner);
-    } else {
+    else
         length = snprintf(
-            args, sizeof(args),
+            args, size,
             "{\"name\":\"direction\","
             "\"r\":%d,\"g\":%d,\"b\":%d,\"brightness\":100,"
             "\"repeats\":0,\"profile\":\"listening\",\"owner\":\"%s\"}",
             LISTENING_RING_FALLBACK_R,
             LISTENING_RING_FALLBACK_G, LISTENING_RING_FALLBACK_B, owner);
-    }
-    if (length < 0 || (size_t)length >= sizeof(args))
+    return length < 0 || (size_t)length >= size ? -1 : 0;
+}
+
+int le_listening_ring_show(const char *led_socket, const char *owner,
+                           const char *default_args)
+{
+    struct le_adapter *led;
+    char status[LE_ADAPTER_MSG_MAX];
+    char args[256];
+    int enabled = 0;
+    int result;
+
+    if (!led_socket || !led_socket[0] || !owner || owner[0] == '\0' ||
+        !default_args || !default_args[0])
         return LE_ADAPTER_ERR_PROTO;
 
     led = le_adapter_connect(led_socket,
@@ -96,7 +109,20 @@ int le_listening_ring_show(const char *led_socket, const char *owner)
     if (!led)
         return LE_ADAPTER_ERR_CONNECT;
     le_adapter_set_io_timeout(led, LISTENING_RING_LED_TIMEOUT_MS);
-    result = le_adapter_call(led, "pattern", args, NULL, 0);
+    /*
+     * The direction ring is opt-in (ledd's persisted listening_direction).
+     * Off, unknown or an ledd that cannot answer all keep the caller's
+     * default cue, and micd is not asked at all.  "status" does not count
+     * as ring activity in ledd, so asking does not wake an idle ring.
+     */
+    if (le_adapter_call(led, "status", "{}", status, sizeof(status)) ==
+            LE_ADAPTER_OK &&
+        json_get_bool(status, "listening_direction", &enabled) != 1)
+        enabled = 0;
+    if (enabled && direction_args(args, sizeof(args), owner) == 0)
+        result = le_adapter_call(led, "pattern", args, NULL, 0);
+    else
+        result = le_adapter_call(led, "pattern", default_args, NULL, 0);
     le_adapter_close(led);
     return result;
 }

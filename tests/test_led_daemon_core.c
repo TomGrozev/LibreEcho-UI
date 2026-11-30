@@ -850,6 +850,59 @@ int main(void)
                           "the recovered idle mode must be persisted");
     }
 
+    /* ---- 8c. The directional listening ring is opt-in (PR #531 review):
+       off by default and in a state file that predates it, reported in
+       status, persisted when set, and a persist failure is reported and
+       reverted like the other settings. --------------------------------- */
+    reset(&ctx);
+    require_condition(!ctx.state.listening_direction,
+                      "the direction ring must be off by default");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"status\"}");
+    require_condition(strstr(last_response,
+                             "\"listening_direction\":false") != NULL,
+                      "status must report the direction ring as off");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"set_listening_direction\","
+               "\"args\":{\"enabled\":\"yes\"}}");
+    require_condition(!response_ok() && !ctx.state.listening_direction,
+                      "a non-boolean direction setting must be rejected");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"set_listening_direction\","
+               "\"args\":{\"enabled\":true}}");
+    require_condition(response_ok() && ctx.state.listening_direction,
+                      "turning the direction ring on must be accepted");
+    require_condition(state_file_contains("\"listening_direction\":1"),
+                      "the direction ring setting must be persisted");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"status\"}");
+    require_condition(strstr(last_response,
+                             "\"listening_direction\":true") != NULL,
+                      "status must report the direction ring as on");
+    {
+        struct led_state loaded;
+
+        boot_with_state(&loaded,
+                        "{\"current\":{\"r\":1,\"g\":2,\"b\":3,"
+                        "\"brightness\":40},\"listening_direction\":1}");
+        require_condition(loaded.listening_direction,
+                          "a saved direction ring setting must load");
+        boot_with_state(&loaded,
+                        "{\"current\":{\"r\":1,\"g\":2,\"b\":3,"
+                        "\"brightness\":40}}");
+        require_condition(!loaded.listening_direction,
+                          "an older state file must keep the red wake pulse");
+    }
+    require_condition(mkdir(STATE_TMP_PATH, 0700) == 0,
+                      "blocking the state temp path must succeed");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"set_listening_direction\","
+               "\"args\":{\"enabled\":false}}");
+    require_condition(!response_ok() && ctx.state.listening_direction,
+                      "a direction persist failure must be reported and reverted");
+    require_condition(rmdir(STATE_TMP_PATH) == 0,
+                      "unblocking the state temp path must succeed");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"set_listening_direction\","
+               "\"args\":{\"enabled\":false}}");
+    require_condition(response_ok() && !ctx.state.listening_direction &&
+                      state_file_contains("\"listening_direction\":0"),
+                      "turning the direction ring off must persist");
+
     /* ---- 9. Real v2 packet path: accept, stale rejection, legacy parity. */
     reset(&ctx);
     ctx.visualizer_enabled = 1;

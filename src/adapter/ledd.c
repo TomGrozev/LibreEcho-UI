@@ -201,6 +201,11 @@ struct led_state {
     unsigned int sleep_period_ms;
     int sleep_timer_minutes;
     int sleep_restore_on_boot;
+    /* Opt-in directional listening cue (PR #531): when set, the wake and
+       listening indicators point a brighter segment at micd's talker beam
+       instead of the default red wake pulse.  Off unless the owner turns it
+       on; callers read it from "status" before they ask micd. */
+    int listening_direction;
 };
 
 
@@ -1823,6 +1828,13 @@ static void load_state(struct led_state *state)
         json_span_is_object(object)) {
         read_colour(object, &state->current, 1);
     }
+    {
+        struct request r = { .args = root, .have_args = 1 };
+        unsigned int v;
+
+        if (get_arg_unsigned(&r, "listening_direction", &v, 1) == 0)
+            state->listening_direction = (int)v;
+    }
     if (json_object_find(root, "night", &object) == 1 &&
         json_span_is_object(object)) {
         struct request r = { .args = object, .have_args = 1 };
@@ -1924,6 +1936,7 @@ static int persist_state(const struct led_state *state)
         "\"idle\":{\"mode\":%d,\"policy\":%u,\"auto_off_minutes\":%d},"
         "\"sleep\":{\"mode\":%d,\"brightness\":%u,\"period_ms\":%u,"
         "\"timer_minutes\":%d,\"restore_on_boot\":%d},"
+        "\"listening_direction\":%d,"
         "\"profiles\":{",
         state->current.r, state->current.g, state->current.b,
         state->current.brightness, state->boot.r, state->boot.g, state->boot.b,
@@ -1932,7 +1945,8 @@ static int persist_state(const struct led_state *state)
         state->idle_mode, IDLE_POLICY_VERSION, state->idle_auto_off_minutes,
         state->sleep_mode,
         state->sleep_brightness, state->sleep_period_ms,
-        state->sleep_timer_minutes, state->sleep_restore_on_boot);
+        state->sleep_timer_minutes, state->sleep_restore_on_boot,
+        state->listening_direction);
     if (n < 0 || (size_t)n >= sizeof(text))
         return -1;
     for (i = 0; i < PROFILE_COUNT; i++) {
@@ -3435,6 +3449,7 @@ static int status_json(const struct daemon_context *ctx, char *out,
         "\"startup_animation_active\":%s,"
         "\"pattern_active\":%s,\"pattern\":\"%s\",\"pattern_owner\":\"%s\","
         "\"visualizer_enabled\":%s,\"visualizer_active\":%s,"
+        "\"listening_direction\":%s,"
         "\"visualizer_owner\":\"%s\","
         "\"visualizer_mood\":\"%s\","
         "\"meter_active\":%s,\"meter_value\":%u,\"meter_owner\":\"%s\","
@@ -3462,7 +3477,9 @@ static int status_json(const struct daemon_context *ctx, char *out,
         ctx->pattern_active ? "true" : "false", pattern_name(ctx->pattern_kind),
         ctx->pattern_owner,
         ctx->visualizer_enabled ? "true" : "false",
-        ctx->visualizer_active ? "true" : "false", ctx->visualizer_owner,
+        ctx->visualizer_active ? "true" : "false",
+        ctx->state.listening_direction ? "true" : "false",
+        ctx->visualizer_owner,
         ctx->visualizer_active &&
                 ctx->visualizer_mood >= 0 &&
                 ctx->visualizer_mood < VISUALIZER_MOOD_COUNT
@@ -3627,6 +3644,31 @@ static int handle_request(struct daemon_context *ctx, int fd,
                              enabled
                                  ? "{\"visualizer_enabled\":true}"
                                  : "{\"visualizer_enabled\":false}",
+                             NULL);
+    }
+
+    if (strcmp(request.command, "set_listening_direction") == 0) {
+        int enabled;
+        if (!request.have_args ||
+            json_get_boolean(request.args, "enabled", &enabled) != 0)
+            return send_response(fd, request.id, 0, NULL,
+                                 "enabled must be boolean");
+        {
+            int before = ctx->state.listening_direction;
+
+            ctx->state.listening_direction = enabled ? 1 : 0;
+            /* Like the other persisted settings: a failed save is reported
+               and the running value stays what is on disk. */
+            if (persist_state(&ctx->state) != 0) {
+                ctx->state.listening_direction = before;
+                return send_response(fd, request.id, 0, NULL,
+                                     "listening direction could not be saved");
+            }
+        }
+        return send_response(fd, request.id, 1,
+                             enabled
+                                 ? "{\"listening_direction\":true}"
+                                 : "{\"listening_direction\":false}",
                              NULL);
     }
 

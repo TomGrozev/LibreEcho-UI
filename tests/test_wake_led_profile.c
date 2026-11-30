@@ -33,7 +33,16 @@ static void require_condition(int condition, const char *message)
     }
 }
 
-/* Exactly what the listening-ring helper puts on the wire for a wake. */
+/* The default wake cue (direction ring off): exactly what wake_led.c and
+   voice_listening_led.c hand the helper as their default pattern. */
+static const char WAKE_PULSE[] =
+    "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":"
+    "{\"name\":\"pulse\",\"r\":255,\"g\":0,\"b\":0,"
+    "\"brightness\":70,\"repeats\":0,"
+    "\"profile\":\"listening\",\"owner\":\"wakeword\"}}";
+
+/* With the opt-in direction ring: what the listening-ring helper puts on the
+   wire for a wake. */
 static const char WAKE_DIRECTION[] =
     "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":"
     "{\"name\":\"direction\",\"azimuth\":270,"
@@ -79,6 +88,21 @@ int main(void)
 {
     struct daemon_context ctx;
     struct colour listening;
+
+    /*
+     * Default: the wake pulse stays red and takes only the Listening theme's
+     * brightness, so it still shows with the ring dark.
+     */
+    reset(&ctx, 50);
+    fire(&ctx, WAKE_PULSE);
+    require_condition(ctx.pattern_active && ctx.pattern_kind == PATTERN_PULSE,
+                      "default wake cue is not the pulse");
+    require_condition(ctx.pattern_colour.brightness == 50,
+                      "wake pulse did not take the Listening brightness");
+    require_condition(ctx.pattern_colour.r == 255 &&
+                      ctx.pattern_colour.g == 0 &&
+                      ctx.pattern_colour.b == 0,
+                      "default wake pulse must stay red");
 
     /*
      * With the ring dark, a wake still shows, at the Listening theme's

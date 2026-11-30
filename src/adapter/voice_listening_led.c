@@ -39,13 +39,16 @@ void le_voice_listening_led_set(int active)
 
     if (active) {
         /*
-         * Alexa-style listening cue: the ring stays in the Listening theme
-         * colour, and a brighter segment points at micd's selected talker
-         * beam when one direction stands out.  A diffuse field leaves the
-         * ring solid rather than pointing at noise.
+         * Default: the red listening pulse.  With the opt-in directional
+         * listening ring on, the ring stays in the Listening theme colour
+         * and a brighter segment points at micd's selected talker beam when
+         * one direction stands out; a diffuse field leaves it solid.
          */
         (void)le_listening_ring_show(
-            LE_ADAPTER_LED_SOCK, "voice-listening");
+            LE_ADAPTER_LED_SOCK, "voice-listening",
+            "{\"name\":\"pulse\",\"r\":255,\"g\":0,\"b\":0,"
+            "\"brightness\":70,\"repeats\":0,\"profile\":\"listening\","
+            "\"owner\":\"voice-listening\"}");
         return;
     }
 
