@@ -201,6 +201,9 @@ make build/test-wake-model
 ./build/test-wake-model
 make build/test-voice-clip-store
 ./build/test-voice-clip-store
+make build/test-config-import-radio build/test-config-import-radio-lidar
+./build/test-config-import-radio
+./build/test-config-import-radio-lidar
 make build/test-wake-health build/test-wake-health-api
 ./build/test-wake-health
 ./build/test-wake-health-api
