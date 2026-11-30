@@ -1894,8 +1894,9 @@ static int read_timeinfo_state(char *out, size_t size)
     }
     iso = strchr(line, ' ');
     if (!iso) {
-        /* Older file held only the ISO value; treat it as stale. */
-        snprintf(out, size, "%s", line);
+        /* Older file held only the ISO value; treat it as stale.  Same
+         * 32-byte ISO bound as below (and no -Wformat-truncation). */
+        snprintf(out, size, "%.32s", line);
         return out[0] ? 0 : -1;
     }
     epoch = strtoll(line, NULL, 10);
