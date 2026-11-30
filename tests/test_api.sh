@@ -243,6 +243,24 @@ code=$(curl -sS -o /tmp/le-invalid-visualizer.out -w '%{http_code}' \
     -H 'Content-Type: application/json' \
     --data '{"visualizer_enabled":"yes"}')
 [ "$code" = 400 ]
+# Directional listening ring (PR #531): opt-in, so off until the owner sets it.
+curl -fsS "$URL/api/v1/led" | jq -e '.ok and .data.listening_direction == false' >/dev/null
+curl -fsS -X PUT "$URL/api/v1/led" -H "$CSRF" \
+    -H 'Content-Type: application/json' \
+    --data '{"listening_direction":true}' |
+    jq -e '.ok and .data.listening_direction == true and
+           .data.visualizer_enabled == true' >/dev/null
+curl -fsS "$URL/api/v1/led" | jq -e '.data.listening_direction == true' >/dev/null
+code=$(curl -sS -o /tmp/le-invalid-direction.out -w '%{http_code}' \
+    -X PUT "$URL/api/v1/led" -H "$CSRF" \
+    -H 'Content-Type: application/json' \
+    --data '{"listening_direction":"yes"}')
+[ "$code" = 400 ]
+curl -fsS "$URL/api/v1/led" | jq -e '.data.listening_direction == true' >/dev/null
+curl -fsS -X PUT "$URL/api/v1/led" -H "$CSRF" \
+    -H 'Content-Type: application/json' \
+    --data '{"listening_direction":false}' |
+    jq -e '.ok and .data.listening_direction == false' >/dev/null
 curl -fsS -X PUT "$URL/api/v1/led/profile" -H "$CSRF" \
     -H 'Content-Type: application/json' \
     --data '{"name":"listening","r":72,"g":216,"b":118,"brightness":80}' | \

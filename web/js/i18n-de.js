@@ -63,5 +63,7 @@ window.LeI18n.register('de', 'Deutsch', {
  'audio.eq.help': 'Formt Musik und anderen Klang aus dem Lautsprecher. Eine Voreinstellung bewegt die Regler; das Bewegen eines Reglers wählt „Benutzerdefiniert“. Änderungen wirken sofort.',
  'audio.boost.title': 'Lautsprecher-Verstärkung',
  'audio.boost.off': 'Aus',
- 'audio.boost.note': 'Macht den Lautsprecher lauter. Der Lautsprecherschutz begrenzt laute Passagen weiterhin.'
+ 'audio.boost.note': 'Macht den Lautsprecher lauter. Der Lautsprecherschutz begrenzt laute Passagen weiterhin.',
+ 'led.direction.title': 'Lichtring zeigt zur sprechenden Person',
+ 'led.direction.help': 'Nach dem Weckwort leuchtet der Ring in der Farbe des Themas „Listening“, und ein hellerer Abschnitt zeigt zur sprechenden Person, statt rot zu pulsieren.'
 });

@@ -160,26 +160,37 @@ while the selected beam follows talkers. The two can therefore differ.
 
 ## Listening ring direction cue
 
-While the device is listening, `waked`, the local voice pipeline and the
-Home Assistant/ESPHome turn indicator put `ledd` into the `direction`
-pattern. The ring uses the configured Listening theme colour, and a brighter
-segment points at `micd`'s selected talker beam. `waked` and the local
-pipeline sample the beam once when listening starts; the Home Assistant
-indicator re-reads the snapshot every 300 ms while the turn is capturing, so
-the segment follows a talker who moves. No path starts capture or adds an
-audio thread for this.
+The direction cue is opt-in: the LED settings page (`listening_direction` in
+`PUT /api/v1/led`, persisted by `ledd`) turns it on, and it is off by
+default. Off, the wake word and local listening keep the red pulse at the
+Listening theme brightness and Home Assistant turns keep the Listening theme
+pulse, and nothing asks `micd` for the beam.
 
-The cue only points when the `beams` snapshot reports `running` and its
-`contrast_db` (the peak beam above the average beam) is at least 2 dB. With
-a diffuse field, or when `micd` is unavailable, the ring stays solid in the
-Listening colour rather than pointing at noise. Red remains reserved for
-mute and privacy.
+On, `waked`, the local voice pipeline and the Home Assistant/ESPHome turn
+indicator put `ledd` into the `direction` pattern. The ring uses the
+configured Listening theme colour, and a brighter segment points at `micd`'s
+selected talker beam. `waked` and the local pipeline sample the beam once when
+listening starts; `waked` does so only after it has published the wake event,
+so a slow `micd` delays the light, never the turn. The Home Assistant
+indicator re-reads the snapshot every 300 ms while a turn (device wake or
+server wake) is listening, with at most one query in flight, and re-sends the
+cue only when the beam moves 12 degrees or more, so the segment follows a
+talker who moves. No path starts capture or adds an audio thread for this.
 
-The 12 pixels are mapped as `(45 + 30*i) % 360` degrees clockwise from
-front: pixel 11 is 15 degrees clockwise of front, pixel 10 is 15 degrees
-anticlockwise, and the two are the measured front-centre pair used by the
-idle indicator. If a hardware check shows the LED chain runs anticlockwise,
-the 30-degree step is negated in `ledd.c`.
+The cue only points when the `beams` snapshot reports `running`, is at most
+500 ms old (`age_ms`) and its `contrast_db` (the peak beam above the average
+beam) is at least 2 dB. With a diffuse field, a stale snapshot, or when
+`micd` is unavailable or does not answer, the ring is solid in the Listening
+colour rather than pointing at noise, and a pointer already shown drops back
+to solid.
+
+The 12 pixels sit 30 degrees apart, with pixels 10 and 11 either side of
+front (measured for the idle indicator, #110). Which way the LED chain runs
+round the ring is not established: neither the DTS nor the IS31FL3236 driver
+records LED positions. `ledd.c` assumes clockwise (pixel 11 at 15 degrees,
+pixel 0 at 45, a talker at the mute button lighting pixels 1/2) through one
+constant, `RING_CHAIN_DIRECTION`; if a check on Radar or Dot shows the
+pointer mirrored, flip that constant.
 
 ## Safety and privacy properties
 
