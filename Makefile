@@ -32,6 +32,11 @@ BUILD = build
 TARGET ?= radar_puffin
 TARGET_SOURCE_DIR = src/adapter/targets/$(TARGET)
 WEB_TARGET = $(BUILD)/libreecho-web
+# A target may carry web files of its own (src/adapter/targets/$(TARGET)/web).
+# stage-web copies them over the shared web tree, so only that product's image
+# serves them; a target without the directory stages the shared tree unchanged.
+WEB_STAGE = $(BUILD)/web
+WEB_TARGET_DIR = $(TARGET_SOURCE_DIR)/web
 # A target source replaces the shared daemon's built-in behaviour, so the
 # Makefile defines LE_<DAEMON>_TARGET only when that source is present.  Without
 # it the daemon compiles its default path and the object does not change.
@@ -166,6 +171,13 @@ GC_LDFLAGS ?= $(if $(filter Darwin,$(shell uname -s)),-Wl$(comma)-dead_strip,-Wl
 .PHONY: all adapters clean release provenance test install test-wyoming-protocol test-esphome check-esphomed-crypto test-voice-listening-feedback
 all: CPPFLAGS += -DLE_DEV_CONTROLS=1
 all: $(WEB_TARGET) $(LOGD_TARGET) adapters
+
+.PHONY: stage-web
+stage-web:
+	rm -rf $(WEB_STAGE)
+	mkdir -p $(WEB_STAGE)
+	cp -R web/. $(WEB_STAGE)/
+	if [ -d $(WEB_TARGET_DIR) ]; then cp -R $(WEB_TARGET_DIR)/. $(WEB_STAGE)/; fi
 
 # WEB_TLS_LIBS, like RADIOD_TLS_LIBS, must follow the objects for a static link.
 $(WEB_TARGET): $(OBJECTS)
@@ -1551,12 +1563,12 @@ test:
 	$(MAKE) all
 	ESPHOMED_TEST_TLS_PREFIX="$(ESPHOMED_TEST_TLS_PREFIX)" ESPHOMED_CRYPTO_PYTHON="$(ESPHOMED_CRYPTO_PYTHON)" ESPHOMED_AIO_PYTHON="$(ESPHOMED_AIO_PYTHON)" sh tests/run_tests.sh
 
-install: $(WEB_TARGET) $(LOGD_TARGET) adapters
+install: $(WEB_TARGET) $(LOGD_TARGET) adapters stage-web
 	install -d $(DESTDIR)$(PREFIX)/sbin $(DESTDIR)$(PREFIX)/share/libreecho/web $(DESTDIR)/etc/libreecho $(DESTDIR)/etc/init.d $(DESTDIR)/var/log/libreecho
 	install -m 0755 $(WEB_TARGET) $(DESTDIR)$(PREFIX)/sbin/libreecho-web
 	install -m 0755 $(LOGD_TARGET) $(DESTDIR)$(PREFIX)/sbin/libreecho-logd
 	install -m 0755 $(ADAPTER_TARGETS) $(DESTDIR)$(PREFIX)/sbin/
-	cp -R web/* $(DESTDIR)$(PREFIX)/share/libreecho/web/
+	cp -R $(WEB_STAGE)/. $(DESTDIR)$(PREFIX)/share/libreecho/web/
 	install -d $(DESTDIR)$(PREFIX)/share/libreecho/sounds
 	install -m 0644 sounds/*.raw $(DESTDIR)$(PREFIX)/share/libreecho/sounds/
 	install -m 0600 config/defaults.json $(DESTDIR)/etc/libreecho/web-config.json
@@ -1569,7 +1581,7 @@ clean:
 	rm -f $(BUILD)/libreecho-wyomingd $(BUILD)/libreecho-wyomingd-test $(BUILD)/test-wyomingd $(BUILD)/adapter/wyomingd.o
 	rm -f $(shell find $(BUILD) -name '*.d' 2>/dev/null)
 	rm -f $(BUILD)/.radiod-opus-flags
-	rm -rf $(BUILD)/opus-host-prefix $(BUILD)/led-core $(BUILD)/voice-history-harness
+	rm -rf $(BUILD)/opus-host-prefix $(BUILD)/led-core $(BUILD)/voice-history-harness $(BUILD)/web
 	rm -f $(BUILD)/tls.o $(BUILD)/tls_stub.o
 	rm -f $(CAPTURE_MUX_OBJECTS) $(RADIOD_OBJECTS) $(OBJECTS) $(NETWORKD_OBJECTS) $(TIMED_OBJECTS) $(AUDIOD_OBJECTS) $(MICD_OBJECTS) $(LEDD_OBJECTS) \
 		$(LOGD_OBJECTS) $(WATCHDOGD_OBJECTS) $(BTD_OBJECTS) $(AIRPLAYD_OBJECTS) $(TTSD_OBJECTS) \
