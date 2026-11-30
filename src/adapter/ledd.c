@@ -71,14 +71,28 @@
 #define RING_PIXELS 12
 #define METER_DEFAULT_HOLD_MS 1500U
 #define METER_MAX_HOLD_MS 10000U
-/* Listening direction cue.  Twelve pixels at 30 degrees each; the measured
-   front pair is 10/11, so pixel 11 is 15 degrees clockwise of front, pixel 10
-   is 15 degrees anticlockwise, and pixel 0 is one step clockwise of the pair.
-   The base ring stays dim so the pointer is the bright part of the cue. */
+/* Listening direction cue.  Twelve pixels at 30 degrees each, the measured
+   front-centre pair is 10/11 (#110).  The base ring stays dim so the pointer
+   is the bright part of the cue. */
 #define DIRECTION_DEFAULT_WIDTH_DEG 100U
 #define DIRECTION_BASE_PERCENT 40U
-#define RING_PIXEL_ZERO_DEG 45U
 #define RING_PIXEL_STEP_DEG 30U
+/*
+ * UNVERIFIED: the way the LED chain runs round the ring.  1 means pixel
+ * index increases clockwise viewed from above (10 -> 11 -> 0 going from the
+ * volume-down button towards the mute button), -1 the mirror image.
+ *
+ * Nothing in source fixes this.  ledd writes pixel i to IS31FL3236 channels
+ * 3i..3i+2 of the kernel's 36-byte frame; the driver only rotates that by
+ * the DTS "channel-offset" (3 on libreecho-radar-puffin.dts, the DTB the
+ * Dot boots too) and the DTS has no per-LED position.  The only hardware
+ * measurement is #110's: pixels 10 and 11 straddle the front, which holds
+ * either way.  micd's azimuths are measured (Radar, clockwise from the
+ * volume-down button, docs/MICROPHONE_ARCHITECTURE.md), so a talker at the
+ * mute button (90 degrees) must light pixels 1/2 when this is right.  Check
+ * that on Radar and on Dot and flip the sign here if the pointer mirrors.
+ */
+#define RING_CHAIN_DIRECTION 1
 /* Unlit gauge pixels keep a faint trace of the colour so the ring reads as a
    dial with an empty section rather than as a few disconnected pixels. */
 #define METER_TRACK_PERCENT 6U
@@ -2996,14 +3010,19 @@ static void update_pattern(struct daemon_context *ctx, double now);
 /*
  * The ring's front centre sits between pixels 10 and 11 (measured on hardware
  * for the idle indicator, #110).  Mic azimuths are clockwise from front, so
- * pixel i's centre is 45 + 30*i degrees, with pixel 11 at 15 degrees and
- * pixel 10 at 345.  This assumes the LED chain runs clockwise as viewed from
- * above; if a physical check shows the mirror image, negate the step.
+ * pixel i's centre is RING_CHAIN_DIRECTION * 30 * (i - 10.5) degrees: with a
+ * clockwise chain pixel 11 is at 15, pixel 10 at 345 and pixel 0 at 45; the
+ * mirror image swaps the sides.  See RING_CHAIN_DIRECTION for what is and is
+ * not verified about that sign.
  */
 static unsigned int direction_pixel_angle(size_t pixel)
 {
-    return (RING_PIXEL_ZERO_DEG +
-            RING_PIXEL_STEP_DEG * (unsigned int)pixel) % 360U;
+    /* Twice the angle keeps the half-pixel offset in integers. */
+    int doubled = RING_CHAIN_DIRECTION *
+                  (int)RING_PIXEL_STEP_DEG * (2 * (int)pixel - 21);
+    int angle = (doubled / 2) % 360;
+
+    return (unsigned int)(angle < 0 ? angle + 360 : angle);
 }
 
 static unsigned int direction_distance(unsigned int a, unsigned int b)

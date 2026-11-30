@@ -1171,12 +1171,21 @@ int main(void)
 
     /* ---- 9b. Listening direction cue: the bright segment follows the
        measured microphone azimuth, and the rest of the ring stays in the
-       Listening theme colour.  Pixel 11 is 15 degrees clockwise of front and
-       pixel 10 is 15 degrees anticlockwise, so a talker straight ahead lights
-       both equally. ------------------------------------------------------- */
-    require_condition(direction_pixel_angle(10) == 345U &&
-                      direction_pixel_angle(11) == 15U &&
-                      direction_pixel_angle(0) == 45U,
+       Listening theme colour.  Pixels 10 and 11 sit 15 degrees either side
+       of front, so a talker straight ahead lights both equally; which side
+       is which follows ledd's RING_CHAIN_DIRECTION (not yet verified on
+       hardware), and the side checks below follow it too. ----------------- */
+    require_condition(RING_CHAIN_DIRECTION == 1 || RING_CHAIN_DIRECTION == -1,
+                      "the chain direction must be +1 or -1");
+    require_condition(RING_CHAIN_DIRECTION == 1
+                          ? direction_pixel_angle(10) == 345U &&
+                            direction_pixel_angle(11) == 15U &&
+                            direction_pixel_angle(0) == 45U &&
+                            direction_pixel_angle(4) == 165U
+                          : direction_pixel_angle(10) == 15U &&
+                            direction_pixel_angle(11) == 345U &&
+                            direction_pixel_angle(0) == 315U &&
+                            direction_pixel_angle(4) == 195U,
                       "the ring pixel-to-azimuth mapping changed");
     reset(&ctx);
     fire(&ctx,
@@ -1207,12 +1216,20 @@ int main(void)
          "\"owner\":\"voice-listening\"}}");
     require_condition(ctx.pattern_azimuth == 90,
                       "a direction update must replace the azimuth");
-    require_condition(pixel_energy(ctx.rendered_pixels[1]) ==
-                      pixel_energy(ctx.rendered_pixels[2]),
-                      "a mute-side talker must light the two left pixels equally");
-    require_condition(pixel_energy(ctx.rendered_pixels[1]) >
-                      pixel_energy(ctx.rendered_pixels[7]),
-                      "the mute-side talker must be brighter than the far side");
+    {
+        /* 90 degrees lies between pixels 1/2 on a clockwise chain and
+           between 7/8 on the mirror image. */
+        size_t near_a = RING_CHAIN_DIRECTION == 1 ? 1U : 7U;
+        size_t near_b = RING_CHAIN_DIRECTION == 1 ? 2U : 8U;
+        size_t far = RING_CHAIN_DIRECTION == 1 ? 7U : 1U;
+
+        require_condition(pixel_energy(ctx.rendered_pixels[near_a]) ==
+                          pixel_energy(ctx.rendered_pixels[near_b]),
+                          "a mute-side talker must light its two pixels equally");
+        require_condition(pixel_energy(ctx.rendered_pixels[near_a]) >
+                          pixel_energy(ctx.rendered_pixels[far]),
+                          "the mute-side talker must be brighter than the far side");
+    }
 
     /* A diffuse field has no azimuth: the cue is the solid listening ring. */
     fire(&ctx,
