@@ -1003,6 +1003,7 @@ static void reset_network_health(struct daemon_ctx *ctx, long long now_ms)
 {
     le_gateway_probe_close(&ctx->gateway_probe);
     le_network_health_init(&ctx->health, NULL, now_ms);
+    ctx->gateway_probe_retried = 0;
     sync_health_state(ctx);
 }
 
@@ -1559,20 +1560,24 @@ static void check_network_health(struct daemon_ctx *ctx, long long now_ms)
 
     associated = !strcmp(ctx->state.state, "connected") &&
                  ctx->state.ssid[0] && ctx->state.link_up;
-    if (associated && (!ctx->state.ip[0] || !ctx->state.gateway[0])) {
+    /* Only a missing address is adopted.  A lease without a router option
+     * (isolated VLANs) is a complete lease, and an address without a route
+     * must never be handed to udhcpc: its deconfig flushes the working
+     * address, and a failed lease would leave none.  A missing route instead
+     * keeps feeding the liveness ladder below. */
+    if (associated && !ctx->state.ip[0]) {
         if (ctx->no_ip_since_ms == 0)
             ctx->no_ip_since_ms = now_ms;
     } else {
         ctx->no_ip_since_ms = 0;
     }
     if (associated && (ctx->dhcp.active || ctx->scan.active ||
-                       !ctx->state.ip[0] || !ctx->state.gateway[0])) {
+                       !ctx->state.ip[0])) {
         /* No DHCP owner: the boot-time helper only leases when its 45 s
          * carrier wait succeeds, and networkd never adopts an association it
          * did not drive.  Adopt an addressless but associated interface here
          * so a late association converges without user action. */
-        if (!ctx->dhcp.active && !ctx->scan.active &&
-            (!ctx->state.ip[0] || !ctx->state.gateway[0]) &&
+        if (!ctx->dhcp.active && !ctx->scan.active && !ctx->state.ip[0] &&
             !ctx->association.active &&
             !(ctx->recovery_configured &&
               (ctx->recovery.net_configured ||
@@ -1647,12 +1652,14 @@ static void finish_dhcp(struct daemon_ctx *ctx, int status, int timed_out)
          * and a failed lease must not touch the working Wi-Fi association. */
         refresh_interface_info(ctx);
         network_success = success && ctx->state.ip[0];
-        if (network_success) {
-            ctx->adopt_dhcp_next_ms = 0;
-        } else {
+        /* Either way the next adoption needs a fresh grace period and the
+         * retry backoff, so no outcome can turn into a udhcpc loop. */
+        ctx->no_ip_since_ms = 0;
+        ctx->adopt_dhcp_next_ms = monotonic_ms() + NETWORK_ADOPT_RETRY_MS;
+        if (network_success && !ctx->state.gateway[0])
+            le_log_info("networkd: DHCP adoption leased without a default route");
+        else if (!network_success)
             le_log_warn("networkd: DHCP adoption failed; retrying");
-            ctx->adopt_dhcp_next_ms = monotonic_ms() + NETWORK_ADOPT_RETRY_MS;
-        }
     } else {
         int previous = ctx->association.previous_network_id;
         int candidate = ctx->association.candidate_network_id;
@@ -1757,8 +1764,7 @@ static int start_dhcp(struct daemon_ctx *ctx, int release, int client_fd,
 static void maybe_adopt_dhcp(struct daemon_ctx *ctx, long long now_ms)
 {
     if (start_dhcp(ctx, 0, -1, 0, 0) == 0) {
-        le_log_info("networkd: associated without %s; adopting DHCP",
-                    ctx->state.ip[0] ? "a default route" : "IPv4");
+        le_log_info("networkd: associated without IPv4; adopting DHCP");
     } else {
         le_log_warn("networkd: DHCP adoption could not start: %s",
                     strerror(errno));

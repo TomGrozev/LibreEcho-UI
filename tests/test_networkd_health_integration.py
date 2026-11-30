@@ -184,7 +184,8 @@ def start_daemon(directory: Path, script: str, *, fail_reassociate=False,
                  preexisting_guard=False, reboot_fifo=False,
                  association_fails=False, scan_results="", fail_command="",
                  initial_connected=True, dhcp_success=False, no_ip=False,
-                 no_route=False):
+                 no_route=False, realistic_dhcp=False, dhcp_fail=False,
+                 lease_router=True, fail_route_restore=False):
     wpa_path = directory / "wpa.sock"
     adapter_path = directory / "network.sock"
     action_log = directory / "actions.log"
@@ -207,7 +208,39 @@ def start_daemon(directory: Path, script: str, *, fail_reassociate=False,
         "LIBREECHO_GATEWAY_PROBE_SCRIPT": script,
         "LIBREECHO_NETWORKD_TEST_ACTION_LOG": str(action_log),
     })
-    if dhcp_success or no_ip or no_route:
+    if realistic_dhcp:
+        # A BusyBox udhcpc run always starts with the lease script's
+        # "deconfig", which flushes the address and every route; only a
+        # successful lease puts the address (and, with a router option, the
+        # default route) back.  Every run is counted so a test can bound the
+        # number of DHCP children.
+        no_ip_flag = directory / "no-ip-flag"
+        no_route_flag = directory / "no-route-flag"
+        if no_ip:
+            no_ip_flag.write_text("1\n")
+        if no_route:
+            no_route_flag.write_text("1\n")
+        env["LIBREECHO_NETWORKD_TEST_NO_IP"] = str(no_ip_flag)
+        env["LIBREECHO_NETWORKD_TEST_NO_ROUTE"] = str(no_route_flag)
+        env["LIBREECHO_NETWORKD_TEST_ROUTE_LOG"] = str(
+            directory / "route-restores.log")
+        if fail_route_restore:
+            env["LIBREECHO_NETWORKD_TEST_FAIL_ROUTE"] = "1"
+        dhcp = directory / "dhcp-oracle"
+        body = "#!/bin/sh\n"
+        body += f"echo run >> {directory / 'dhcp-runs.log'}\n"
+        body += f": > {no_ip_flag}\n: > {no_route_flag}\n"
+        if dhcp_fail:
+            body += "exit 1\n"
+        else:
+            body += f"rm -f {no_ip_flag}\n"
+            if lease_router:
+                body += f"rm -f {no_route_flag}\n"
+            body += "exit 0\n"
+        dhcp.write_text(body)
+        dhcp.chmod(0o700)
+        env["LIBREECHO_NETWORKD_DHCP_ORACLE"] = str(dhcp)
+    elif dhcp_success or no_ip or no_route:
         dhcp = directory / "dhcp-success"
         body = "#!/bin/sh\n"
         if no_ip:
@@ -623,22 +656,90 @@ def test_late_association_adopts_dhcp():
             stop_daemon(process, wpa)
 
 
-def test_missing_default_route_is_adopted():
-    with tempfile.TemporaryDirectory(prefix="libreecho-networkd-route-") as temp:
+def dhcp_runs(directory: Path):
+    return len(read_actions(directory / "dhcp-runs.log"))
+
+
+def sample_status(adapter, seconds, request_id=100):
+    samples = []
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        samples.append(adapter_request(adapter, request_id, "status")["data"])
+        time.sleep(0.02)
+    return samples
+
+
+def test_lease_without_router_does_not_loop_dhcp():
+    with tempfile.TemporaryDirectory(prefix="libreecho-networkd-norouter-") as temp:
         directory = Path(temp)
-        # The interface keeps its address but loses the default route (an
-        # interface reset does this) and nothing else re-applies it; networkd
-        # must adopt DHCP until the route is back, not just when the address
-        # is missing.
+        # A late association on a network whose DHCP server sends no router
+        # option (an isolated IoT VLAN): adoption must lease once and treat
+        # "leased, no router" as done, not re-run DHCP (each run's deconfig
+        # flushes the address) in a loop.
         process, wpa, adapter, actions, reboot = start_daemon(
-            directory, "1,1,1,1,1,1,1,1", no_route=True)
+            directory, "1,1,1,1,1,1,1,1", no_ip=True, no_route=True,
+            realistic_dhcp=True, lease_router=False)
         try:
-            wait_for(lambda: adapter_request(adapter, 1, "status")["data"]
-                     ["gateway"] == "192.0.2.1",
-                     message="restored default route")
-            status = adapter_request(adapter, 2, "status")
+            wait_for(lambda: adapter_request(adapter, 1, "status")["data"]["ip"]
+                     == "192.0.2.10", message="adopted lease without router")
+            samples = sample_status(adapter, 1.5)
+            runs = dhcp_runs(directory)
+            assert runs <= 2, f"DHCP ran {runs} times for one routerless lease"
+            assert all(sample["ip"] == "192.0.2.10" for sample in samples), \
+                [sample["ip"] for sample in samples]
+            assert all(sample["gateway"] == "" for sample in samples)
+            assert read_actions(actions) == [], read_actions(actions)
+        finally:
+            stop_daemon(process, wpa)
+
+
+def test_address_without_route_is_never_flushed():
+    with tempfile.TemporaryDirectory(prefix="libreecho-networkd-keepaddr-") as temp:
+        directory = Path(temp)
+        # The interface has a working address but no default route, and the
+        # DHCP server does not answer.  networkd must not run DHCP for this:
+        # its deconfig would flush the address and a failed lease would turn
+        # "reachable on the LAN" into "no IP at all".
+        process, wpa, adapter, actions, reboot = start_daemon(
+            directory, "1,1,1,1,1,1,1,1", no_route=True,
+            realistic_dhcp=True, dhcp_fail=True)
+        try:
+            samples = sample_status(adapter, 1.5)
+            assert all(sample["ip"] == "192.0.2.10" for sample in samples), \
+                [sample["ip"] for sample in samples]
+            assert dhcp_runs(directory) == 0, dhcp_runs(directory)
+            assert (directory / "no-route-flag").exists()
+        finally:
+            stop_daemon(process, wpa)
+
+
+def test_route_lost_during_recovery_still_escalates():
+    with tempfile.TemporaryDirectory(prefix="libreecho-networkd-ladder-") as temp:
+        directory = Path(temp)
+        # Liveness fails after a healthy probe; once reassociation starts the
+        # default route disappears, DHCP fails and the route cannot be put
+        # back.  The missing route must keep feeding the ladder so it still
+        # reaches the interface reset and the supervised reboot, exactly as on
+        # the base branch.
+        process, wpa, adapter, actions, reboot = start_daemon(
+            directory, "1," + ",".join("0" for _ in range(32)),
+            realistic_dhcp=True, dhcp_fail=True, fail_route_restore=True)
+        try:
+            wait_for(lambda: "reassociate" in read_actions(actions),
+                     message="reassociation before the route is lost")
+            (directory / "no-route-flag").write_text("1\n")
+            # Route changes reach networkd as netlink events on a device; the
+            # fixture has none, so a status request makes it re-read state.
+            wait_for(lambda: adapter_request(adapter, 6, "status")["data"]
+                     ["gateway"] == "", message="lost default route seen")
+            wait_for(reboot.exists, timeout=5.0,
+                     message="supervised reboot with the route lost")
+            assert read_actions(actions) == [
+                "reassociate", "interface-down", "interface-up",
+                "reboot-request"], read_actions(actions)
+            status = adapter_request(adapter, 7, "status")
             assert status["data"]["ip"] == "192.0.2.10", status
-            assert not (directory / "no-route-flag").exists()
+            assert dhcp_runs(directory) == 0, dhcp_runs(directory)
         finally:
             stop_daemon(process, wpa)
 
@@ -685,7 +786,9 @@ def main():
     test_recovery_can_succeed_without_supervisor_request()
     test_explicit_commands_cancel_pending_recovery()
     test_late_association_adopts_dhcp()
-    test_missing_default_route_is_adopted()
+    test_lease_without_router_does_not_loop_dhcp()
+    test_address_without_route_is_never_flushed()
+    test_route_lost_during_recovery_still_escalates()
     test_single_lost_probe_reply_is_retried_before_failing()
     test_sustained_probe_failures_still_reassociate()
     test_persistent_reboot_guard_blocks_cross_boot_loop()
