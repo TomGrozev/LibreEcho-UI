@@ -656,6 +656,40 @@ def test_late_association_adopts_dhcp():
             stop_daemon(process, wpa)
 
 
+def test_missing_default_route_is_restored():
+    with tempfile.TemporaryDirectory(prefix="libreecho-networkd-route-") as temp:
+        directory = Path(temp)
+        # The interface keeps its address but loses the default route (the
+        # ladder's interface reset does this) and nothing else re-applies it.
+        # networkd must put the route back from the lease it already saw,
+        # without a DHCP run: udhcpc's deconfig would flush the working
+        # address, and a failed lease would leave none.
+        process, wpa, adapter, actions, reboot = start_daemon(
+            directory, ",".join("1" for _ in range(64)),
+            realistic_dhcp=True, dhcp_fail=True)
+        try:
+            wait_for(lambda: adapter_request(adapter, 1, "status")["data"]
+                     ["connectivity"] == "healthy", message="healthy lease")
+            (directory / "no-route-flag").write_text("1\n")
+            wait_for(lambda: adapter_request(adapter, 2, "status")["data"]
+                     ["gateway"] == "", message="lost default route seen")
+            samples = []
+
+            def restored():
+                status = adapter_request(adapter, 3, "status")["data"]
+                samples.append(status)
+                return status["gateway"] == "192.0.2.1"
+
+            wait_for(restored, message="restored default route")
+            assert all(sample["ip"] == "192.0.2.10" for sample in samples), \
+                [sample["ip"] for sample in samples]
+            assert not (directory / "no-route-flag").exists()
+            assert read_actions(directory / "route-restores.log")
+            assert dhcp_runs(directory) == 0, dhcp_runs(directory)
+        finally:
+            stop_daemon(process, wpa)
+
+
 def dhcp_runs(directory: Path):
     return len(read_actions(directory / "dhcp-runs.log"))
 
@@ -786,6 +820,7 @@ def main():
     test_recovery_can_succeed_without_supervisor_request()
     test_explicit_commands_cancel_pending_recovery()
     test_late_association_adopts_dhcp()
+    test_missing_default_route_is_restored()
     test_lease_without_router_does_not_loop_dhcp()
     test_address_without_route_is_never_flushed()
     test_route_lost_during_recovery_still_escalates()
