@@ -64,6 +64,8 @@ window.LeI18n.register('en', 'English', {
  'audio.boost.title': 'Speaker boost',
  'audio.boost.off': 'Off',
  'audio.boost.note': 'Makes the speaker louder. The speaker protection still limits loud passages.',
+ 'led.direction.title': 'Point the listening ring at the speaker',
+ 'led.direction.help': 'When the wake word is heard, show the ring in the Listening colour with a brighter segment pointing at whoever is speaking, instead of the red pulse.',
  'bt.wall_clock.title': 'Echo Wall Clock',
  'bt.wall_clock.toggle': 'Serve an Echo Wall Clock',
  'bt.wall_clock.status': 'Clock',

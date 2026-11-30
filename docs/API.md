@@ -1330,6 +1330,7 @@ requests retain their normal unavailable-adapter error behavior.
     "colour": { "r": 72, "g": 216, "b": 118 },
     "brightness": 70,
     "visualizer_enabled": true,
+    "listening_direction": false,
     "visualizer_active": false,
     "visualizer_owner": "",
     "visualizer_mood": "idle",
@@ -1355,6 +1356,14 @@ pattern, animation or steady state. `pixels` contains 12 entries on the
 physical IS31FL3236 ring. During an enabled audio-reactive frame these are the
 brightness-scaled colours currently sent to the hardware.
 
+`listening_direction` is the opt-in directional listening ring, persisted by
+`ledd` and off by default. Off, the wake word and local listening show the red
+pulse at the Listening theme brightness, and Home Assistant turns the Listening
+theme pulse. On, they show the ring in the Listening theme colour with a
+brighter segment pointing at `micd`'s selected talker beam (see
+`docs/MICROPHONE_ARCHITECTURE.md`), and a solid ring when no direction is
+confident.
+
 #### PUT /api/v1/led
 
 Update LED settings.
@@ -1366,9 +1375,13 @@ Update LED settings.
   "g": 0,
   "b": 0,
   "brightness": 80,
-  "visualizer_enabled": true
+  "visualizer_enabled": true,
+  "listening_direction": false
 }
 ```
+
+Every field is optional. A `visualizer_enabled` or `listening_direction` that
+is not a boolean is rejected with `400` and nothing is applied.
 
 #### PUT /api/v1/led/profile
 

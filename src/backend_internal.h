@@ -77,6 +77,9 @@ struct le_backend_ops {
     reports unsupported. */
  int (*owner_eq)(struct le_backend*,const char*,const int*);
  int (*speaker_boost)(struct le_backend*,int);
+ /* Opt-in directional listening ring (PR #531), held by ledd. Appended last
+    for the positional-init reason above; null reports unsupported. */
+ int (*led_listening_direction)(struct le_backend*,int);
 };
 struct le_backend { const struct le_backend_ops *ops; void *data; char mode[16]; };
 int le_mock_create(struct le_backend*,const char*,const char*,unsigned); int le_linux_create(struct le_backend*,const char*);

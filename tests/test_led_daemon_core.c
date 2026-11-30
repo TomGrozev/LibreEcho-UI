@@ -83,6 +83,11 @@ static unsigned int max_channel(const struct daemon_context *ctx)
     return maximum;
 }
 
+static unsigned int pixel_energy(struct pixel p)
+{
+    return (unsigned int)p.r + (unsigned int)p.g + (unsigned int)p.b;
+}
+
 static int all_dark(const struct daemon_context *ctx)
 {
     size_t i;
@@ -845,6 +850,59 @@ int main(void)
                           "the recovered idle mode must be persisted");
     }
 
+    /* ---- 8c. The directional listening ring is opt-in (PR #531 review):
+       off by default and in a state file that predates it, reported in
+       status, persisted when set, and a persist failure is reported and
+       reverted like the other settings. --------------------------------- */
+    reset(&ctx);
+    require_condition(!ctx.state.listening_direction,
+                      "the direction ring must be off by default");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"status\"}");
+    require_condition(strstr(last_response,
+                             "\"listening_direction\":false") != NULL,
+                      "status must report the direction ring as off");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"set_listening_direction\","
+               "\"args\":{\"enabled\":\"yes\"}}");
+    require_condition(!response_ok() && !ctx.state.listening_direction,
+                      "a non-boolean direction setting must be rejected");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"set_listening_direction\","
+               "\"args\":{\"enabled\":true}}");
+    require_condition(response_ok() && ctx.state.listening_direction,
+                      "turning the direction ring on must be accepted");
+    require_condition(state_file_contains("\"listening_direction\":1"),
+                      "the direction ring setting must be persisted");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"status\"}");
+    require_condition(strstr(last_response,
+                             "\"listening_direction\":true") != NULL,
+                      "status must report the direction ring as on");
+    {
+        struct led_state loaded;
+
+        boot_with_state(&loaded,
+                        "{\"current\":{\"r\":1,\"g\":2,\"b\":3,"
+                        "\"brightness\":40},\"listening_direction\":1}");
+        require_condition(loaded.listening_direction,
+                          "a saved direction ring setting must load");
+        boot_with_state(&loaded,
+                        "{\"current\":{\"r\":1,\"g\":2,\"b\":3,"
+                        "\"brightness\":40}}");
+        require_condition(!loaded.listening_direction,
+                          "an older state file must keep the red wake pulse");
+    }
+    require_condition(mkdir(STATE_TMP_PATH, 0700) == 0,
+                      "blocking the state temp path must succeed");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"set_listening_direction\","
+               "\"args\":{\"enabled\":false}}");
+    require_condition(!response_ok() && ctx.state.listening_direction,
+                      "a direction persist failure must be reported and reverted");
+    require_condition(rmdir(STATE_TMP_PATH) == 0,
+                      "unblocking the state temp path must succeed");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"set_listening_direction\","
+               "\"args\":{\"enabled\":false}}");
+    require_condition(response_ok() && !ctx.state.listening_direction &&
+                      state_file_contains("\"listening_direction\":0"),
+                      "turning the direction ring off must persist");
+
     /* ---- 9. Real v2 packet path: accept, stale rejection, legacy parity. */
     reset(&ctx);
     ctx.visualizer_enabled = 1;
@@ -1110,6 +1168,88 @@ int main(void)
         require_condition(s.idle_auto_off_minutes == 0,
                           "an invalid stored auto-off time is ignored");
     }
+
+    /* ---- 9b. Listening direction cue: the bright segment follows the
+       measured microphone azimuth, and the rest of the ring stays in the
+       Listening theme colour.  Pixels 10 and 11 sit 15 degrees either side
+       of front, so a talker straight ahead lights both equally; which side
+       is which follows ledd's RING_CHAIN_DIRECTION (not yet verified on
+       hardware), and the side checks below follow it too. ----------------- */
+    require_condition(RING_CHAIN_DIRECTION == 1 || RING_CHAIN_DIRECTION == -1,
+                      "the chain direction must be +1 or -1");
+    require_condition(RING_CHAIN_DIRECTION == 1
+                          ? direction_pixel_angle(10) == 345U &&
+                            direction_pixel_angle(11) == 15U &&
+                            direction_pixel_angle(0) == 45U &&
+                            direction_pixel_angle(4) == 165U
+                          : direction_pixel_angle(10) == 15U &&
+                            direction_pixel_angle(11) == 345U &&
+                            direction_pixel_angle(0) == 315U &&
+                            direction_pixel_angle(4) == 195U,
+                      "the ring pixel-to-azimuth mapping changed");
+    reset(&ctx);
+    fire(&ctx,
+         "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":"
+         "{\"name\":\"direction\",\"azimuth\":0,"
+         "\"r\":72,\"g\":185,\"b\":255,\"brightness\":100,"
+         "\"repeats\":0,\"profile\":\"listening\","
+         "\"owner\":\"voice-listening\"}}");
+    require_condition(response_ok() && ctx.pattern_active,
+                      "a direction pattern must take the ring");
+    require_condition(ctx.pattern_kind == PATTERN_DIRECTION &&
+                      ctx.pattern_has_azimuth && ctx.pattern_azimuth == 0,
+                      "the direction pattern must retain its azimuth");
+    require_condition(pixel_energy(ctx.rendered_pixels[10]) ==
+                      pixel_energy(ctx.rendered_pixels[11]),
+                      "a front talker must light the two front-centre pixels equally");
+    require_condition(pixel_energy(ctx.rendered_pixels[10]) >
+                      pixel_energy(ctx.rendered_pixels[5]),
+                      "the front talker must be brighter than the rear pixels");
+    require_condition(pixel_energy(ctx.rendered_pixels[5]) > 0U,
+                      "the non-pointer ring must stay dimly lit, not dark");
+
+    fire(&ctx,
+         "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":"
+         "{\"name\":\"direction\",\"azimuth\":90,"
+         "\"r\":72,\"g\":185,\"b\":255,\"brightness\":100,"
+         "\"repeats\":0,\"profile\":\"listening\","
+         "\"owner\":\"voice-listening\"}}");
+    require_condition(ctx.pattern_azimuth == 90,
+                      "a direction update must replace the azimuth");
+    {
+        /* 90 degrees lies between pixels 1/2 on a clockwise chain and
+           between 7/8 on the mirror image. */
+        size_t near_a = RING_CHAIN_DIRECTION == 1 ? 1U : 7U;
+        size_t near_b = RING_CHAIN_DIRECTION == 1 ? 2U : 8U;
+        size_t far = RING_CHAIN_DIRECTION == 1 ? 7U : 1U;
+
+        require_condition(pixel_energy(ctx.rendered_pixels[near_a]) ==
+                          pixel_energy(ctx.rendered_pixels[near_b]),
+                          "a mute-side talker must light its two pixels equally");
+        require_condition(pixel_energy(ctx.rendered_pixels[near_a]) >
+                          pixel_energy(ctx.rendered_pixels[far]),
+                          "the mute-side talker must be brighter than the far side");
+    }
+
+    /* A diffuse field has no azimuth: the cue is the solid listening ring. */
+    fire(&ctx,
+         "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":"
+         "{\"name\":\"direction\","
+         "\"r\":72,\"g\":185,\"b\":255,\"brightness\":100,"
+         "\"repeats\":0,\"profile\":\"listening\","
+         "\"owner\":\"voice-listening\"}}");
+    require_condition(!ctx.pattern_has_azimuth,
+                      "a direction without an azimuth must not point");
+    require_condition(pixel_energy(ctx.rendered_pixels[0]) ==
+                      pixel_energy(ctx.rendered_pixels[6]),
+                      "a diffuse field must leave the ring uniform");
+
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":"
+               "{\"name\":\"stop\",\"owner\":\"voice-listening\"}}");
+    require_condition(response_ok() && !ctx.pattern_active,
+                      "stopping the direction cue must release the ring");
+    require_condition(indicator_only(&ctx),
+                      "the ring must return to the idle base after listening");
 
     puts("LED daemon core: ok");
     return 0;
