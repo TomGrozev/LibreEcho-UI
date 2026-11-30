@@ -1175,6 +1175,31 @@ static void refresh_connected_rssi(struct bt_context *context)
     }
 }
 
+/*
+ * The wall clock becomes connectable but never opens the data channel: it
+ * waits to be called on RFCOMM 4 and answers once Discover arrives, so the
+ * partner opens the channel.  Only while the owner turned the clock on, and
+ * only to a known gadget (bt_gadget.h); the dial does not block.
+ */
+static void maybe_dial_gadget(struct bt_context *context,
+                              const uint8_t *address, uint8_t type)
+{
+    struct bt_device *device;
+    char text[18];
+
+    if (!context->profiles_opened ||
+        !le_profile_spp_enabled(&context->profiles))
+        return;
+    device = find_device(context, address, type);
+    if (!le_gadget_should_dial(&context->known_gadgets, address,
+                               device && device->paired,
+                               device ? device->name : NULL))
+        return;
+    address_text(address, text, sizeof(text));
+    if (le_profile_spp_connect(&context->profiles, address, type) == 0)
+        le_log_info("btd: dialling wall clock %s", text);
+}
+
 static void process_event(struct bt_context *context, uint16_t event,
                            const uint8_t *payload, size_t size)
 {
@@ -1249,23 +1274,7 @@ static void process_event(struct bt_context *context, uint16_t event,
             address_text(payload, address, sizeof(address));
             le_log_info("btd: MGMT device connected: address=%s type=%u",
                         address, payload[6]);
-            /*
-             * The wall clock becomes connectable but never opens the data
-             * channel: it waits to be called on RFCOMM 4 and answers once
-             * Discover arrives.  So the partner opens the channel.
-             */
-            if (context->profiles_opened &&
-                le_profile_spp_enabled(&context->profiles)) {
-                struct bt_device *known = find_device(context, payload,
-                                                      payload[6]);
-
-                if (le_gadget_should_dial(&context->known_gadgets, payload,
-                                          known && known->paired,
-                                          known ? known->name : NULL) &&
-                    le_profile_spp_connect(&context->profiles, payload,
-                                           payload[6]) == 0)
-                    le_log_info("btd: dialling wall clock %s", address);
-            }
+            maybe_dial_gadget(context, payload, payload[6]);
         }
         return;
     case MGMT_EV_DEVICE_DISCONNECTED: {
@@ -1400,6 +1409,11 @@ static void process_event(struct bt_context *context, uint16_t event,
             size_t i;
             if (saved)
                 saved->paired = 1;
+            /* Bonded over a link that is already up (a first pairing):
+             * there is no new connect event to dial on, so dial now. */
+            if (saved && saved->connected)
+                maybe_dial_gadget(context, key->address.address,
+                                  key->address.type);
             for (i = 0; i < context->link_key_count; ++i)
                 if (memcmp(&context->link_keys[i].key.address, &key->address,
                            sizeof(key->address)) == 0)

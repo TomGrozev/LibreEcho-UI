@@ -78,8 +78,9 @@ after ~58 s. Listening alone deadlocks: both sides wait.
 `btd` dials RFCOMM 4 only to a known gadget: an address that has answered
 `Discover` before (kept in `/data/libreecho/config/bluetooth.gadgets`), or a
 bonded device whose stored name is a wall clock's (`EchoWallClk…`, `EWC…`),
-which covers the first connect after pairing. Phones, headphones and LE links
-are never dialled. The dial is non-blocking: the socket joins `btd`'s poll set
+which covers the first connect after pairing. It dials when such a device
+connects, and when one that is already connected finishes bonding (a first
+pairing keeps its link). Phones, headphones and LE links are never dialled. The dial is non-blocking: the socket joins `btd`'s poll set
 and completes there, so a slow or refusing peer never stalls A2DP. A dial that
 has not completed after 15 s is dropped, and so is a session whose
 `Discover.Response` has not arrived after 15 s. A session that has answered is
