@@ -1073,6 +1073,7 @@ $(BUILD)/test-sbc-codec: tests/test_sbc_codec.c $(BUILD)/adapter/bt-sbc/sbc.o \
 
 $(BUILD)/test-sdp-wire-format: tests/test_sdp_wire_format.c \
 		$(BUILD)/adapter/bt_profile.o $(BUILD)/adapter/radio_resample.o \
+		$(BUILD)/adapter/bt_agt.o $(BUILD)/adapter/bt_gadget.o \
 		$(BUILD)/log.o \
 		$(BUILD)/adapter/bt-sbc/sbc.o \
 		$(BUILD)/adapter/bt-sbc/sbc_primitives.o \
@@ -1098,6 +1099,7 @@ $(BUILD)/test-bt-a2dp-source: tests/test_bt_a2dp_source.c \
 
 $(BUILD)/test-avdtp-wire-format: tests/test_avdtp_wire_format.c \
 		$(BUILD)/adapter/bt_profile.o $(BUILD)/adapter/radio_resample.o \
+		$(BUILD)/adapter/bt_agt.o $(BUILD)/adapter/bt_gadget.o \
 		$(BUILD)/log.o \
 		$(BUILD)/adapter/bt-sbc/sbc.o \
 		$(BUILD)/adapter/bt-sbc/sbc_primitives.o \
@@ -1111,6 +1113,7 @@ $(BUILD)/test-avdtp-wire-format: tests/test_avdtp_wire_format.c \
 
 $(BUILD)/test-avrcp-wire-format: tests/test_avrcp_wire_format.c \
 		$(BUILD)/adapter/bt_profile.o $(BUILD)/adapter/radio_resample.o \
+		$(BUILD)/adapter/bt_agt.o $(BUILD)/adapter/bt_gadget.o \
 		$(BUILD)/log.o \
 		$(BUILD)/adapter/bt-sbc/sbc.o \
 		$(BUILD)/adapter/bt-sbc/sbc_primitives.o \
