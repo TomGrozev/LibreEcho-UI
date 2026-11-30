@@ -63,5 +63,15 @@ window.LeI18n.register('de', 'Deutsch', {
  'audio.eq.help': 'Formt Musik und anderen Klang aus dem Lautsprecher. Eine Voreinstellung bewegt die Regler; das Bewegen eines Reglers wählt „Benutzerdefiniert“. Änderungen wirken sofort.',
  'audio.boost.title': 'Lautsprecher-Verstärkung',
  'audio.boost.off': 'Aus',
- 'audio.boost.note': 'Macht den Lautsprecher lauter. Der Lautsprecherschutz begrenzt laute Passagen weiterhin.'
+ 'audio.boost.note': 'Macht den Lautsprecher lauter. Der Lautsprecherschutz begrenzt laute Passagen weiterhin.',
+ 'bt.wall_clock.title': 'Echo Wall Clock',
+ 'bt.wall_clock.toggle': 'Echo Wall Clock bedienen',
+ 'bt.wall_clock.status': 'Uhr',
+ 'bt.wall_clock.connected': 'Verbunden',
+ 'bt.wall_clock.waiting': 'Nicht verbunden',
+ 'bt.wall_clock.off': 'Aus',
+ 'bt.wall_clock.help': 'Zeigt die Uhrzeit sowie Ihre Timer, Wecker und Erinnerungen auf einer gekoppelten Echo Wall Clock an. Koppeln Sie die Uhr, während ihr Licht gelb blinkt.',
+ 'bt.wall_clock.resync': 'Uhrzeit neu stellen',
+ 'bt.wall_clock.saved': 'Echo-Wall-Clock-Einstellung gespeichert',
+ 'bt.wall_clock.resyncing': 'Die Uhr stellt ihre Zeiger neu (etwa 3 Minuten)'
 });

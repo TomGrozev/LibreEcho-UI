@@ -63,5 +63,15 @@ window.LeI18n.register('en', 'English', {
  'audio.eq.help': 'Shapes music and other sound from the speaker. A preset moves the sliders; moving a slider makes it Custom. Changes apply as you make them.',
  'audio.boost.title': 'Speaker boost',
  'audio.boost.off': 'Off',
- 'audio.boost.note': 'Makes the speaker louder. The speaker protection still limits loud passages.'
+ 'audio.boost.note': 'Makes the speaker louder. The speaker protection still limits loud passages.',
+ 'bt.wall_clock.title': 'Echo Wall Clock',
+ 'bt.wall_clock.toggle': 'Serve an Echo Wall Clock',
+ 'bt.wall_clock.status': 'Clock',
+ 'bt.wall_clock.connected': 'Connected',
+ 'bt.wall_clock.waiting': 'Not connected',
+ 'bt.wall_clock.off': 'Off',
+ 'bt.wall_clock.help': 'Shows the time and your timers, alarms and reminders on a paired Echo Wall Clock. Pair the clock while its light flashes amber.',
+ 'bt.wall_clock.resync': 'Re-set clock time',
+ 'bt.wall_clock.saved': 'Echo Wall Clock setting saved',
+ 'bt.wall_clock.resyncing': 'The clock re-sets its hands (about 3 minutes)'
 });

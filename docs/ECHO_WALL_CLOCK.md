@@ -21,6 +21,18 @@ That capture is the authority for the message set below; the codec in
 The clock is a **Bluetooth Classic** gadget, not BLE. It appears only in a
 Classic (BR/EDR) inquiry.
 
+## Turning it on
+
+Echo Wall Clock support is **off by default**. Turn it on with the
+"Serve an Echo Wall Clock" switch on the Bluetooth page, or with
+`PUT /api/v1/bluetooth` and `{"wall_clock": true}`. `btd` keeps the choice in
+`/data/libreecho/config/bluetooth.wall-clock`.
+
+While it is off, `btd` publishes no SPP record, opens no RFCOMM channel 4
+listener, dials no device and does not poll `timerd`; Bluetooth audio behaves
+exactly as without this feature. Turning it off closes an open clock session
+at once.
+
 ## What LibreEcho provides
 
 - **SPP on RFCOMM channel 4**, served by the kernel (`CONFIG_BT_RFCOMM`),
@@ -32,8 +44,10 @@ Classic (BR/EDR) inquiry.
 - **Wall-clock state** (`bt_gadget.c`): the time to report and the set of
   active alerts, plus the once-per-ring `timers=active` semantics.
 
-`GET /api/v1/bluetooth` reports `profile_services.rfcomm` as `true` once the
-SPP listener is up, so the control centre can show it.
+`GET /api/v1/bluetooth` reports `profile_services.rfcomm` as `true` while the
+switch is on and the SPP listener is up, and `wall_clock.connected` while a
+clock is talking. SPP never changes `profile_state`: base Bluetooth health is
+SDP, A2DP sink and AVRCP.
 
 ## Connecting the clock
 
@@ -61,6 +75,16 @@ The partner opens the data channel. The clock becomes connectable, runs an SDP
 search for `0x1101`, then **waits to be called** on RFCOMM 4 and drops the link
 after ~58 s. Listening alone deadlocks: both sides wait.
 
+`btd` dials RFCOMM 4 only to a known gadget: an address that has answered
+`Discover` before (kept in `/data/libreecho/config/bluetooth.gadgets`), or a
+bonded device whose stored name is a wall clock's (`EchoWallClk…`, `EWC…`),
+which covers the first connect after pairing. Phones, headphones and LE links
+are never dialled. The dial is non-blocking: the socket joins `btd`'s poll set
+and completes there, so a slow or refusing peer never stalls A2DP. A dial that
+has not completed after 15 s is dropped, and so is a session whose
+`Discover.Response` has not arrived after 15 s. A session that has answered is
+never closed to make room for a new one.
+
 | Event | What LibreEcho sends |
 |---|---|
 | connect | `Discover`, then `ClearIndicator`, then the alerts it holds |
@@ -69,8 +93,8 @@ after ~58 s. Listening alone deadlocks: both sides wait.
 | timer paused / cancelled | `DeleteAlert(token)` |
 | countdown, alarm or reminder fires | `StateUpdate timers=active`, re-sent every 12 s while it rings |
 | ringing stopped | `StateUpdate timers=cleared` |
-| half hour, value changed | `StateUpdate timeinfo` |
-| `POST /api/v1/bluetooth/clock-resync` | clears the stored timeinfo so the next connect sends it |
+| once per half-hour slot while connected | `StateUpdate timeinfo` |
+| `POST /api/v1/bluetooth/clock-resync` | `StateUpdate timeinfo` now if connected, else on the next connect |
 
 `scheduledTime` is the alert's **end time**, local ISO-8601 with offset, not a
 duration. `timeinfo` carries **local** time: the clock ignores the offset and
@@ -87,8 +111,13 @@ Three details matter and are easy to get wrong:
 
 A `timeinfo` costs the clock a full twelve-hour sweep of its hands. One
 revolution of the minute hand measures ~17 s, so a sweep is ~204 s. It is
-therefore sent on the half hour, not on every reconnect; the clock keeps its
-own time in between.
+therefore sent once per half-hour slot (`now / 1800`) while a clock is
+connected, not on every reconnect; the clock keeps its own time in between.
+`/data/libreecho/config/gadget.timeinfo` is rewritten (atomically) only after
+a timeinfo actually went out.
+
+`btd` reads `timerd`'s timer list once a second only while a clock session is
+open, with a 200 ms I/O limit, so an idle device makes no `timerd` calls.
 
 ## Known gaps
 

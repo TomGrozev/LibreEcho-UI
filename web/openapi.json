@@ -1140,7 +1140,7 @@
      "Bluetooth"
     ],
     "summary": "Read Bluetooth controller, discovery, pairing, bond and profile-service state",
-    "description": "The response separates controller protocol capabilities from registered userspace profile services. Kernel RFCOMM, BNEP, or HIDP support alone does not make a profile service available. profile_state is pairing-only until SDP/profile services are installed and supervised. When the controller adapter is absent, the 200 response contains data.available=false and data.unavailable=true. The response includes address (live HCI address), address_factory (board-recorded address when available), and address_configured (persisted override; empty means no override).",
+    "description": "The response separates controller protocol capabilities from registered userspace profile services. Kernel RFCOMM, BNEP, or HIDP support alone does not make a profile service available. profile_state is pairing-only until SDP/profile services are installed and supervised. When the controller adapter is absent, the 200 response contains data.available=false and data.unavailable=true. The response includes address (live HCI address), address_factory (board-recorded address when available), and address_configured (persisted override; empty means no override). It also includes wall_clock {enabled, connected}: the Echo Wall Clock switch (default false) and whether a clock is connected; profile_services.rfcomm is true only while the switch is on and never affects profile_state.",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
@@ -1154,7 +1154,8 @@
     "tags": [
      "Bluetooth"
     ],
-    "summary": "Enable Bluetooth or update discoverable/connectable settings",
+    "summary": "Enable Bluetooth or update discoverable/connectable/wall_clock settings",
+    "description": "Send one boolean setting: enabled, discoverable, connectable, or wall_clock. wall_clock turns Echo Wall Clock support on or off (default off); while off btd publishes no SPP record, opens no RFCOMM channel 4 listener, dials nothing and does not poll timerd. btd stores the choice on /data.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
@@ -1284,7 +1285,7 @@
      "Bluetooth"
     ],
     "summary": "Force the wall clock to re-set its time",
-    "description": "Clears the stored timeinfo so the next gadget connection sends it. The clock answers a timeinfo by driving its hands from 12:00 to the given time, which takes about 204 seconds (12 x 17 s, measured), so use this after a daylight-saving change, a battery swap or a long power loss rather than routinely.",
+    "description": "Sends the current local time to a connected Echo Wall Clock now, or clears the stored timeinfo so the next connect sends it. 503 when Echo Wall Clock support is off or btd does not answer; 501 when the backend has no Bluetooth. The clock answers a timeinfo by driving its hands from 12:00 to the given time, which takes about 204 seconds (12 x 17 s, measured), so use this after a daylight-saving change, a battery swap or a long power loss rather than routinely.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
@@ -1293,6 +1294,9 @@
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
+     },
+     "501": {
+      "$ref": "#/components/responses/Error"
      },
      "503": {
       "$ref": "#/components/responses/Error"

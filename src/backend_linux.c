@@ -2215,6 +2215,8 @@ static int bluetooth(struct le_backend *b, struct le_bluetooth_state *o)
     (void)json_get_bool(response, "rfcomm", &o->profile_rfcomm);
     (void)json_get_bool(response, "bnep", &o->profile_bnep);
     (void)json_get_bool(response, "hidp", &o->profile_hidp);
+    (void)json_get_bool(response, "wall_clock_enabled", &o->wall_clock_enabled);
+    (void)json_get_bool(response, "wall_clock_connected", &o->wall_clock_connected);
     bluetooth_parse_devices(response, "\"discovered\"", o->discovered,
                             &o->discovered_count);
     bluetooth_parse_devices(response, "\"known_devices\"", o->known,
@@ -2365,6 +2367,11 @@ static int bluetooth_clock_resync(struct le_backend *b)
 {
     (void)b;
     return adapter_json_command(LE_ADAPTER_BLUETOOTH_SOCK, "clock_resync", NULL);
+}
+
+static int bluetooth_wall_clock(struct le_backend *b, int enabled)
+{
+    return bluetooth_controller_setting(b, "set_wall_clock", enabled);
 }
 
 static int bluetooth_pairing_mode(struct le_backend *b, int enabled)
@@ -3584,7 +3591,7 @@ static const struct le_backend_ops ops = {
     bluetooth, bluetooth_set, bluetooth_scan, bluetooth_pair,
     bluetooth_unpair, bluetooth_disconnect, bluetooth_pairing_response,
     bluetooth_discoverable, bluetooth_connectable, bluetooth_pairing_mode,
-    bluetooth_clock_resync,
+    bluetooth_clock_resync, bluetooth_wall_clock,
     airplay, airplay_set, playback,
     linux_reboot, linux_shutdown, factory_reset, tick, control,
     spotify, spotify_set,

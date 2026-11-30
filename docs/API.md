@@ -2958,6 +2958,18 @@ The response also includes `address`, `address_factory`, and
 `address_factory` is the board-recorded address when available, and
 `address_configured` is the persisted override (empty means no override).
 
+The response also includes `wall_clock`, the Echo Wall Clock support (see
+`docs/ECHO_WALL_CLOCK.md`):
+
+```json
+{ "wall_clock": { "enabled": false, "connected": false } }
+```
+
+`enabled` is the owner's switch and is `false` until it is turned on.
+`connected` is `true` while a clock has answered on RFCOMM channel 4. The SPP
+service only appears in `profile_services.rfcomm` while the switch is on; it
+never affects `profile_state`.
+
 #### PUT /api/v1/bluetooth
 
 Update one controller setting:
@@ -2971,6 +2983,40 @@ the controller is explicit and is limited to one activation attempt per boot.
 A successful `enabled` change is saved as the `bluetooth` integration (the same
 setting as `PUT /api/v1/integrations/bluetooth`), so it survives a reboot; if
 the save fails the response is 503 `io_error`.
+
+`wall_clock` turns Echo Wall Clock support on or off:
+
+```json
+{ "wall_clock": true }
+```
+
+It is off by default. While it is off, `btd` publishes no SPP record, opens no
+RFCOMM channel 4 listener, dials no device and does not poll `timerd`. When it
+is on, `btd` dials RFCOMM 4 only to a device that has answered as a gadget
+before, or to a bonded device whose stored name is an Echo Wall Clock's, never
+to phones or headphones. `btd` keeps the choice in
+`/data/libreecho/config/bluetooth.wall-clock`, so it survives a reboot.
+Turning it off closes any open clock session at once. If `btd` cannot store
+the choice the response is 501.
+
+#### POST /api/v1/bluetooth/clock-resync
+
+Re-set the Echo Wall Clock's time:
+
+```json
+{}
+```
+
+A connected clock is sent the current local time at once; otherwise the
+stored last-sent time is cleared, so the next connect sends it. The clock
+answers a time update by driving its hands round from 12:00, which takes about
+204 seconds, so this is meant for a daylight-saving change, a battery swap or
+a long power loss rather than routine use. `btd` already sends the time once
+per half hour while a clock is connected.
+
+Returns `200` with `{ "resynced": true }`. Returns `503` when Echo Wall Clock
+support is off or `btd` is not answering, and `501` on a backend without
+Bluetooth.
 
 #### POST /api/v1/bluetooth/pairing-mode
 
