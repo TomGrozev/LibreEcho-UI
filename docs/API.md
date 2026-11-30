@@ -3487,9 +3487,9 @@ recovery routes included) bypasses the management auth/CSRF gate.
   `set_idle_mode`; a missing or unknown mode is `400`. The default is
   `indicator`: the two front-centre pixels lit green at 20% brightness while the
   device is idle and listening for the wake word. `off` is fully dark; `always` lights
-  the whole ring in the saved colour; `aurora` gently cycles the whole ring through
-  a cyan-free 12-stop ambient pendulum loop (emerald, warm gold, amber, coral,
-  ruby, magenta, deep violet and back over 4 minutes) at the saved brightness,
+  the whole ring in the saved colour; `aurora` slowly cycles the whole ring from
+  emerald through chartreuse and warm gold to amber and back (160 s per loop,
+  clear of the blue, violet, pink and red state colours) at the saved brightness,
   capped by night mode and paused by idle auto-off. On the first boot of 0.14, `ledd` resets
   the idle mode of every existing device to `indicator` once (the persisted
   `idle.policy` marker records that this happened); a mode the owner chooses

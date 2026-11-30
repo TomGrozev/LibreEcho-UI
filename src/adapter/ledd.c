@@ -103,14 +103,17 @@
 #define IDLE_MODE_INDICATOR 1
 #define IDLE_MODE_ALWAYS    2
 #define IDLE_MODE_AURORA    3
-/* Slow cyan-free ambient colour cycle across the whole ring when idle_mode is
-   IDLE_MODE_AURORA.  Twelve evenly spaced stops form a 4-minute pendulum loop
-   (emerald -> gold -> amber -> coral -> ruby -> magenta -> violet -> back);
-   200 ms pacing keeps transitions smooth while output_flush() skips unchanged
-   frames. */
-#define IDLE_AURORA_FRAME_MS 200
+/* Slow ambient colour cycle across the whole ring when idle_mode is
+   IDLE_MODE_AURORA.  It stays within green -> gold -> amber: no state uses
+   those as a whole-ring colour, while reds, pinks and violets mean mute,
+   error, do-not-disturb or thinking and light blue / cyan means listening.
+   Eight stops 20 s apart form a symmetric 160 s pendulum loop.  At this speed
+   a channel moves at most 4 of 255 per second (emerald <-> moss green), so a
+   400 ms frame steps at most 1.6 input units (about 1% of the light after
+   gamma-2): too small to see as a step, at half the wakeups of 200 ms. */
+#define IDLE_AURORA_FRAME_MS 400
 #define IDLE_AURORA_STEP_SECONDS 20.0
-#define IDLE_AURORA_STOPS 12U
+#define IDLE_AURORA_STOPS 8U
 /* The two pixels either side of the ring's front centre, green at 20%
    brightness.  Pixel 0 sits one step off centre; pixels 10 and 11 were
    identified on hardware as the front-centre pair. */
@@ -2688,26 +2691,23 @@ static unsigned int aurora_mix(unsigned int from, unsigned int to, double p)
     return v <= 0.0 ? 0U : v >= 255.0 ? 255U : (unsigned int)(v + 0.5);
 }
 
-/* Calm ambient colour cycle across the whole ring: emerald, warm gold, amber,
-   coral, ruby, magenta and deep violet, gliding back in a pendulum loop.
-   Light blue / cyan is deliberately omitted so the Listening state stays
-   unmistakably distinct. Drawn through hardware_apply(), so master brightness,
-   night mode, calibration, gamma-2 and IS31 fine smoothing all apply. */
+/* Calm ambient colour cycle across the whole ring: emerald, moss green,
+   chartreuse, warm gold and amber, then back the same way.  Reds, pinks,
+   violets and light blue / cyan are deliberately left out so mute, error,
+   do-not-disturb, thinking and listening stay unmistakable. Drawn through
+   hardware_apply(), so master brightness, night mode, calibration, gamma-2
+   and IS31 fine smoothing all apply. */
 static void apply_idle_aurora(struct daemon_context *ctx, double now)
 {
     static const struct led_rgb palette[IDLE_AURORA_STOPS] = {
         { 32U, 255U, 112U}, /* emerald */
-        {112U, 255U,  48U}, /* moss emerald */
+        {112U, 255U,  48U}, /* moss green */
+        {184U, 255U,  32U}, /* chartreuse */
         {255U, 204U,  26U}, /* warm gold */
-        {255U, 109U,  15U}, /* amber */
-        {255U,  66U,  58U}, /* coral */
-        {255U,  38U, 135U}, /* ruby */
-        {255U,  36U, 255U}, /* magenta */
-        {150U,  30U, 255U}, /* deep violet */
-        {255U,  36U, 255U}, /* magenta (return) */
-        {255U,  38U, 135U}, /* ruby (return) */
-        {255U,  80U,  36U}, /* warm amber (return) */
-        {255U, 255U,  39U}  /* gold-green (return) */
+        {255U, 140U,  16U}, /* amber */
+        {255U, 204U,  26U}, /* warm gold (return) */
+        {184U, 255U,  32U}, /* chartreuse (return) */
+        {112U, 255U,  48U}  /* moss green (return) */
     };
     double elapsed = now - ctx->idle_aurora_started;
     double period = IDLE_AURORA_STEP_SECONDS * (double)IDLE_AURORA_STOPS;

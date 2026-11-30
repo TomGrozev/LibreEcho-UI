@@ -1111,7 +1111,7 @@ int main(void)
                           "an invalid stored auto-off time is ignored");
     }
 
-    /* ---- 11. Aurora idle mode: smooth cyan-free colour cycle at the saved
+    /* ---- 11. Aurora idle mode: smooth green/gold/amber cycle at the saved
        brightness, persisted across boots, capped by night mode, paused by
        idle auto-off and brightness 0, and continuous across pre-emption. --- */
     reset(&ctx);
@@ -1139,9 +1139,9 @@ int main(void)
                           "aurora idle mode must survive a reboot");
     }
     {
-        struct pixel at_start, at_wrap;
+        struct pixel at_start, at_wrap, at_out, prev;
         size_t i;
-        unsigned int sec;
+        unsigned int frame;
 
         ctx.idle_aurora_started = 100.0;
         apply_base_state(&ctx, 100.0); /* stop 0: emerald */
@@ -1154,29 +1154,52 @@ int main(void)
                                   ctx.rendered_pixels[i].b == at_start.b,
                               "aurora draws uniformly across the whole ring");
         }
-        apply_base_state(&ctx, 160.0); /* stop 3: amber */
+        apply_base_state(&ctx, 160.0); /* stop 3: warm gold */
+        require_condition(ctx.rendered_pixels[0].r >= ctx.rendered_pixels[0].g &&
+                              ctx.rendered_pixels[0].g > ctx.rendered_pixels[0].b,
+                          "aurora glides to warm gold");
+        apply_base_state(&ctx, 180.0); /* stop 4: amber, the turning point */
         require_condition(ctx.rendered_pixels[0].r > ctx.rendered_pixels[0].g &&
-                              ctx.rendered_pixels[0].r > ctx.rendered_pixels[0].b,
-                          "aurora glides to warm red-dominant amber");
-        apply_base_state(&ctx, 240.0); /* stop 7: deep violet */
-        require_condition(ctx.rendered_pixels[0].b > ctx.rendered_pixels[0].r &&
-                              ctx.rendered_pixels[0].b > ctx.rendered_pixels[0].g,
-                          "aurora glides to blue-dominant deep violet");
-        apply_base_state(&ctx, 340.0); /* full 240 s wrap */
+                              ctx.rendered_pixels[0].g > ctx.rendered_pixels[0].b,
+                          "aurora turns at amber");
+        apply_base_state(&ctx, 140.0); /* stop 2 outbound: chartreuse */
+        at_out = ctx.rendered_pixels[0];
+        apply_base_state(&ctx, 220.0); /* stop 6 on the way back */
+        require_condition(ctx.rendered_pixels[0].r == at_out.r &&
+                              ctx.rendered_pixels[0].g == at_out.g &&
+                              ctx.rendered_pixels[0].b == at_out.b,
+                          "aurora returns the way it came (pendulum)");
+        apply_base_state(&ctx, 260.0); /* full 160 s wrap */
         at_wrap = ctx.rendered_pixels[0];
         require_condition(at_wrap.r == at_start.r &&
                               at_wrap.g == at_start.g &&
                               at_wrap.b == at_start.b,
                           "aurora must wrap seamlessly after one full period");
 
-        /* Cyan-free across the entire 240 s cycle at full brightness so
-           Listening (light blue) stays visually distinct. */
+        /* Across the whole cycle at full brightness, frame by frame: never
+           blue-led (listening cyan, thinking violet, error/DND pink) and
+           never a red without green (mute, DND, error, night), and each
+           frame moves only a little. */
         ctx.state.current.brightness = 100U;
-        for (sec = 0U; sec < 240U; sec++) {
-            apply_base_state(&ctx, 100.0 + (double)sec);
-            require_condition(!(ctx.rendered_pixels[0].g >= 80U &&
-                                ctx.rendered_pixels[0].b >= 80U),
-                              "aurora must stay clear of light-blue cyan");
+        apply_base_state(&ctx, 100.0);
+        prev = ctx.rendered_pixels[0];
+        for (frame = 0U; frame <= 400U; frame++) {
+            struct pixel px;
+            unsigned int top;
+
+            apply_base_state(&ctx, 100.0 + (double)frame *
+                                       (double)IDLE_AURORA_FRAME_MS / 1000.0);
+            px = ctx.rendered_pixels[0];
+            top = px.r > px.g ? px.r : px.g;
+            require_condition(px.b * 2U < top,
+                              "aurora must stay clear of blue, violet and pink");
+            require_condition(px.g * 4U >= px.r,
+                              "aurora must stay clear of the mute and alert reds");
+            require_condition(abs((int)px.r - (int)prev.r) <= 4 &&
+                                  abs((int)px.g - (int)prev.g) <= 4 &&
+                                  abs((int)px.b - (int)prev.b) <= 4,
+                              "aurora frames must step smoothly");
+            prev = px;
         }
     }
     /* Night mode caps Aurora output just like always-on. */
