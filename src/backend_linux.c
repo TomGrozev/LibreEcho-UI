@@ -1628,6 +1628,10 @@ static int led(struct le_backend *b, struct le_led_state *o)
     if (json_get_bool(response, "visualizer_enabled",
                       &o->visualizer_enabled) <= 0)
         o->visualizer_enabled = 1;
+    /* Off unless ledd says it is on: an older ledd has no direction ring. */
+    if (json_get_bool(response, "listening_direction",
+                      &o->listening_direction) <= 0)
+        o->listening_direction = 0;
     (void)json_get_string(response, "pattern", o->pattern, sizeof(o->pattern));
     (void)json_get_string(response, "visualizer_owner",
                           o->visualizer_owner, sizeof(o->visualizer_owner));
@@ -1761,6 +1765,18 @@ static int visualizer_enabled(struct le_backend *b, int enabled)
              enabled ? "true" : "false");
     return adapter_json_command(LE_ADAPTER_LED_SOCK,
                                 "set_visualizer_enabled", args);
+}
+
+static int led_listening_direction(struct le_backend *b, int enabled)
+{
+    char args[64];
+    (void)b;
+    if (enabled != 0 && enabled != 1)
+        return LE_INVALID;
+    snprintf(args, sizeof(args), "{\"enabled\":%s}",
+             enabled ? "true" : "false");
+    return adapter_json_command(LE_ADAPTER_LED_SOCK,
+                                "set_listening_direction", args);
 }
 
 static int boot_led(struct le_backend *b, const struct le_led_profile *profile)
@@ -3596,7 +3612,8 @@ static const struct le_backend_ops ops = {
     timer_sunrise_get, timer_sunrise_set,
     sendspin_set_unpaired,
     do_not_disturb,
-    owner_eq, speaker_boost
+    owner_eq, speaker_boost,
+    led_listening_direction
 };
 
 int le_linux_create(struct le_backend *b, const char *cfg)

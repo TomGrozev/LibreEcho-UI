@@ -63,5 +63,7 @@ window.LeI18n.register('en', 'English', {
  'audio.eq.help': 'Shapes music and other sound from the speaker. A preset moves the sliders; moving a slider makes it Custom. Changes apply as you make them.',
  'audio.boost.title': 'Speaker boost',
  'audio.boost.off': 'Off',
- 'audio.boost.note': 'Makes the speaker louder. The speaker protection still limits loud passages.'
+ 'audio.boost.note': 'Makes the speaker louder. The speaker protection still limits loud passages.',
+ 'led.direction.title': 'Point the listening ring at the speaker',
+ 'led.direction.help': 'When the wake word is heard, show the ring in the Listening colour with a brighter segment pointing at whoever is speaking, instead of the red pulse.'
 });
