@@ -39,12 +39,16 @@
 #define JOBS 8
 #define JOB_TIMER 7
 #define JOB_TIMER_RETIRED 8
-/* micd beam snapshot for the Home Assistant listening cue; the same source
- * the wake and local voice cues use. */
+/* micd beam snapshot for the opt-in directional listening cue (ledd
+ * "listening_direction"); the same source the wake and local voice cues use.
+ * One query is in flight at a time and a snapshot older than
+ * DIRECTION_STALE_MS, not running or below DIRECTION_MIN_CONTRAST_DB counts
+ * as no confidence: the ring drops back to the solid listening colour. */
 #define JOB_MIC_BEAMS 17
-#define MICD_SOCK "/run/libreecho/mic.sock"
 #define DIRECTION_POLL_MS 300
 #define DIRECTION_MOVE_DEG 12
+#define DIRECTION_STALE_MS 500
+#define DIRECTION_MIN_CONTRAST_DB 2
 #define RING_SAMPLES 48000U
 #define MEDIA_KEY 1U
 #define MUTE_KEY 2U
@@ -136,7 +140,10 @@ struct state {
  /* Room level sensor (#399), opt-in through esphome_room_level_sensor; the LEQ window and what was last published. */
  int ble_proxy,room_level_sensor,level_known,level_sent_ok;float level_db,level_sent_db;double level_sum;unsigned level_n;uint64_t level_at,level_sent_at;
  const char *agent_path;
- uint64_t direction_poll;int direction_last;
+ /* Directional listening cue: led_direction mirrors ledd's opt-in setting
+  * (polled with the brightness); direction_turn latches it for the current
+  * turn. direction_last is the azimuth shown, -1 the solid ring, -2 nothing yet. */
+ const char *mic_path;uint64_t direction_poll;int direction_last,led_direction,direction_turn;
 };
 static struct state S;static struct le_ble_proxy B;static volatile sig_atomic_t running=1,reload_config;
 static void sigstop(int sig){if(sig==SIGHUP)reload_config=1;else running=0;}
@@ -270,16 +277,29 @@ static void settings_sync(void){for(unsigned i=0;i<4;i++){int v=0,known=setting_
  S.set_sent_known[i]=known;S.set_sent_value[i]=v;
  for(unsigned k=0;k<CLIENTS;k++)if(S.clients[k].fd>=0&&S.clients[k].states)setting_send(&S.clients[k],i);}reply_sync();}
 /* Listening cue: a dim ring in the Listening theme with a brighter segment
- * pointing at the selected talker beam. Falls back to the solid ring when
- * micd has no confident direction or cannot be reached. */
+ * pointing at the selected talker beam, or the solid ring when micd has no
+ * confident direction or cannot be reached. */
 static void direction_cue(int have_azimuth,int azimuth){char a[192];
  if(have_azimuth)snprintf(a,sizeof a,"{\"name\":\"direction\",\"azimuth\":%d,\"r\":72,\"g\":185,\"b\":255,\"brightness\":100,\"repeats\":0,\"profile\":\"listening\",\"owner\":\"esphome\"}",azimuth);
  else snprintf(a,sizeof a,"{\"name\":\"direction\",\"r\":72,\"g\":185,\"b\":255,\"brightness\":100,\"repeats\":0,\"profile\":\"listening\",\"owner\":\"esphome\"}");
  (void)job(S.led_path,"pattern",a,0,0);}
-static void listening_cue(void){if(job(MICD_SOCK,"beams","{}",JOB_MIC_BEAMS,0)<0&&S.direction_last==-2){direction_cue(0,0);S.direction_last=-1;}}
-/* While a turn is listening, re-read the beam snapshot so the segment
- * follows a talker who moves; only re-send when the chosen beam changes. */
-static void direction_tick(void){if(!(S.turn==1||S.turn==2)){S.direction_last=-2;return;}if(S.now<S.direction_poll)return;S.direction_poll=S.now+DIRECTION_POLL_MS;listening_cue();}
+static void direction_solid(void){if(S.direction_last!=-1){direction_cue(0,0);S.direction_last=-1;}}
+/* Apply one beam snapshot (NULL: the query failed or timed out). */
+static void direction_result(const char *rx){int ok=0,running=0,contrast=0,azimuth=-1;long long age=-1;
+ int confident=rx&&json_get_bool(rx,"ok",&ok)>0&&ok&&json_get_bool(rx,"running",&running)>0&&running&&json_get_int64(rx,"age_ms",&age)>0&&age>=0&&age<=DIRECTION_STALE_MS&&json_get_int(rx,"contrast_db",&contrast)>0&&contrast>=DIRECTION_MIN_CONTRAST_DB&&json_get_int(rx,"selected_deg",&azimuth)>0&&azimuth>=0&&azimuth<360;
+ if(!confident){direction_solid();return;}
+ if(S.direction_last>=0){int delta=azimuth-S.direction_last;if(delta<0)delta=-delta;if(delta>180)delta=360-delta;if(delta<DIRECTION_MOVE_DEG)return;}
+ direction_cue(1,azimuth);S.direction_last=azimuth;}
+static int direction_in_flight(void){for(unsigned i=0;i<JOBS;i++)if(S.jobs[i].fd>=0&&S.jobs[i].kind==JOB_MIC_BEAMS)return 1;return 0;}
+/* While a turn is listening, re-read the beam snapshot every DIRECTION_POLL_MS
+ * so the segment follows a talker who moves; re-send only when the beam moves
+ * DIRECTION_MOVE_DEG or more. Never more than one query in flight, so a
+ * stalled micd holds at most one of the JOBS slots. */
+static void direction_tick(void){if(!S.direction_turn||!(S.turn==1||S.turn==2)){S.direction_turn=0;S.direction_last=-2;return;}
+ if(S.now>=S.direction_poll&&!direction_in_flight()){S.direction_poll=S.now+DIRECTION_POLL_MS;if(job(S.mic_path,"beams","{}",JOB_MIC_BEAMS,0)<0)direction_solid();}}
+/* Every listening turn, device or server wake, starts its ring here: the
+ * default theme pulse, or with the opt-in direction cue the tracked ring. */
+static void listening_start(void){S.direction_last=-2;S.direction_poll=0;S.direction_turn=S.led_direction;if(!S.direction_turn)profile("listening");else direction_tick();}
 static void states_send(struct client *c){unsigned char b[64];struct ep_writer w={b,sizeof b,0,0};float f=(float)S.volume/100.0f;uint32_t bits;memcpy(&bits,&f,4);
  ep_fixed32(&w,1,MEDIA_KEY);ep_uint(&w,2,S.playing?2:S.radio_state);ep_fixed32(&w,3,bits);ep_uint(&w,4,S.output_muted);if(S.last_audio_status)(void)send_writer(c,64,&w);
  w.length=0;ep_fixed32(&w,1,MUTE_KEY);ep_uint(&w,2,mic_muted());(void)send_writer(c,26,&w);
@@ -360,7 +380,7 @@ static int voice_start(uint64_t sample,int continued){unsigned char b[256];struc
     already detected here, so HA must start at STT -- with no HA wake engine the
     run otherwise fails instantly with wake-engine-missing. */
  ep_uint(&w,3,1);if(!continued)ep_string(&w,5,"Alexa");if(send_writer(&S.clients[S.owner],90,&w))return -1;
- S.capture_next=sample>3200?sample-3200:0;if(S.capture_next<S.ring_first)S.capture_next=S.ring_first;S.turn=1;S.turn_deadline=S.now+S.turn_limit;S.continue_turn=S.run_end=S.early_tts=S.tts_done=0;S.tts_url[0]=S.next_url[0]=0;S.announcement=0;S.pipeline=1;S.voice_open=1;if(!continued)event_send(ACTIVITY_VOICE_KEY,"wake_word");event_send(ACTIVITY_VOICE_KEY,"listening");S.direction_last=-2;S.direction_poll=0;status_write();return 0;
+ S.capture_next=sample>3200?sample-3200:0;if(S.capture_next<S.ring_first)S.capture_next=S.ring_first;S.turn=1;S.turn_deadline=S.now+S.turn_limit;S.continue_turn=S.run_end=S.early_tts=S.tts_done=0;S.tts_url[0]=S.next_url[0]=0;S.announcement=0;S.pipeline=1;S.voice_open=1;if(!continued)event_send(ACTIVITY_VOICE_KEY,"wake_word");event_send(ACTIVITY_VOICE_KEY,"listening");listening_start();status_write();return 0;
 }
 /* Server-side wake (esphome_server_wake, off by default): open an ESPHome run with
  * USE_VAD|USE_WAKE_WORD and no phrase, then stream the mic continuously so Home
@@ -370,7 +390,7 @@ static int server_listen_start(void){unsigned char b[160];struct ep_writer w={b,
  if(!S.server_wake||!S.ha_selected||S.owner<0||S.turn||mic_muted()||S.now<S.server_retry)return -1;
  ep_uint(&w,1,1);ep_string(&w,2,S.conversation);ep_uint(&w,3,3);if(send_writer(&S.clients[S.owner],90,&w)){S.server_retry=S.now+1000;return -1;}
  from=S.ring_end>16000?S.ring_end-16000:0;if(from<S.ring_first)from=S.ring_first;S.capture_next=from;
- S.turn=1;S.server_turn=1;S.turn_deadline=S.now+S.turn_limit;S.continue_turn=S.run_end=S.early_tts=S.tts_done=0;S.tts_url[0]=S.next_url[0]=0;S.announcement=0;S.pipeline=1;profile("listening");status_write();return 0;
+ S.turn=1;S.server_turn=1;S.turn_deadline=S.now+S.turn_limit;S.continue_turn=S.run_end=S.early_tts=S.tts_done=0;S.tts_url[0]=S.next_url[0]=0;S.announcement=0;S.pipeline=1;listening_start();status_write();return 0;
 }
 static int playback_start(const char *url){if(!url[0]||S.playing)return -1;if(esp_playback_start(&S.playback,url,S.bus_path,S.ca_path,S.now)<0){esp_playback_close(&S.playback);return -1;}S.playing=1;S.turn=4;all_states();event_send(ACTIVITY_PLAYBACK_KEY,"started");return 0;}
 /* HA may await the drain ack before RUN_END. Ack once, but keep this pipeline
@@ -651,14 +671,14 @@ static void capture_tick(void){if(S.turn!=2||S.owner<0)return;if(mic_muted()){st
 }
 static void ble_job_done(struct io *j,int rc){int ok=0;if(rc>0&&j->kind==LE_BLE_JOB_POLL){char *end=memchr(j->rx,'\n',j->rx_n);*end=0;(void)json_get_bool(j->rx,"ok",&ok);if(ok){unsigned char out[2048];size_t m=le_ble_proxy_poll_result(&B,j->rx,j->rx_n,out,sizeof out);if(m&&B.owner>=0)(void)send_msg(&S.clients[B.owner],LE_BLE_PROXY_MSG_RAW_ADVS,out,m);}}io_close(j);}
 static void ble_tick(void){char args[160];for(unsigned n=0;n<3;n++){int k=le_ble_proxy_due(&B,S.now,args,sizeof args);if(!k)break;(void)job(LE_ADAPTER_BLUETOOTH_SOCK,k==LE_BLE_JOB_LEASE?"proxy_scan":"adverts",args,k,0);}}
-static void jobs_tick(void){for(unsigned i=0;i<JOBS;i++){struct io *j=&S.jobs[i];if(j->stage==3&&j->kind==JOB_TIMER){if(S.timer_pending)continue;if(io_connect(j,S.timer_path)<0){io_close(j);continue;}j->stage=1;j->deadline=S.now+500;}if(j->fd<0)continue;int rc=io_tick(j);if(!rc)continue;if(j->kind==LE_BLE_JOB_POLL||j->kind==LE_BLE_JOB_LEASE){ble_job_done(j,rc);continue;}if(j->kind==JOB_MIC_BEAMS){int aok=0,contrast=0,azimuth=-1;if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);if(end)*end=0;(void)json_get_bool(j->rx,"ok",&aok);}if(S.turn==1||S.turn==2){int confident=aok&&json_get_int(j->rx,"contrast_db",&contrast)>0&&contrast>=2&&json_get_int(j->rx,"selected_deg",&azimuth)>0&&azimuth>=0&&azimuth<360;if(confident){int moved=S.direction_last<0||S.direction_last>359;if(!moved){int delta=azimuth-S.direction_last;if(delta<0)delta=-delta;if(delta>180)delta=360-delta;moved=delta>=DIRECTION_MOVE_DEG;}if(moved){direction_cue(1,azimuth);S.direction_last=azimuth;}}else if(S.direction_last==-2){direction_cue(0,0);S.direction_last=-1;}}io_close(j);continue;}int ok=0;if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);*end=0;(void)json_get_bool(j->rx,"ok",&ok);}if(ok){
+static void jobs_tick(void){for(unsigned i=0;i<JOBS;i++){struct io *j=&S.jobs[i];if(j->stage==3&&j->kind==JOB_TIMER){if(S.timer_pending)continue;if(io_connect(j,S.timer_path)<0){io_close(j);continue;}j->stage=1;j->deadline=S.now+500;}if(j->fd<0)continue;int rc=io_tick(j);if(!rc)continue;if(j->kind==LE_BLE_JOB_POLL||j->kind==LE_BLE_JOB_LEASE){ble_job_done(j,rc);continue;}if(j->kind==JOB_MIC_BEAMS){if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);if(end)*end=0;}if(S.direction_turn&&(S.turn==1||S.turn==2))direction_result(rc>0?j->rx:NULL);io_close(j);continue;}int ok=0;if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);*end=0;(void)json_get_bool(j->rx,"ok",&ok);}if(ok){
  if(j->kind==1){int muted,volume;if(json_get_bool(j->rx,"muted",&muted)>0&&json_get_int(j->rx,"volume",&volume)>0&&volume>=0&&volume<=100){S.muted=muted;S.volume=volume;S.last_audio_status=S.now;int reply;S.reply_volume=json_get_int(j->rx,"reply_volume",&reply)>0&&reply>=0&&reply<=100?reply:volume;}}
  if(j->kind==2){int playing=0,paused=0;(void)json_get_bool(j->rx,"playing",&playing);(void)json_get_bool(j->rx,"paused",&paused);S.radio_state=paused?3:playing?2:1;}
  if(j->kind==9){S.led_master=j->target;S.led_master_known=1;}
  if(j->kind==HISTORY_GENERATION_KIND){long long generation=-1;if(json_get_int64(j->rx,"history_generation",&generation)>0&&generation>=0)history_generation_seen(generation);}
  if(j->kind==12){S.sensitivity=j->target;S.sensitivity_known=1;(void)config_set_int("wake_sensitivity",j->target);}
  /* ledd status is flat: the first "brightness" is the global ring brightness (set_brightness). */
- if(j->kind==10){int v;if(json_get_int(j->rx,"brightness",&v)>0&&v>=0&&v<=100){S.led_master=v;S.led_master_known=1;}}
+ if(j->kind==10){int v;if(json_get_int(j->rx,"brightness",&v)>0&&v>=0&&v<=100){S.led_master=v;S.led_master_known=1;}S.led_direction=json_get_bool(j->rx,"listening_direction",&v)>0&&v;}
  if(j->kind==11){int v;if(json_get_int(j->rx,"sensitivity",&v)>0&&v>=0&&v<=100){S.sensitivity=v;S.sensitivity_known=1;}}
  if(j->kind==3){S.muted=j->target;S.local_mute_gate=j->target;}if(j->kind==4)S.volume=j->target;if(j->kind==JOB_REPLY)S.reply_volume=j->target;if(j->kind==6){S.output_muted=j->target;S.volume=j->target?0:S.restore_volume;}
  }else if(j->kind>=3&&j->kind<=6&&S.turn)cancel_turn("adapter_error");io_close(j);all_states();settings_sync();}timer_cleanup_tick();}
@@ -717,13 +737,13 @@ int main(int argc,char **argv){const char *bind_addr="0.0.0.0";unsigned port=605
   return le_esphome_health(argv[2],argv[3],argv[5],(unsigned)p,argv[6],!strcmp(argv[1],"--process-check"))?0:1;
  }
  memset(&S,0,sizeof S);le_ble_proxy_init(&B);S.owner=-1;S.mdns_fd=-1;S.muted=1;S.privacy=-1;S.radio_state=1;S.active_wake=1;S.restore_volume=66;S.turn_limit=120000;S.lux=S.lux_sent=-1;S.led_r=S.led_g=S.led_b=255;S.led_brightness=100;
- S.config_path=getenv("LE_CONFIG_PATH");if(!S.config_path||!S.config_path[0])S.config_path="/etc/libreecho/web-config.json";S.status_path="/run/libreecho/esphome-status.json";S.control_path="/run/libreecho/esphome-control.sock";S.agent_path=LE_ADAPTER_AGENT_SOCK;S.control_fd=-1;S.audio_path="/run/libreecho/audio.sock";S.wake_path="/run/libreecho/wakeword.sock";S.radio_path="/run/libreecho/radio.sock";S.timer_path="/run/libreecho/timer.sock";S.led_path="/run/libreecho/led.sock";S.mdns_path=LE_MDNS_SOCKET;S.bus_path="/run/libreecho-audio/system.pcm";S.privacy_path="/sys/devices/platform/amz_privacy/privacy_state";S.idme_path="/sys/firmware/devicetree/base/idme";
+ S.config_path=getenv("LE_CONFIG_PATH");if(!S.config_path||!S.config_path[0])S.config_path="/etc/libreecho/web-config.json";S.status_path="/run/libreecho/esphome-status.json";S.control_path="/run/libreecho/esphome-control.sock";S.agent_path=LE_ADAPTER_AGENT_SOCK;S.control_fd=-1;S.audio_path="/run/libreecho/audio.sock";S.wake_path="/run/libreecho/wakeword.sock";S.radio_path="/run/libreecho/radio.sock";S.timer_path="/run/libreecho/timer.sock";S.led_path="/run/libreecho/led.sock";S.mic_path=LE_ADAPTER_MIC_SOCK;S.mdns_path=LE_MDNS_SOCKET;S.bus_path="/run/libreecho-audio/system.pcm";S.privacy_path="/sys/devices/platform/amz_privacy/privacy_state";S.idme_path="/sys/firmware/devicetree/base/idme";
  for(unsigned i=0;i<CLIENTS;i++)S.clients[i].fd=-1;for(unsigned i=0;i<JOBS;i++)S.jobs[i].fd=-1;S.wake.fd=S.mic.fd=S.timer_cleanup.fd=-1;S.button_fd=-1;esp_playback_init(&S.playback);
  snprintf(S.button_path,sizeof S.button_path,"%s",LE_ADAPTER_BUTTON_EVENT_SOCK);
  for(int i=1;i<argc;i++){const char *v=i+1<argc?argv[i+1]:NULL;if(!strcmp(argv[i],"--plaintext")){S.plaintext=1;continue;}if(!v)return 2;
  if(!strcmp(argv[i],"--port")){char *end;unsigned long p=strtoul(v,&end,10);if(*end||p<1||p>65535)return 2;port=(unsigned)p;}
  else if(!strcmp(argv[i],"--bind")||!strcmp(argv[i],"--listen"))bind_addr=v;else if(!strcmp(argv[i],"--config"))S.config_path=v;else if(!strcmp(argv[i],"--status-file"))S.status_path=v;else if(!strcmp(argv[i],"--control-socket"))S.control_path=v;
- else if(!strcmp(argv[i],"--audio-socket"))S.audio_path=v;else if(!strcmp(argv[i],"--agent-socket"))S.agent_path=v;else if(!strcmp(argv[i],"--wake-socket"))S.wake_path=v;else if(!strcmp(argv[i],"--radio-socket"))S.radio_path=v;else if(!strcmp(argv[i],"--timer-socket"))S.timer_path=v;else if(!strcmp(argv[i],"--led-socket"))S.led_path=v;else if(!strcmp(argv[i],"--mdns-socket"))S.mdns_path=v;else if(!strcmp(argv[i],"--button-socket")){if(strlen(v)>=sizeof S.button_path)return 2;snprintf(S.button_path,sizeof S.button_path,"%s",v);}else if(!strcmp(argv[i],"--audio-bus"))S.bus_path=v;else if(!strcmp(argv[i],"--privacy-state"))S.privacy_path=v;else if(!strcmp(argv[i],"--tls-ca"))S.ca_path=v;else if(!strcmp(argv[i],"--idme-root"))S.idme_path=v;
+ else if(!strcmp(argv[i],"--audio-socket"))S.audio_path=v;else if(!strcmp(argv[i],"--agent-socket"))S.agent_path=v;else if(!strcmp(argv[i],"--wake-socket"))S.wake_path=v;else if(!strcmp(argv[i],"--radio-socket"))S.radio_path=v;else if(!strcmp(argv[i],"--timer-socket"))S.timer_path=v;else if(!strcmp(argv[i],"--led-socket"))S.led_path=v;else if(!strcmp(argv[i],"--mic-socket"))S.mic_path=v;else if(!strcmp(argv[i],"--mdns-socket"))S.mdns_path=v;else if(!strcmp(argv[i],"--button-socket")){if(strlen(v)>=sizeof S.button_path)return 2;snprintf(S.button_path,sizeof S.button_path,"%s",v);}else if(!strcmp(argv[i],"--audio-bus"))S.bus_path=v;else if(!strcmp(argv[i],"--privacy-state"))S.privacy_path=v;else if(!strcmp(argv[i],"--tls-ca"))S.ca_path=v;else if(!strcmp(argv[i],"--idme-root"))S.idme_path=v;
  else if(!strcmp(argv[i],"--light-sensor")){if(!v[0]||strlen(v)>=sizeof S.light_path)return 2;snprintf(S.light_path,sizeof S.light_path,"%s",v);}
  else if(!strcmp(argv[i],"--name")){if(strlen(v)>=sizeof S.name)return 2;snprintf(S.name,sizeof S.name,"%s",v);}else if(!strcmp(argv[i],"--mac")){if(normalize_mac(v,S.mac))return 2;}
  else if(!strcmp(argv[i],"--turn-timeout-ms")){char *end;unsigned long p=strtoul(v,&end,10);if(*end||p<100||p>120000)return 2;S.turn_limit=p;}else return 2;i++;}

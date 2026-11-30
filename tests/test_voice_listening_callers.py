@@ -21,11 +21,11 @@ class SilentWake(Fixture):
         self.assertEqual(receive(self.s)[0], 90)
         # Calls 0 and 1 are the daemon's startup releases of any stale HA light overlay (#395)
         # and of any stale set_ring overlay (#397); the listening indicator is the next pattern.
-        # The HA turn uses the same Alexa-style direction cue as the wake/local paths: the
-        # Listening theme with an optional azimuth from micd (absent here, so solid).
+        # The directional ring is opt-in (ledd listening_direction), so by default the HA turn
+        # keeps the Listening theme pulse; tests/test_esphomed_listening_direction.py covers it on.
         listening = self.wait_call('led', 'pattern', 2)['args']
         self.assertEqual((listening['name'], listening['profile'], listening['owner'], listening['repeats']),
-                         ('direction', 'listening', 'esphome', 0))
+                         ('pulse', 'listening', 'esphome', 0))
         # A turn indicator must never persist ring state via animate (#esphome-led).
         self.assertFalse(any(req['cmd'] == 'animate' for req in self.adapters['led'].calls),
                          'ESPHome turn indicators must not use persistent animate')
