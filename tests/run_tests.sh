@@ -48,7 +48,7 @@ sh tests/test_timezone_setup.sh
 sh tests/test_pycache_untracked.sh
 python3 tests/test_pr244_review_contract.py
 python3 tests/test_pr245_review_contract.py
-make build/test-network-health build/test-adapter-client-events build/test-gateway-probe build/test-networkd-health build/test-networkd-scan-security build/test-networkd-ap-scan build/test-nl80211-scan-transport build/test-bt-mgmt-events build/test-bt-agt build/test-bt-gadget build/test-bt-spp-liveness build/test-bt-wall-clock build/test-bt-pairing-events build/test-factory-reset
+make build/test-network-health build/test-adapter-client-events build/test-gateway-probe build/test-networkd-health build/test-networkd-health-lidar build/test-networkd-scan-security build/test-networkd-ap-scan build/test-nl80211-scan-transport build/test-bt-mgmt-events build/test-bt-agt build/test-bt-gadget build/test-bt-spp-liveness build/test-bt-wall-clock build/test-bt-pairing-events build/test-factory-reset
 ./build/test-networkd-scan-security
 ./build/test-networkd-ap-scan
 ./build/test-nl80211-scan-transport
@@ -161,6 +161,8 @@ make build/test-sound-store build/test-event-sound
 ./build/test-dnd-audio
 ./build/test-cue-rate-limit
 ./build/test-audiod-review
+make build/test-audiod-lidar
+./build/test-audiod-lidar
 ./build/test-led-night-review
 ./build/test-button-settings
 ./build/test-alarm-time-consistency
@@ -380,6 +382,17 @@ cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -Isrc -Isrc/adapter tests/test_audio_profile.c \
     -o build/test-audio-profile
 ./build/test-audio-profile
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -Isrc -Isrc/adapter tests/test_audio_profile_lidar.c \
+    -o build/test-audio-profile-lidar
+./build/test-audio-profile-lidar
+# The Lidar path: 8-channel S32 capture, capture_roles lane mapping, the
+# separate 48 kHz AEC reference, and the MT8163 passthrough relay.
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -Isrc -Isrc/adapter tests/test_micd_lidar.c src/adapter/mic_beamformer.c \
+    src/adapter/voice_dsp.c src/adapter/adapter_server.c src/log.c \
+    -lm -o build/test-micd-lidar
+./build/test-micd-lidar
 sh tests/test_waked_init_model.sh
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -Isrc -Isrc/adapter tests/test_voice_dsp.c src/adapter/voice_dsp.c \
