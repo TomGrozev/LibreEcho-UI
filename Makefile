@@ -31,6 +31,12 @@ BUILD = build
 # TARGET= overrides it; the default product is the legacy Radar Puffin board.
 TARGET ?= radar_puffin
 TARGET_SOURCE_DIR = src/adapter/targets/$(TARGET)
+# A target that implements the radio API provides this source; only then is
+# the route compiled into the shared web daemon.
+RADIO_API_SOURCE = $(wildcard $(TARGET_SOURCE_DIR)/api_radio.c)
+ifneq ($(strip $(RADIO_API_SOURCE)),)
+override CPPFLAGS += -DLE_RADIO_API=1
+endif
 WEB_TARGET = $(BUILD)/libreecho-web
 # A target may carry web files of its own (src/adapter/targets/$(TARGET)/web).
 # stage-web copies them over the shared web tree, so only that product's image
@@ -149,8 +155,9 @@ LIVED_SOURCES = src/adapter/lived.c src/adapter/live_session.c \
 LOGD_SOURCES = src/logd.c src/log.c
 TLS_SOURCES = $(if $(and $(strip $(WEB_TLS_LIBS)),$(strip $(RADIOD_TLS_LIBS))),src/tls.c,src/tls_stub.c)
 TLS_AVAILABLE = $(if $(and $(strip $(WEB_TLS_LIBS)),$(strip $(RADIOD_TLS_LIBS))),1,0)
-SOURCES = src/main.c src/http_server.c src/inherited_fds.c $(TLS_SOURCES) src/api.c src/sound_store.c src/news.c src/provision.c src/update_identity.c src/diagnostic_export.c src/boot_control.c src/feature_provenance.c src/authority_provenance.c src/factory_reset.c src/auth.c src/backend.c src/backend_mock.c src/backend_linux.c src/config_store.c src/event_bus.c src/json.c src/log.c src/service_env.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/adapter/wyoming_client.c src/adapter/voice_stream.c src/wake_model.c src/wake_model_store.c src/peers.c src/adapter/mdns_client.c src/adapter/mdns_lease.c src/peer_auth.c src/peer_link.c src/peer_group.c src/peer_settings.c src/peer_announce.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c
+SOURCES = src/main.c src/http_server.c src/inherited_fds.c $(TLS_SOURCES) src/api.c src/sound_store.c src/news.c src/provision.c src/update_identity.c src/diagnostic_export.c src/boot_control.c src/feature_provenance.c src/authority_provenance.c src/factory_reset.c src/auth.c src/backend.c src/backend_mock.c src/backend_linux.c src/config_store.c src/event_bus.c src/json.c src/log.c src/service_env.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/adapter/wyoming_client.c src/adapter/voice_stream.c src/wake_model.c src/wake_model_store.c src/peers.c src/adapter/mdns_client.c src/adapter/mdns_lease.c src/peer_auth.c src/peer_link.c src/peer_group.c src/peer_settings.c src/peer_announce.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c $(RADIO_API_SOURCE)
 OBJECTS = $(SOURCES:src/%.c=$(BUILD)/%.o)
+CONFIG_IMPORT_RADIO_OBJECTS = $(filter-out $(BUILD)/main.o $(BUILD)/http_server.o $(BUILD)/api.o,$(OBJECTS))
 NETWORKD_OBJECTS = $(NETWORKD_SOURCES:src/%.c=$(BUILD)/%.o)
 TIMED_OBJECTS = $(TIMED_SOURCES:src/%.c=$(BUILD)/%.o)
 AUDIOD_OBJECTS = $(AUDIOD_SOURCES:src/%.c=$(BUILD)/%.o)
@@ -662,6 +669,22 @@ $(BUILD)/test-voice-clip-store: tests/test_voice_clip_store.c \
 	@mkdir -p $(BUILD)
 	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter \
 		$^ -o $@
+
+# The generic variant must build without LE_RADIO_API, so it ignores CPPFLAGS
+# even when the surrounding build selected a target that defines it.
+$(BUILD)/test-config-import-radio: tests/test_config_import_radio.c \
+	$(CONFIG_IMPORT_RADIO_OBJECTS)
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L $(filter-out -DLE_RADIO_API=1,$(CPPFLAGS)) \
+		$(CSTD) $(WARN) -Werror -Wno-format-truncation -Wno-misleading-indentation -Wno-unused-variable -Isrc -Isrc/adapter $^ $(LDFLAGS) -lm -lpthread -o $@
+
+$(BUILD)/test-config-import-radio-lidar: tests/test_config_import_radio.c \
+	$(CONFIG_IMPORT_RADIO_OBJECTS) src/adapter/targets/lidar/api_radio.c
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L $(CPPFLAGS) $(CSTD) $(WARN) -Werror -Wno-format-truncation -Wno-misleading-indentation -Wno-unused-variable \
+		-DLE_RADIO_API=1 -Isrc -Isrc/adapter tests/test_config_import_radio.c \
+		$(CONFIG_IMPORT_RADIO_OBJECTS) src/adapter/targets/lidar/api_radio.c \
+		$(LDFLAGS) -lm -lpthread -o $@
 
 $(BUILD)/test-wake-decode: tests/test_wake_decode.c \
 	src/adapter/wake_worker.c src/wake_model.c
