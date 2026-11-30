@@ -310,7 +310,8 @@ static int test_dead_session_reaping_and_reopen(void)
                    le_agt_build_discover(msg, sizeof(msg))) < 0);
     CHECK(sessions->spp[0].fd == -1);
 
-    /* Case E: silent peer never answers Discover -> reaped at +15 s, not +14 s. */
+    /* Case E: silent peer never answers Discover -> reaped at +15 s, not +14 s,
+     * by the loop tick (no timerd round trip needed). */
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     sessions->spp[0].fd = fds[0];
     sessions->spp[0].offered = 1;
@@ -318,12 +319,10 @@ static int test_dead_session_reaping_and_reopen(void)
     sessions->spp[0].opened_at = base;
     sessions->spp[0].gadget = &g;
 
-    spp_sync_alerts_at(&p, "{\"timers\":[],\"ringing\":0}",
-                       base + LE_GADGET_HANDSHAKE_TIMEOUT_SECONDS - 1);
+    le_profile_spp_tick(&p, base + LE_GADGET_HANDSHAKE_TIMEOUT_SECONDS - 1);
     CHECK(sessions->spp[0].fd >= 0);
 
-    spp_sync_alerts_at(&p, "{\"timers\":[],\"ringing\":0}",
-                       base + LE_GADGET_HANDSHAKE_TIMEOUT_SECONDS);
+    le_profile_spp_tick(&p, base + LE_GADGET_HANDSHAKE_TIMEOUT_SECONDS);
     CHECK(sessions->spp[0].fd == -1);
     close(fds[1]);
 

@@ -46,10 +46,15 @@ struct le_profiles {
     void *volume_context;
     void *sessions;
     /*
-     * Wall-clock state for Alexa Gadgets on SPP.  btd owns the instance and
-     * sets this before the profile poll runs; NULL when gadget hosting is off.
+     * Wall-clock state for Alexa Gadgets on SPP.  Set only through
+     * le_profile_spp_enable(); NULL while gadget hosting is off (the default),
+     * and then no SPP record, listener, dial or session exists.
      */
     struct le_gadget *gadget;
+    /* Called once a gadget has answered Discover, with its address (6 bytes,
+     * MGMT order), so btd can remember it as a known gadget. */
+    void (*gadget_answered)(void *context, const uint8_t *address);
+    void *gadget_context;
     char service_name[64];
 };
 
@@ -66,13 +71,46 @@ void le_profile_close(struct le_profiles *p);
  * le_profile_poll_events.
  */
 /*
- * Open RFCOMM channel 4 to `address` and push the connect sequence.  The
- * clock never opens the data channel itself: it becomes connectable, waits to
- * be called, and only answers once Discover arrives (PROTOCOL.md section 2).
- * Safe to call repeatedly; an existing session to the same address is reused.
+ * Turn gadget hosting on (`gadget` non-NULL) or off (NULL).  On: listen on
+ * RFCOMM 4 and publish the SPP SDP record.  Off: close the listener, every
+ * gadget session and any dial in progress, and withdraw the record.  Returns
+ * 0 when the requested state is in force (the record is published only while
+ * the listener is up; outbound dials work without it).
+ */
+int le_profile_spp_enable(struct le_profiles *p, struct le_gadget *gadget);
+int le_profile_spp_enabled(const struct le_profiles *p);
+
+/*
+ * Start a non-blocking RFCOMM 4 dial to `address` and push the connect
+ * sequence once the link is up.  The clock never opens the data channel
+ * itself: it becomes connectable, waits to be called, and only answers once
+ * Discover arrives (PROTOCOL.md section 2).  The caller decides that the
+ * address is a gadget; this never blocks: the in-progress socket joins the
+ * poll set and completes in le_profile_poll_events().  Returns 0 when a dial
+ * is in progress or a session to the same address already exists, -1 when
+ * hosting is off or no slot is free.  A session that has answered Discover
+ * is never closed to make room; only a slot that never answered is reused.
  */
 int le_profile_spp_connect(struct le_profiles *p, const uint8_t *address,
                            int type);
+
+/* True while a gadget session has had the connect sequence (timerd worth
+ * polling), and while one has answered Discover (a clock is connected). */
+int le_profile_spp_session_open(const struct le_profiles *p);
+int le_profile_spp_connected(const struct le_profiles *p);
+
+/*
+ * Housekeeping for one loop pass: reap dials and handshakes that timed out,
+ * and send the half-hour timeinfo.  Cheap; call it every pass.
+ */
+void le_profile_spp_tick(struct le_profiles *p, time_t now);
+
+/*
+ * The owner asked to re-set the clock: forget the stored timeinfo and send a
+ * fresh one to every open session now.  With no session, the next connect
+ * sends it.  Returns -1 while hosting is off.
+ */
+int le_profile_spp_resync(struct le_profiles *p);
 
 /*
  * Mirror timerd's timers onto the clock as SetAlert directives.  `timers_json`
@@ -81,7 +119,8 @@ int le_profile_spp_connect(struct le_profiles *p, const uint8_t *address,
  */
 void le_profile_spp_sync_alerts(struct le_profiles *p, const char *timers_json);
 
-/* Re-send timeinfo on the half hour, like a real Echo. */
+/* Re-send timeinfo once per half-hour slot (now / 1800), like a real Echo.
+ * Only while a session is open; the stored copy is written after a send. */
 void le_profile_spp_refresh_time(struct le_profiles *p, time_t now);
 
 int le_profile_poll_setup(struct le_profiles *p, struct pollfd *pollfds,
@@ -103,7 +142,8 @@ void le_profile_set_local_volume(struct le_profiles *p, int percent);
 int le_profile_registered_sdp(const struct le_profiles *p);
 int le_profile_registered_a2dp_sink(const struct le_profiles *p);
 int le_profile_registered_avrcp(const struct le_profiles *p);
-/* True when the SPP record is registered and RFCOMM channel 4 is served. */
+/* True when the SPP record is registered and RFCOMM channel 4 is served;
+ * always false while gadget hosting is off. */
 int le_profile_registered_spp(const struct le_profiles *p);
 int le_profile_stream_active(const struct le_profiles *p);
 

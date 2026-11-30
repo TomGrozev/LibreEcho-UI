@@ -129,6 +129,7 @@
 
 /* RFCOMM channel the Alexa Gadget transport uses (Amazon AGT: channel 4). */
 #define LE_SPP_RFCOMM_CHANNEL 4
+#define LE_SDP_SPP_SLOT 5
 
 #define LE_SDP_ATTR_HANDLE 0x0000
 #define LE_SDP_ATTR_CLASS_ID_LIST 0x0001
@@ -232,9 +233,15 @@ struct le_avrcp_session {
  * partial AGT frames until a complete one arrives.
  */
 #define LE_GADGET_HANDSHAKE_TIMEOUT_SECONDS 15
+/* An outbound RFCOMM dial that has not completed by then is dropped. */
+#define LE_GADGET_CONNECT_TIMEOUT_SECONDS 15
 
 struct le_spp_session {
     int fd;
+    int connecting;          /* non-blocking dial in progress (POLLOUT) */
+    time_t connect_started;
+    int has_address;
+    uint8_t address[6];      /* peer, MGMT byte order */
     uint8_t buf[1024];
     size_t used;
     int offered;             /* Discover sent for this connection */
@@ -252,6 +259,7 @@ struct le_profile_sessions {
     struct le_avrcp_session avrcp[LE_MAX_AVRCP_SESSIONS];
     struct le_spp_session spp[LE_MAX_SPP_SESSIONS];
     struct le_sdp_record records[8];
+    long long timeinfo_slot;  /* now / 1800 of the last half-hour refresh */
 };
 
 static ssize_t ignore_write(int fd, const void *buffer, size_t length)
@@ -685,8 +693,9 @@ static void build_record_set(struct le_profile_sessions *sessions,
      * the channel number, so the record must advertise RFCOMM 0x0003 with
      * channel 4 rather than a bare L2CAP entry.
      */
-    record = &sessions->records[5];
-    record->in_use = 1;
+    record = &sessions->records[LE_SDP_SPP_SLOT];
+    /* Published only while gadget hosting is on (le_profile_spp_enable). */
+    record->in_use = 0;
     record->handle = LE_SDP_RECORD_SPP;
     record->searchable_uuid16[0] = 0x1101;
     record->searchable_uuid16_count = 1;
@@ -1746,6 +1755,9 @@ static void spp_close_session(struct le_spp_session *session,
         le_log_info("btd-profiles: gadget channel closed (%s)", reason);
     close(session->fd);
     session->fd = -1;
+    session->connecting = 0;
+    session->connect_started = 0;
+    session->has_address = 0;
     session->used = 0;
     session->offered = 0;
     session->answered = 0;
@@ -1825,10 +1837,9 @@ static int spp_send(struct le_spp_session *session, const uint8_t *message,
 }
 
 /* Local wall-clock time as ISO-8601 with a colon in the offset. */
-static void spp_local_time(char *out, size_t size)
+static void spp_format_time(time_t now, char *out, size_t size)
 {
     char buffer[40];
-    time_t now = time(NULL);
     struct tm tm;
     size_t length;
 
@@ -1852,7 +1863,9 @@ static void spp_local_time(char *out, size_t size)
  */
 /* Last timeinfo handed to a gadget: "epoch ISO8601", so a restart is free
  * and the half-hour rule survives one too. */
+#ifndef LE_TIMEINFO_STATE
 #define LE_TIMEINFO_STATE "/data/libreecho/config/gadget.timeinfo"
+#endif
 #define LE_TIMEINFO_MAX_AGE_SECONDS (30 * 60)
 
 static time_t last_timeinfo_epoch;
@@ -1902,19 +1915,32 @@ static int read_timeinfo_state(char *out, size_t size)
     return out[0] ? 0 : -1;
 }
 
+/* Atomic: temp file, fsync, rename, so a power cut never leaves half a line.
+ * Written only after a timeinfo actually went out. */
 static int write_timeinfo_state(const char *value, time_t when)
 {
-    FILE *file = fopen(LE_TIMEINFO_STATE, "w");
+    char temp[sizeof(LE_TIMEINFO_STATE) + 8], line[96];
+    int fd, length;
 
-    if (!file)
+    /* The clock has the value even if /data cannot take it. */
+    last_timeinfo_epoch = when;
+    length = snprintf(line, sizeof(line), "%lld %s\n", (long long)when, value);
+    if (length <= 0 || (size_t)length >= sizeof(line))
         return -1;
-    if (fprintf(file, "%lld %s\n", (long long)when, value) < 0) {
-        fclose(file);
+    snprintf(temp, sizeof(temp), "%s.tmp", LE_TIMEINFO_STATE);
+    fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    if (write(fd, line, (size_t)length) != (ssize_t)length || fsync(fd) != 0) {
+        close(fd);
+        unlink(temp);
         return -1;
     }
-    if (fclose(file) != 0)
+    close(fd);
+    if (rename(temp, LE_TIMEINFO_STATE) != 0) {
+        unlink(temp);
         return -1;
-    last_timeinfo_epoch = when;
+    }
     return 0;
 }
 
@@ -1934,7 +1960,7 @@ static int spp_send_bootstrap(struct le_spp_session *session)
      * against a persisted copy so a btd restart does not buy another sweep.
      * Sub-minute drift is invisible on a wall clock.
      */
-    spp_local_time(fresh, sizeof(fresh));
+    spp_format_time(time(NULL), fresh, sizeof(fresh));
     last[0] = '\0';
     (void)read_timeinfo_state(last, sizeof(last));
     /*
@@ -1990,100 +2016,134 @@ struct le_sockaddr_rc {
     unsigned char rc_channel;
 };
 
-/*
- * Open RFCOMM 4 to the clock.  It does not open the data channel itself: it
- * becomes connectable after pairing, waits to be called, and only answers once
- * Discover arrives (PROTOCOL.md section 2).  block=1 waits for the link.
- */
-static int spp_open_session(struct le_profiles *p, const uint8_t *address,
-                            int wait_ms, struct le_spp_session **out)
+/* Fresh state for a session slot that now owns `fd`. */
+static void spp_session_reset(struct le_spp_session *session, int fd,
+                              struct le_gadget *gadget)
 {
-    struct le_profile_sessions *sessions = p->sessions;
-    struct le_sockaddr_rc addr;
-    struct le_spp_session *session = NULL;
-    int fd, i, error = 0;
-    socklen_t error_size = sizeof(error);
-
-    if (!sessions || !address || !p->gadget)
-        return -1;
-    /* One gadget at a time; a fresh link supersedes any open one. */
-    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i) {
-        if (sessions->spp[i].fd >= 0)
-            spp_close_session(&sessions->spp[i], "replaced");
-    }
-    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i)
-        if (sessions->spp[i].fd < 0) {
-            session = &sessions->spp[i];
-            break;
-        }
-    if (!session)
-        return -1;
-
-    fd = socket(AF_BLUETOOTH, SOCK_STREAM, LE_BTPROTO_RFCOMM);
-    if (fd < 0)
-        return -1;
-    memset(&addr, 0, sizeof(addr));
-    addr.rc_family = AF_BLUETOOTH;
-    memcpy(addr.rc_bdaddr, address, 6);
-    addr.rc_channel = LE_SPP_RFCOMM_CHANNEL;
-
-    {
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags >= 0)
-            (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        if (errno != EINPROGRESS) {
-            close(fd);
-            return -1;
-        }
-        {
-            struct pollfd wait_fd;
-            int ready;
-
-            wait_fd.fd = fd;
-            wait_fd.events = POLLOUT;
-            wait_fd.revents = 0;
-            ready = poll(&wait_fd, 1, wait_ms > 0 ? wait_ms : 15000);
-            if (ready <= 0) {
-                close(fd);
-                return -1;
-            }
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_size) < 0 ||
-                error) {
-                close(fd);
-                return -1;
-            }
-        }
-    }
-    {
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags >= 0)
-            (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-    }
     session->fd = fd;
+    session->connecting = 0;
+    session->connect_started = 0;
+    session->has_address = 0;
     session->used = 0;
     session->offered = 0;
     session->answered = 0;
     session->opened_at = 0;
     session->seq = 0;
-    session->gadget = p->gadget;
+    session->gadget = gadget;
     session->alert_bytes = 0;
     memset(session->alert_sent, 0, sizeof(session->alert_sent));
+}
+
+/*
+ * A slot for a new session.  A free one first; otherwise one that never
+ * answered Discover.  A session that is talking to a clock is never evicted
+ * for a newcomer: one that has answered stays until it closes.
+ */
+static struct le_spp_session *spp_free_slot(struct le_profile_sessions *sessions,
+                                            const char *reason)
+{
+    int i;
+
+    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i)
+        if (sessions->spp[i].fd < 0)
+            return &sessions->spp[i];
+    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i)
+        if (!sessions->spp[i].answered) {
+            spp_close_session(&sessions->spp[i], reason);
+            return &sessions->spp[i];
+        }
+    return NULL;
+}
+
+/* The link is up: back to blocking writes (spp_write_raw bounds them with
+ * a POLLOUT check) and push the connect sequence. */
+static int spp_link_up(struct le_spp_session *session)
+{
+    int flags = fcntl(session->fd, F_GETFL, 0);
+
+    if (flags >= 0)
+        (void)fcntl(session->fd, F_SETFL, flags & ~O_NONBLOCK);
+    session->connecting = 0;
+    session->connect_started = 0;
     if (spp_send_bootstrap(session) != 0) {
         spp_close_session(session, "bootstrap failed");
         return -1;
     }
-    if (out)
-        *out = session;
     return 0;
 }
 
+/* POLLOUT (or an error) on a dial in progress. */
+static void spp_finish_connect(struct le_spp_session *session, short revents)
+{
+    int error = 0;
+    socklen_t error_size = sizeof(error);
+
+    if (getsockopt(session->fd, SOL_SOCKET, SO_ERROR, &error, &error_size) < 0)
+        error = errno;
+    if (!error && (revents & (POLLERR | POLLNVAL)))
+        error = EIO;
+    if (error) {
+        char reason[64];
+
+        snprintf(reason, sizeof(reason), "dial failed: %s", strerror(error));
+        spp_close_session(session, reason);
+        return;
+    }
+    if (!(revents & POLLOUT))
+        return;
+    le_log_info("btd-profiles: gadget channel open");
+    (void)spp_link_up(session);
+}
+
+/*
+ * Dial RFCOMM 4 on a known gadget.  It does not open the data channel itself:
+ * it becomes connectable, waits to be called, and only answers once Discover
+ * arrives (PROTOCOL.md section 2).  The connect is non-blocking: the socket
+ * joins btd's poll set and spp_finish_connect() completes it, so btd (also
+ * the A2DP sink) never waits on a peer.
+ */
 int le_profile_spp_connect(struct le_profiles *p, const uint8_t *address,
                            int type)
 {
+    struct le_profile_sessions *sessions = p->sessions;
+    struct le_sockaddr_rc addr;
+    struct le_spp_session *session;
+    int fd, flags, i;
+
     (void)type;
-    return spp_open_session(p, address, 15000, NULL);
+    if (!sessions || !address || !p->gadget)
+        return -1;
+    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i)
+        if (sessions->spp[i].fd >= 0 && sessions->spp[i].has_address &&
+            !memcmp(sessions->spp[i].address, address, 6))
+            return 0;           /* dialling it already, or already talking */
+    session = spp_free_slot(sessions, "replaced by a new dial");
+    if (!session)
+        return -1;
+    fd = socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, LE_BTPROTO_RFCOMM);
+    if (fd < 0)
+        return -1;
+    flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.rc_family = AF_BLUETOOTH;
+    memcpy(addr.rc_bdaddr, address, 6);
+    addr.rc_channel = LE_SPP_RFCOMM_CHANNEL;
+    spp_session_reset(session, fd, p->gadget);
+    session->has_address = 1;
+    memcpy(session->address, address, 6);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+        return spp_link_up(session);
+    if (errno != EINPROGRESS) {
+        spp_close_session(session, NULL);
+        return -1;
+    }
+    session->connecting = 1;
+    session->connect_started = time(NULL);
+    return 0;
 }
 
 /*
@@ -2166,14 +2226,6 @@ static void spp_sync_alerts_at(struct le_profiles *p, const char *timers_json,
 
     if (!sessions || !gadget || !timers_json)
         return;
-
-    /* Reap any gadget channel that never answered Discover within 15 s. */
-    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i) {
-        struct le_spp_session *s = &sessions->spp[i];
-        if (s->fd >= 0 && s->offered && !s->answered && s->opened_at > 0 &&
-            now - s->opened_at >= LE_GADGET_HANDSHAKE_TIMEOUT_SECONDS)
-            spp_close_session(s, "Discover.Response timeout");
-    }
 
     /* The response is a flat list of small objects; read the three fields the
      * clock needs rather than linking a JSON parser for this shape. */
@@ -2464,52 +2516,56 @@ void le_profile_spp_sync_alerts(struct le_profiles *p, const char *timers_json)
 
 /*
  * A real Echo re-sends timeinfo every 30 minutes (PROTOCOL.md 5b).  Without
- * it the clock runs on its own quartz and drifts.  This is cheap: one compare
- * per poll, a write only when the minute has changed on the half hour.
+ * it the clock runs on its own quartz and drifts.  Keyed on the half-hour slot
+ * (now / 1800), so it goes out once per slot however often the loop wakes,
+ * and only while a session is open.  The first pass after a connect only
+ * records the slot: a reconnect is not a reason to sweep the hands.  The
+ * stored copy is rewritten only after a send went out.
  */
 void le_profile_spp_refresh_time(struct le_profiles *p, time_t now)
 {
     struct le_profile_sessions *sessions = p->sessions;
+    long long slot = (long long)now / 1800;
     char iso[LE_GADGET_TIME_MAX];
-    struct tm tm;
-    int i;
+    int i, open = 0, sent = 0;
 
-    if (!sessions || !p->gadget || !p->gadget->timeinfo_valid)
+    if (!sessions || !p->gadget)
         return;
-    if (!localtime_r(&now, &tm) || (tm.tm_min != 0 && tm.tm_min != 30))
+    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i)
+        if (sessions->spp[i].fd >= 0 && sessions->spp[i].offered)
+            open = 1;
+    if (!open)
         return;
-    {
-        static time_t last_sent;
-        char buffer[40];
-        size_t length;
-
-        if (last_sent == now)
-            return;
-        if (strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%S%z", &tm) == 0)
-            return;
-        length = strlen(buffer);
-        if (length < 5)
-            return;
-        snprintf(iso, sizeof(iso), "%.*s%c%.2s:%.2s", (int)(length - 5),
-                 buffer, buffer[length - 5], buffer + length - 4,
-                 buffer + length - 2);
-        if (!strcmp(iso, p->gadget->timeinfo))
-            return;                 /* nothing changed since the last send */
-        last_sent = now;
-        memcpy(p->gadget->timeinfo, iso, sizeof(p->gadget->timeinfo));
-        p->gadget->timeinfo[sizeof(p->gadget->timeinfo) - 1] = '\0';
-        (void)write_timeinfo_state(p->gadget->timeinfo, now);
+    if (sessions->timeinfo_slot == 0) {
+        sessions->timeinfo_slot = slot;
+        return;
     }
+    if (slot == sessions->timeinfo_slot)
+        return;
+    sessions->timeinfo_slot = slot;
+    /* The connect sequence already sent one in this slot. */
+    if (last_timeinfo_epoch > 0 && (long long)last_timeinfo_epoch / 1800 == slot)
+        return;
+    spp_format_time(now, iso, sizeof(iso));
+    if (!iso[0])
+        return;
     for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i) {
         uint8_t message[LE_AGT_FRAME_MAX];
 
         if (sessions->spp[i].fd < 0 || !sessions->spp[i].offered)
             continue;
-        (void)spp_send(&sessions->spp[i], message,
-                       le_agt_build_state_update(message, sizeof(message),
-                                                 "timeinfo",
-                                                 p->gadget->timeinfo));
+        if (spp_send(&sessions->spp[i], message,
+                     le_agt_build_state_update(message, sizeof(message),
+                                               "timeinfo", iso)) == 0)
+            sent = 1;
     }
+    if (!sent)
+        return;
+    memcpy(p->gadget->timeinfo, iso, sizeof(p->gadget->timeinfo));
+    p->gadget->timeinfo[sizeof(p->gadget->timeinfo) - 1] = '\0';
+    p->gadget->timeinfo_valid = 1;
+    (void)write_timeinfo_state(p->gadget->timeinfo, now);
+    le_log_info("btd-profiles: half-hour timeinfo %s sent", iso);
 }
 
 static void spp_session_read(struct le_profiles *p,
@@ -2522,7 +2578,6 @@ static void spp_session_read(struct le_profiles *p,
     char namespace_out[48];
     char name_out[48];
 
-    (void)p;
     if (!session || session->fd < 0)
         return;
     if (revents & POLLIN) {
@@ -2550,24 +2605,34 @@ static void spp_session_read(struct le_profiles *p,
                                            sizeof(payload), &consumed);
             if (payload_length < 0) {
                 /*
-                 * Either a partial frame or a corrupt one.  A partial frame is
-                 * normal on a stream, so only drop the buffer when it cannot
-                 * contain a frame start at all.
+                 * Either a partial frame or a corrupt one.  STX and ETX are
+                 * never sent raw inside a frame (they are escaped), so the
+                 * head is only partial while it starts with STX and no ETX
+                 * or later STX has arrived yet.  Anything else is corrupt:
+                 * drop up to the next STX and try again, so one bad frame
+                 * does not hide every valid frame behind it.
                  */
-                if (session->used && session->buf[0] != LE_AGT_STX) {
-                    size_t i;
-                    for (i = 1; i < session->used; ++i)
-                        if (session->buf[i] == LE_AGT_STX)
-                            break;
-                    if (i == session->used) {
-                        session->used = 0;
-                    } else {
-                        memmove(session->buf, session->buf + i,
-                                session->used - i);
-                        session->used -= i;
+                size_t i, next = session->used;
+                int ended = session->used && session->buf[0] != LE_AGT_STX;
+
+                for (i = 1; i < session->used; ++i) {
+                    if (session->buf[i] == LE_AGT_ETX)
+                        ended = 1;
+                    if (session->buf[i] == LE_AGT_STX) {
+                        ended = 1;
+                        next = i;
+                        break;
                     }
                 }
-                break;
+                if (!ended)
+                    break;
+                if (next < session->used)
+                    memmove(session->buf, session->buf + next,
+                            session->used - next);
+                session->used -= next;
+                if (!session->used)
+                    break;
+                continue;
             }
             if (consumed && session->used > consumed)
                 memmove(session->buf, session->buf + consumed,
@@ -2582,9 +2647,14 @@ static void spp_session_read(struct le_profiles *p,
                 strcmp(name_out, "Discover.Response") == 0) {
                 /* The connect sequence already went out on accept; the clock's
                  * own answer is only an acknowledgement. */
+                int was_answered = session->answered;
+
                 session->answered = 1;
                 le_log_info("btd-profiles: gadget %s discovered",
                             session->offered ? "answered" : "unexpected");
+                if (!was_answered && session->has_address &&
+                    p->gadget_answered)
+                    p->gadget_answered(p->gadget_context, session->address);
             }
         }
     }
@@ -2777,27 +2847,166 @@ int le_profile_open(struct le_profiles *p, const char *service_name)
     } else {
         le_log_warn("btd-profiles: AVRCP listener failed: %s", strerror(errno));
     }
-    /*
-     * SPP on RFCOMM channel 4 for Alexa Gadgets.  The protocol is served by
-     * the kernel (CONFIG_BT_RFCOMM), so userspace only binds the channel and
-     * accepts connections; the gadget speaks Amazon's AGT framing on top.
-     */
-    fd = rfcomm_channel_listen(LE_SPP_RFCOMM_CHANNEL);
-    if (fd >= 0) {
-        p->spp_listener = fd;
-        p->registered_spp = 1;
-    } else {
-        le_log_warn("btd-profiles: SPP channel %d listener failed: %s",
-                    LE_SPP_RFCOMM_CHANNEL, strerror(errno));
-    }
-
-    le_log_info("btd-profiles: sdp=%s avdtp=%s avrcp=%s spp=%s",
+    /* SPP for Alexa Gadgets is opt-in: le_profile_spp_enable(). */
+    le_log_info("btd-profiles: sdp=%s avdtp=%s avrcp=%s",
                 p->registered_sdp ? "listening" : "unavailable",
                 p->registered_a2dp_sink ? "listening" : "unavailable",
-                p->registered_avrcp ? "listening" : "unavailable",
-                p->registered_spp ? "listening" : "unavailable");
+                p->registered_avrcp ? "listening" : "unavailable");
     return p->registered_sdp || p->registered_a2dp_sink || p->registered_avrcp
-        || p->registered_spp ? 0 : -1;
+        ? 0 : -1;
+}
+
+/*
+ * Apply the switch.  `listener` is an already bound RFCOMM 4 socket or -1;
+ * split out so the host test can hand in its own socket.
+ */
+static int spp_apply_enable(struct le_profiles *p, struct le_gadget *gadget,
+                            int listener)
+{
+    struct le_profile_sessions *sessions = p->sessions;
+    int i;
+
+    if (!sessions) {
+        if (listener >= 0)
+            close(listener);
+        return -1;
+    }
+    if (!gadget) {
+        for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i)
+            spp_close_session(&sessions->spp[i], "wall clock turned off");
+        if (p->spp_listener >= 0)
+            close(p->spp_listener);
+        p->spp_listener = -1;
+        p->registered_spp = 0;
+        sessions->records[LE_SDP_SPP_SLOT].in_use = 0;
+        sessions->timeinfo_slot = 0;
+        if (p->gadget)
+            le_log_info("btd-profiles: wall clock off: SPP withdrawn");
+        p->gadget = NULL;
+        if (listener >= 0)
+            close(listener);
+        return 0;
+    }
+    p->gadget = gadget;
+    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i)
+        sessions->spp[i].gadget = gadget;
+    if (p->spp_listener < 0 && listener >= 0) {
+        p->spp_listener = listener;
+    } else if (listener >= 0) {
+        close(listener);
+    }
+    p->registered_spp = p->spp_listener >= 0;
+    sessions->records[LE_SDP_SPP_SLOT].in_use = p->registered_spp;
+    le_log_info("btd-profiles: wall clock on: spp=%s",
+                p->registered_spp ? "listening" : "unavailable");
+    return 0;
+}
+
+int le_profile_spp_enable(struct le_profiles *p, struct le_gadget *gadget)
+{
+    int listener = -1;
+
+    if (gadget && p->spp_listener < 0) {
+        /*
+         * SPP on RFCOMM channel 4 for Alexa Gadgets.  The protocol is served
+         * by the kernel (CONFIG_BT_RFCOMM), so userspace only binds the
+         * channel and accepts connections; AGT framing sits on top.
+         */
+        listener = rfcomm_channel_listen(LE_SPP_RFCOMM_CHANNEL);
+        if (listener < 0)
+            le_log_warn("btd-profiles: SPP channel %d listener failed: %s",
+                        LE_SPP_RFCOMM_CHANNEL, strerror(errno));
+    }
+    return spp_apply_enable(p, gadget, listener);
+}
+
+int le_profile_spp_enabled(const struct le_profiles *p)
+{
+    return p->gadget != NULL;
+}
+
+int le_profile_spp_session_open(const struct le_profiles *p)
+{
+    const struct le_profile_sessions *sessions = p->sessions;
+    int i;
+
+    if (!sessions || !p->gadget)
+        return 0;
+    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i)
+        if (sessions->spp[i].fd >= 0 && sessions->spp[i].offered)
+            return 1;
+    return 0;
+}
+
+int le_profile_spp_connected(const struct le_profiles *p)
+{
+    const struct le_profile_sessions *sessions = p->sessions;
+    int i;
+
+    if (!sessions || !p->gadget)
+        return 0;
+    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i)
+        if (sessions->spp[i].fd >= 0 && sessions->spp[i].answered)
+            return 1;
+    return 0;
+}
+
+/* Reap dials and handshakes that ran out of time, then the half hour. */
+void le_profile_spp_tick(struct le_profiles *p, time_t now)
+{
+    struct le_profile_sessions *sessions = p->sessions;
+    int i;
+
+    if (!sessions || !p->gadget)
+        return;
+    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i) {
+        struct le_spp_session *s = &sessions->spp[i];
+
+        if (s->fd < 0)
+            continue;
+        if (s->connecting && s->connect_started > 0 &&
+            now - s->connect_started >= LE_GADGET_CONNECT_TIMEOUT_SECONDS)
+            spp_close_session(s, "dial timeout");
+        else if (s->offered && !s->answered && s->opened_at > 0 &&
+                 now - s->opened_at >= LE_GADGET_HANDSHAKE_TIMEOUT_SECONDS)
+            spp_close_session(s, "Discover.Response timeout");
+    }
+    le_profile_spp_refresh_time(p, now);
+}
+
+int le_profile_spp_resync(struct le_profiles *p)
+{
+    struct le_profile_sessions *sessions = p->sessions;
+    char iso[LE_GADGET_TIME_MAX];
+    time_t now = time(NULL);
+    int i, sent = 0;
+
+    if (!sessions || !p->gadget)
+        return -1;
+    (void)unlink(LE_TIMEINFO_STATE);
+    last_timeinfo_epoch = 0;
+    spp_format_time(now, iso, sizeof(iso));
+    if (!iso[0])
+        return 0;
+    for (i = 0; i < LE_MAX_SPP_SESSIONS; ++i) {
+        uint8_t message[LE_AGT_FRAME_MAX];
+
+        if (sessions->spp[i].fd < 0 || !sessions->spp[i].offered)
+            continue;
+        if (spp_send(&sessions->spp[i], message,
+                     le_agt_build_state_update(message, sizeof(message),
+                                               "timeinfo", iso)) == 0)
+            sent = 1;
+    }
+    if (sent) {
+        memcpy(p->gadget->timeinfo, iso, sizeof(p->gadget->timeinfo));
+        p->gadget->timeinfo[sizeof(p->gadget->timeinfo) - 1] = '\0';
+        p->gadget->timeinfo_valid = 1;
+        sessions->timeinfo_slot = (long long)now / 1800;
+        (void)write_timeinfo_state(p->gadget->timeinfo, now);
+        le_log_info("btd-profiles: clock re-set to %s on request", iso);
+    }
+    return 0;
 }
 
 void le_profile_close(struct le_profiles *p)
@@ -2898,7 +3107,8 @@ int le_profile_poll_setup(struct le_profiles *p, struct pollfd *pollfds,
     for (i = 0; i < LE_MAX_SPP_SESSIONS && count < max_fds; ++i) {
         if (sessions->spp[i].fd >= 0) {
             pollfds[count].fd = sessions->spp[i].fd;
-            pollfds[count].events = POLLIN;
+            /* A dial in progress completes on POLLOUT. */
+            pollfds[count].events = sessions->spp[i].connecting ? POLLOUT : POLLIN;
             fd_map[count] = 50 + i;
             count++;
         }
@@ -2915,7 +3125,7 @@ void le_profile_poll_events(struct le_profiles *p, const struct pollfd *pollfds,
     if (!sessions)
         return;
     for (i = 0; i < count; ++i) {
-        if (!(pollfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)))
+        if (!(pollfds[i].revents & (POLLIN | POLLOUT | POLLHUP | POLLERR | POLLNVAL)))
             continue;
         switch (fd_map[i]) {
         case 1: {
@@ -2985,37 +3195,51 @@ void le_profile_poll_events(struct le_profiles *p, const struct pollfd *pollfds,
             break;
         }
         case 4: {
-            int client = accept(p->spp_listener, NULL, NULL);
-            int slot;
+            struct le_sockaddr_rc peer;
+            socklen_t peer_size = sizeof(peer);
+            struct le_spp_session *session = NULL;
+            int client, slot;
+
+            memset(&peer, 0, sizeof(peer));
+            client = accept(p->spp_listener, (struct sockaddr *)&peer,
+                            &peer_size);
             if (client < 0)
                 break;
-            for (slot = 0; slot < LE_MAX_SPP_SESSIONS; ++slot)
-                if (sessions->spp[slot].fd < 0)
-                    break;
-            if (slot == LE_MAX_SPP_SESSIONS) {
-                /* Supersede the oldest slot rather than refusing a fresh clock. */
-                spp_close_session(&sessions->spp[0], "replaced by incoming");
-                slot = 0;
+            if (!p->gadget) {
+                close(client);
+                break;
             }
-            sessions->spp[slot].fd = client;
-            sessions->spp[slot].used = 0;
-            sessions->spp[slot].offered = 0;
-            sessions->spp[slot].answered = 0;
-            sessions->spp[slot].opened_at = 0;
-            sessions->spp[slot].seq = 0;
-            sessions->spp[slot].gadget = p->gadget;
-            sessions->spp[slot].alert_bytes = 0;
-            memset(sessions->spp[slot].alert_sent, 0,
-                   sizeof(sessions->spp[slot].alert_sent));
+            /* The same gadget calling again: its old session is stale. */
+            if (peer.rc_family == AF_BLUETOOTH)
+                for (slot = 0; slot < LE_MAX_SPP_SESSIONS; ++slot)
+                    if (sessions->spp[slot].fd >= 0 &&
+                        sessions->spp[slot].has_address &&
+                        !memcmp(sessions->spp[slot].address, peer.rc_bdaddr, 6)) {
+                        spp_close_session(&sessions->spp[slot],
+                                          "replaced by incoming");
+                        session = &sessions->spp[slot];
+                        break;
+                    }
+            if (!session)
+                session = spp_free_slot(sessions, "replaced by incoming");
+            if (!session) {
+                /* Every slot is talking to a clock; keep them. */
+                close(client);
+                break;
+            }
+            spp_session_reset(session, client, p->gadget);
+            if (peer.rc_family == AF_BLUETOOTH) {
+                session->has_address = 1;
+                memcpy(session->address, peer.rc_bdaddr, 6);
+            }
             /*
              * A real Echo opens the session as soon as the gadget connects.
              * Waiting for the clock's Discover.Response deadlocks: it sends
              * nothing until it has heard Discover, then drops the link after
              * ~58 s (PROTOCOL.md section 2).
              */
-            if (sessions->spp[slot].gadget &&
-                spp_send_bootstrap(&sessions->spp[slot]) != 0) {
-                spp_close_session(&sessions->spp[slot], "bootstrap failed");
+            if (spp_send_bootstrap(session) != 0) {
+                spp_close_session(session, "bootstrap failed");
                 le_log_warn("btd-profiles: SPP bootstrap failed");
             }
             break;
@@ -3031,8 +3255,12 @@ void le_profile_poll_events(struct le_profiles *p, const struct pollfd *pollfds,
             } else if (fd_map[i] >= 40 && fd_map[i] < 40 + LE_MAX_AVRCP_SESSIONS) {
                 avrcp_session_read(p, &sessions->avrcp[fd_map[i] - 40]);
             } else if (fd_map[i] >= 50 && fd_map[i] < 50 + LE_MAX_SPP_SESSIONS) {
-                spp_session_read(p, &sessions->spp[fd_map[i] - 50],
-                                 pollfds[i].revents);
+                struct le_spp_session *spp = &sessions->spp[fd_map[i] - 50];
+
+                if (spp->connecting)
+                    spp_finish_connect(spp, pollfds[i].revents);
+                else
+                    spp_session_read(p, spp, pollfds[i].revents);
             }
             break;
         }

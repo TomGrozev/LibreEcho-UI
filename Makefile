@@ -702,8 +702,8 @@ $(BUILD)/test-bt-gadget: tests/test_bt_gadget.c \
 		src/adapter/bt_gadget.c src/adapter/bt_agt.c
 	$(CC) $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter $^ -o $@
 
-$(BUILD)/test-bt-spp-liveness: tests/test_bt_spp_liveness.c \
-		src/adapter/bt_agt.c src/adapter/bt_gadget.c src/log.c \
+# These two include bt_profile.c, so it is a prerequisite but not an input.
+BT_PROFILE_TEST_DEPS = src/adapter/bt_agt.c src/adapter/bt_gadget.c src/log.c \
 		src/adapter/radio_resample.c \
 		src/adapter/bt-sbc/sbc.c src/adapter/bt-sbc/sbc_primitives.c \
 		src/adapter/bt-sbc/sbc_primitives_neon.c \
@@ -711,8 +711,18 @@ $(BUILD)/test-bt-spp-liveness: tests/test_bt_spp_liveness.c \
 		src/adapter/bt-sbc/sbc_primitives_sse.c \
 		src/adapter/bt-sbc/sbc_primitives_mmx.c \
 		src/adapter/bt-sbc/sbc_primitives_iwmmxt.c
+
+$(BUILD)/test-bt-spp-liveness: tests/test_bt_spp_liveness.c \
+		$(BT_PROFILE_TEST_DEPS) src/adapter/bt_profile.c src/adapter/bt_profile.h
 	$(CC) $(CSTD) -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra \
-		-Isrc -Isrc/adapter $^ -lm -o $@
+		-Isrc -Isrc/adapter $(filter-out src/adapter/bt_profile.c %.h,$^) -lm -o $@
+
+$(BUILD)/test-bt-wall-clock: tests/test_bt_wall_clock.c \
+		$(BT_PROFILE_TEST_DEPS) src/adapter/bt_profile.c src/adapter/bt_profile.h \
+		src/adapter/bt_gadget.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CSTD) -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra \
+		-Isrc -Isrc/adapter $(filter-out src/adapter/bt_profile.c %.h,$^) -lm -o $@
 
 $(BUILD)/test-bt-adv-proxy: tests/test_bt_adv_proxy.c \
 		src/adapter/bt_adv_proxy.c

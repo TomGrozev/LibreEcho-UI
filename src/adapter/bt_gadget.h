@@ -75,4 +75,49 @@ size_t le_gadget_build_connect_frames(struct le_gadget *gadget, uint8_t *frames,
 size_t le_gadget_build_alert_frames(const struct le_gadget *gadget,
                                     uint8_t *frames, size_t frames_size);
 
+/* ---- the owner's switch and the gadgets btd may dial ------------------ */
+
+/*
+ * Wall-clock hosting is opt-in.  The switch is one plain file, "1" or "0";
+ * a missing or unreadable file means off.  Saving is atomic (temp file,
+ * fsync, rename, mode 0600).
+ */
+int le_gadget_setting_load(const char *path);
+int le_gadget_setting_save(const char *path, int enabled);
+
+/*
+ * Addresses (6 bytes, MGMT order) that have answered Discover, so btd dials
+ * only gadgets.  Bounded; the oldest entry makes room for a new one.  The
+ * file is one "AA:BB:CC:DD:EE:FF" per line, saved atomically.
+ */
+#define LE_GADGET_KNOWN_MAX 4
+
+struct le_gadget_known {
+    uint8_t address[LE_GADGET_KNOWN_MAX][6];
+    size_t count;
+};
+
+int le_gadget_known_has(const struct le_gadget_known *known,
+                        const uint8_t *address);
+/* Returns 1 when the address was new, 0 when it was already known. */
+int le_gadget_known_add(struct le_gadget_known *known, const uint8_t *address);
+/* Returns 1 when the address was removed. */
+int le_gadget_known_remove(struct le_gadget_known *known,
+                           const uint8_t *address);
+void le_gadget_known_load(struct le_gadget_known *known, const char *path);
+int le_gadget_known_save(const struct le_gadget_known *known, const char *path);
+
+/* True for the advertised names of the Echo Wall Clock models. */
+int le_gadget_name_is_clock(const char *name);
+
+/*
+ * Whether btd should dial RFCOMM 4 when `address` connects: only a gadget
+ * that has answered Discover before, or a bonded device whose stored name is
+ * a wall clock's (its very first connect after pairing).  Phones, headphones
+ * and LE links are never dialled.
+ */
+int le_gadget_should_dial(const struct le_gadget_known *known,
+                          const uint8_t *address, int bonded,
+                          const char *name);
+
 #endif /* LIBREECHO_BT_GADGET_H */
