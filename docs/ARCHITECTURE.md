@@ -205,6 +205,30 @@ Each daemon owns one hardware domain and exposes it via the adapter protocol.
 
 **Audio profile:** audiod, micd and the web daemon read `/etc/libreecho/audio-profile` (see `src/adapter/audio_profile.h`). The image build renders it from the target table; a missing file, or one carrying only the original MT8163 keys, reproduces the MT8163 layout byte for byte. The profile names the PCM card and device, the capture format and channel roles, the mixer chain each daemon applies, and the AEC reference source. audiod owns the codec mute switches; micd owns the ADC input and per-PGA gain.
 
+#### Per-target sources
+
+Target behaviour is selected at build time. The
+Makefile's `TARGET` (default `radar_puffin`) names
+`src/adapter/targets/$(TARGET)/`, and each daemon's source list appends
+`$(wildcard $(TARGET_SOURCE_DIR)/<daemon>.c)`. The Makefile defines
+`LE_<DAEMON>_TARGET` only when that source is present. A build with
+`TARGET=lidar` compiles `src/adapter/targets/lidar/audiod.c` and `micd.c` with
+the define set; the default build compiles neither and the daemon's built-in
+MT8163 path is unchanged.
+
+The shared daemons declare the hooks in their `<daemon>_target.h`
+(`audiod_target.h`, `micd_target.h`, `btd_target.h`, `ledd_target.h`,
+`networkd_target.h`). Each call site sits behind `#ifdef LE_<DAEMON>_TARGET`,
+so a target source provides the behaviour and no weak default lives in the
+same translation unit.
+
+To add an override, declare the hook in `<daemon>_target.h`, wrap the shared
+call site in `#ifdef LE_<DAEMON>_TARGET`, append the target wildcard to that
+daemon's `*_SOURCES` in the Makefile during the first override, and add
+`src/adapter/targets/<target>/<daemon>.c`. Tests that need the target
+behaviour compile with the same define and link the same sources, for example
+`tests/test_audiod_lidar.c`.
+
 #### ledd — LED Ring Control
 
 **Socket:** `/run/libreecho/led.sock`
