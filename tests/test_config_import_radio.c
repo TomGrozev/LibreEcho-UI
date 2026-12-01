@@ -101,8 +101,14 @@ int main(void)
     assert(import_configuration(&api, document, strlen(document)) == LE_OK);
 #ifdef LE_RADIO_API
     assert(!strcmp(api.radio_setting, "thread"));
-    /* A present value must be one of the three the EFR32 owner can choose. */
+    /* A present value must be one of the two this build implements. */
     add_radio(exported, "bogus", document, sizeof(document));
+    assert(import_configuration(&api, document, strlen(document)) ==
+           LE_INVALID);
+    assert(!strcmp(api.radio_setting, "thread"));
+    /* Zigbee switching is not implemented, so an import that asks for it is
+     * refused rather than stored as if it had been applied. */
+    add_radio(exported, "zigbee", document, sizeof(document));
     assert(import_configuration(&api, document, strlen(document)) ==
            LE_INVALID);
     assert(!strcmp(api.radio_setting, "thread"));
@@ -133,11 +139,43 @@ int main(void)
     assert(response.status == 400);
     assert(!strcmp(api.radio_setting, "thread"));
 
+    /* Zigbee is refused, and the previous value survives untouched. */
     request_radio(&api, "PUT", "{\"radio\":\"zigbee\"}", &response);
-    assert(response.status == 200);
-    assert(!strcmp(api.radio_setting, "zigbee"));
+    assert(response.status == 400);
+    assert(strstr(response.body, "thread or none") != NULL);
+    assert(!strcmp(api.radio_setting, "thread"));
     length = (size_t)config_read(path, document, sizeof(document));
-    assert(length > 0 && strstr(document, "\"radio\": \"zigbee\"") != NULL);
+    assert(length > 0 && strstr(document, "\"radio\": \"thread\"") != NULL);
+
+    request_radio(&api, "PUT", "{\"radio\":\"none\"}", &response);
+    assert(response.status == 200);
+    assert(strstr(response.body, "\"radio\":\"none\"") != NULL);
+    assert(!strcmp(api.radio_setting, "none"));
+
+    request_radio(&api, "PUT", "{\"radio\":\"thread\"}", &response);
+    assert(response.status == 200);
+    assert(strstr(response.body, "\"radio\":\"thread\"") != NULL);
+    assert(!strcmp(api.radio_setting, "thread"));
+
+    /* A zigbee value left by an older build fails closed at load: the running
+     * setting is none, never a claim that Zigbee is active. */
+    {
+        struct api_context restored;
+        FILE *stale;
+
+        add_radio(exported, "zigbee", document, sizeof(document));
+        stale = fopen(path, "w");
+        assert(stale != NULL);
+        assert(fwrite(document, 1, strlen(document), stale) ==
+               strlen(document));
+        assert(fclose(stale) == 0);
+        assert(api_init(&restored, backend, 1, 0, NULL, NULL, csrf, path,
+                        NULL) == 0);
+        assert(!strcmp(restored.radio_setting, "none"));
+        request_radio(&restored, "GET", NULL, &response);
+        assert(response.status == 200);
+        assert(strstr(response.body, "\"radio\":\"none\"") != NULL);
+    }
 #else
     /* An image without the radio API drops an imported value. */
     length = (size_t)config_read(path, document, sizeof(document));
