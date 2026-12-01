@@ -7,6 +7,7 @@
  */
 
 #include "wake_engine.h"
+#include "wake_engine_mww_quantize.h"
 
 #include <dirent.h>
 
@@ -455,12 +456,9 @@ private:
       for (std::size_t channel = 0; channel < kFeatureChannels; ++channel) {
         const double feature =
             static_cast<double>(pending_[row][channel]) * kFeatureScale;
-        const double quantized =
-            std::nearbyint(feature / static_cast<double>(model->input_scale) +
-                           model->input_zero_point);
-
         input[row * kFeatureChannels + channel] =
-            static_cast<int8_t>(static_cast<int>(quantized));
+            le_wake_engine_mww_quantize(feature, model->input_scale,
+                                        model->input_zero_point);
       }
     }
     const auto started = std::chrono::steady_clock::now();
