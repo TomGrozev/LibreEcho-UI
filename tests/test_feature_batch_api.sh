@@ -152,6 +152,8 @@ check "led/idle auto-off set" 200 -X PUT "$URL/api/v1/led/idle" -H "$AUTH" -H "$
 jcheck "led idle auto-off reflected" '.data.idle_auto_off_minutes == 30 and .data.idle_mode == "indicator"' "$URL/api/v1/led"
 check "led/idle mode only keeps auto-off" 200 -X PUT "$URL/api/v1/led/idle" -H "$AUTH" -H "$JSON" --data '{"mode":"always"}'
 jcheck "led idle auto-off kept" '.data.idle_auto_off_minutes == 30 and .data.idle_mode == "always"' "$URL/api/v1/led"
+check "led/idle aurora set" 200 -X PUT "$URL/api/v1/led/idle" -H "$AUTH" -H "$JSON" --data '{"mode":"aurora"}'
+jcheck "led idle aurora reflected" '.data.idle_auto_off_minutes == 30 and .data.idle_mode == "aurora"' "$URL/api/v1/led"
 check "led/idle auto-off cleared" 200 -X PUT "$URL/api/v1/led/idle" -H "$AUTH" -H "$JSON" --data '{"mode":"indicator","auto_off_minutes":0}'
 jcheck "led idle auto-off cleared reflected" '.data.idle_auto_off_minutes == 0' "$URL/api/v1/led"
 check "led/sleep set" 200 -X PUT "$URL/api/v1/led/sleep" -H "$AUTH" -H "$JSON" --data '{"mode":"pulse","brightness":6,"period_ms":6000,"timer_minutes":30,"restore_on_boot":true}'

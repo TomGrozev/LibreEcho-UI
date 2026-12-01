@@ -1169,6 +1169,155 @@ int main(void)
                           "an invalid stored auto-off time is ignored");
     }
 
+    /* ---- 11. Aurora idle mode: smooth green/gold/amber cycle at the saved
+       brightness, persisted across boots, capped by night mode, paused by
+       idle auto-off and brightness 0, and continuous across pre-emption. --- */
+    reset(&ctx);
+    ctx.state.current.brightness = 50U;
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"set_idle_mode\",\"args\":"
+               "{\"mode\":\"aurora\"}}");
+    require_condition(response_ok() && ctx.state.idle_mode == IDLE_MODE_AURORA,
+                      "set_idle_mode must accept aurora");
+    require_condition(state_file_contains("\"idle\":{\"mode\":3,\"policy\":2,\"auto_off_minutes\":0}"),
+                      "aurora idle mode must be persisted");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"status\"}");
+    require_condition(response_ok() &&
+                          strstr(last_response, "\"idle_mode\":\"aurora\"") != NULL,
+                      "status must report idle_mode aurora");
+    require_condition(idle_aurora_active(&ctx) &&
+                          idle_aurora_timeout(&ctx) == IDLE_AURORA_FRAME_MS,
+                      "active aurora idle must schedule its frame cadence");
+    {
+        struct led_state s;
+
+        boot_with_state(&s, "{\"idle\":{\"mode\":3,\"policy\":2,\"auto_off_minutes\":10}}");
+        require_condition(s.idle_mode == IDLE_MODE_AURORA &&
+                              s.idle_auto_off_minutes == 10 &&
+                              !s.idle_policy_upgraded,
+                          "aurora idle mode must survive a reboot");
+    }
+    {
+        struct pixel at_start, at_wrap, at_out, prev;
+        size_t i;
+        unsigned int frame;
+
+        ctx.idle_aurora_started = 100.0;
+        apply_base_state(&ctx, 100.0); /* stop 0: emerald */
+        at_start = ctx.rendered_pixels[0];
+        require_condition(at_start.g > at_start.r && at_start.g > at_start.b,
+                          "aurora starts on green-dominant emerald");
+        for (i = 1; i < RING_PIXELS; i++) {
+            require_condition(ctx.rendered_pixels[i].r == at_start.r &&
+                                  ctx.rendered_pixels[i].g == at_start.g &&
+                                  ctx.rendered_pixels[i].b == at_start.b,
+                              "aurora draws uniformly across the whole ring");
+        }
+        apply_base_state(&ctx, 160.0); /* stop 3: warm gold */
+        require_condition(ctx.rendered_pixels[0].r >= ctx.rendered_pixels[0].g &&
+                              ctx.rendered_pixels[0].g > ctx.rendered_pixels[0].b,
+                          "aurora glides to warm gold");
+        apply_base_state(&ctx, 180.0); /* stop 4: amber, the turning point */
+        require_condition(ctx.rendered_pixels[0].r > ctx.rendered_pixels[0].g &&
+                              ctx.rendered_pixels[0].g > ctx.rendered_pixels[0].b,
+                          "aurora turns at amber");
+        apply_base_state(&ctx, 140.0); /* stop 2 outbound: chartreuse */
+        at_out = ctx.rendered_pixels[0];
+        apply_base_state(&ctx, 220.0); /* stop 6 on the way back */
+        require_condition(ctx.rendered_pixels[0].r == at_out.r &&
+                              ctx.rendered_pixels[0].g == at_out.g &&
+                              ctx.rendered_pixels[0].b == at_out.b,
+                          "aurora returns the way it came (pendulum)");
+        apply_base_state(&ctx, 260.0); /* full 160 s wrap */
+        at_wrap = ctx.rendered_pixels[0];
+        require_condition(at_wrap.r == at_start.r &&
+                              at_wrap.g == at_start.g &&
+                              at_wrap.b == at_start.b,
+                          "aurora must wrap seamlessly after one full period");
+
+        /* Across the whole cycle at full brightness, frame by frame: never
+           blue-led (listening cyan, thinking violet, error/DND pink) and
+           never a red without green (mute, DND, error, night), and each
+           frame moves only a little. */
+        ctx.state.current.brightness = 100U;
+        apply_base_state(&ctx, 100.0);
+        prev = ctx.rendered_pixels[0];
+        for (frame = 0U; frame <= 400U; frame++) {
+            struct pixel px;
+            unsigned int top;
+
+            apply_base_state(&ctx, 100.0 + (double)frame *
+                                       (double)IDLE_AURORA_FRAME_MS / 1000.0);
+            px = ctx.rendered_pixels[0];
+            top = px.r > px.g ? px.r : px.g;
+            require_condition(px.b * 2U < top,
+                              "aurora must stay clear of blue, violet and pink");
+            require_condition(px.g * 4U >= px.r,
+                              "aurora must stay clear of the mute and alert reds");
+            require_condition(abs((int)px.r - (int)prev.r) <= 4 &&
+                                  abs((int)px.g - (int)prev.g) <= 4 &&
+                                  abs((int)px.b - (int)prev.b) <= 4,
+                              "aurora frames must step smoothly");
+            prev = px;
+        }
+    }
+    /* Night mode caps Aurora output just like always-on. */
+    {
+        time_t wall = time(NULL);
+        struct tm local;
+        int minute;
+
+        require_condition(localtime_r(&wall, &local) != NULL,
+                          "local time unavailable");
+        minute = local.tm_hour * 60 + local.tm_min;
+        ctx.state.night_enabled = 1;
+        ctx.state.night_start_minute = (minute + 1439) % 1440;
+        ctx.state.night_end_minute = (minute + 1) % 1440;
+        ctx.state.profiles[PROFILE_NIGHT].brightness = 12;
+        ctx.state.current.brightness = 100U;
+        apply_base_state(&ctx, ctx.idle_aurora_started + 60.0);
+        require_condition(max_channel(&ctx) <= 31U && max_channel(&ctx) >= 1U,
+                          "night mode must cap aurora brightness without blanking it");
+        ctx.state.night_enabled = 0;
+    }
+    /* Brightness 0 blanks the ring and stops idle wakeups. */
+    ctx.state.current.brightness = 0U;
+    apply_base_state(&ctx, ctx.idle_aurora_started + 60.0);
+    require_condition(all_dark(&ctx) && !idle_aurora_active(&ctx) &&
+                          idle_aurora_timeout(&ctx) == -1,
+                      "brightness 0 must blank aurora and stop idle wakeups");
+    /* Idle auto-off blanks Aurora and stops wakeups; activity wakes it. */
+    ctx.state.current.brightness = 50U;
+    ctx.state.idle_auto_off_minutes = 5;
+    ctx.idle_last_activity = 500.0;
+    apply_base_state(&ctx, 500.0);
+    idle_auto_off_tick(&ctx, 800.0);
+    require_condition(ctx.idle_base_asleep && all_dark(&ctx) &&
+                          idle_aurora_timeout(&ctx) == -1,
+                      "idle auto-off must darken aurora and pause wakeups");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"activity\",\"args\":{\"source\":\"volume\"}}");
+    require_condition(response_ok() && !ctx.idle_base_asleep &&
+                          idle_aurora_timeout(&ctx) == IDLE_AURORA_FRAME_MS &&
+                          max_channel(&ctx) > 0U,
+                      "activity must wake aurora back up");
+    /* Pre-emption by an event pattern keeps the phase anchor intact. */
+    {
+        double anchor = ctx.idle_aurora_started;
+
+        fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":"
+                   "{\"name\":\"solid\",\"r\":72,\"g\":185,\"b\":255,"
+                   "\"brightness\":100,\"repeats\":0,\"owner\":\"esphome\"}}");
+        require_condition(response_ok() && ctx.pattern_active &&
+                              idle_aurora_timeout(&ctx) == -1,
+                          "an event pattern must pre-empt aurora");
+        fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":"
+                   "{\"name\":\"stop\",\"owner\":\"esphome\"}}");
+        require_condition(response_ok() && !ctx.pattern_active &&
+                              idle_aurora_active(&ctx) &&
+                              ctx.idle_aurora_started == anchor,
+                          "releasing an event must resume aurora without resetting phase");
+    }
+
+
     /* ---- 9b. Listening direction cue: the bright segment follows the
        measured microphone azimuth, and the rest of the ring stays in the
        Listening theme colour.  Pixels 10 and 11 sit 15 degrees either side
