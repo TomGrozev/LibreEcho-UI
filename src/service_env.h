@@ -29,10 +29,24 @@ int le_service_command(const char *path, const char *const *argv);
  * The same command with an overall deadline. The child leads its own process
  * group, and when the deadline passes the group is SIGTERMed, then SIGKILLed,
  * and reaped before this returns, so the work the init script started cannot
- * outlive the call. Returns -1 for a command that timed out.
+ * outlive the call. Returns 0 on success, LE_SERVICE_TIMED_OUT when the
+ * deadline passed, and -1 for any other failure.
  */
+#define LE_SERVICE_TIMED_OUT (-2)
 int le_service_command_timeout(const char *path, const char *const *argv,
                                unsigned int timeout_ms);
+
+/*
+ * le_service_command_timeout, telling `watch` (when not NULL) which process
+ * group the command runs in: watch(pgid, arg) once the group exists, and
+ * watch(0, arg) once it has been reaped. A caller that may itself be killed
+ * while the command runs records the group so whoever kills it can stop the
+ * script too: the script leads its own group, so killing the caller's group
+ * does not reach it.
+ */
+int le_service_command_watch(const char *path, const char *const *argv,
+                             unsigned int timeout_ms,
+                             void (*watch)(pid_t pgid, void *arg), void *arg);
 
 /*
  * A monotonic millisecond clock shared with callers that track their own

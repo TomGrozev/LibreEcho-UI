@@ -171,9 +171,17 @@ static int wait_until(pid_t child, int *status, long long deadline)
 int le_service_command_timeout(const char *path, const char *const *argv,
                                unsigned int timeout_ms)
 {
+    return le_service_command_watch(path, argv, timeout_ms, NULL, NULL);
+}
+
+int le_service_command_watch(const char *path, const char *const *argv,
+                             unsigned int timeout_ms,
+                             void (*watch)(pid_t pgid, void *arg), void *arg)
+{
     long long deadline;
     pid_t child;
     int status;
+    int waited;
 
     if (!path || !path[0] || !argv || !timeout_ms)
         return -1;
@@ -190,8 +198,14 @@ int le_service_command_timeout(const char *path, const char *const *argv,
     /* Also set the group in the parent: the child may not have run setpgid()
        yet when the deadline passes, and kill(-child) would miss the script. */
     (void)setpgid(child, child);
-    if (wait_until(child, &status, deadline) == 0)
+    if (watch)
+        watch(child, arg);
+    waited = wait_until(child, &status, deadline);
+    if (waited == 0) {
+        if (watch)
+            watch(0, arg);
         return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+    }
     /* The deadline is enforced here, inside the caller's own child, and the
        script's group is stopped and reaped before this returns. A tracked
        restart can therefore never exit and leave a lifecycle script running
@@ -199,7 +213,9 @@ int le_service_command_timeout(const char *path, const char *const *argv,
     le_service_group_terminate(child);
     while (waitpid(child, &status, 0) < 0 && errno == EINTR)
         continue;
-    return -1;
+    if (watch)
+        watch(0, arg);
+    return waited > 0 ? LE_SERVICE_TIMED_OUT : -1;
 }
 
 int le_service_command(const char *path, const char *const *argv)

@@ -310,19 +310,49 @@ static int run_init_command(const char *path, const char *arg)
  * fixed cap would kill a start that is merely slow. The script's own group is
  * stopped by le_service_command_timeout when the deadline passes, before this
  * tracked child can exit and let a rollback race it. */
-static int run_init_command_until(const char *path, const char *arg,
-                                  long long deadline)
+/* In the restart worker: the write end of the pipe on which it reports the
+   process group of the init script it is running (0 once that is reaped), so
+   the web daemon can stop the script too if it has to kill the worker. */
+static int voice_pipeline_report_fd = -1;
+/* In the restart worker: set once a step ran into the job's deadline, so the
+   worker can report the timeout itself through its exit status. */
+static int voice_pipeline_deadline_hit;
+static void voice_pipeline_report_script(pid_t pgid, void *arg)
+{
+    ssize_t n;
+
+    (void)arg;
+    if (voice_pipeline_report_fd < 0)
+        return;
+    do
+        n = write(voice_pipeline_report_fd, &pgid, sizeof(pgid));
+    while (n < 0 && errno == EINTR);
+}
+static int run_init_command_within(const char *path, const char *arg,
+                                   long long deadline, int *timed_out)
 {
     const char *argv[3];
     long long remaining = deadline - le_service_monotonic_ms();
+    int rc;
 
-    if (remaining <= 0)
+    if (remaining <= 0) {
+        *timed_out = 1;
         return LE_IO;
+    }
     argv[0] = path;
     argv[1] = arg;
     argv[2] = NULL;
-    return le_service_command_timeout(path, argv, (unsigned int)remaining)
-        ? LE_IO : LE_OK;
+    rc = le_service_command_watch(path, argv, (unsigned int)remaining,
+                                  voice_pipeline_report_script, NULL);
+    if (rc == LE_SERVICE_TIMED_OUT)
+        *timed_out = 1;
+    return rc ? LE_IO : LE_OK;
+}
+static int run_init_command_until(const char *path, const char *arg,
+                                  long long deadline)
+{
+    return run_init_command_within(path, arg, deadline,
+                                   &voice_pipeline_deadline_hit);
 }
 static int setup_startup_ready_valid(const char *path)
 {
@@ -429,17 +459,22 @@ static int setup_activate_installed_features(struct api_context *c)
  * every time the pipeline mode changed. The supervisor renders its records from
  * the persisted pipeline mode and integration bit, so one restart is the whole
  * refresh. The refresh stays best-effort: its failure must never fail or roll
- * back the caller's configuration transition. */
-static int refresh_home_assistant_discovery(void)
+ * back the caller's configuration transition. It runs inside the restart job,
+ * so it is bounded by what is left of the job's deadline, and running out of
+ * time here does not make the transition a timeout. */
+static int refresh_home_assistant_discovery(long long deadline)
 {
+    int ignored = 0;
+
     if (access(LE_INIT_MDNSD, X_OK) < 0)
         return LE_IO;
     /* Probe before acting. The supervisor is the only responder on the image,
      * so a healthy one already advertises the new state and a restart would
      * only drop every record while it comes back. */
-    if (run_init_command(LE_INIT_MDNSD, "status") == LE_OK)
+    if (run_init_command_within(LE_INIT_MDNSD, "status", deadline,
+                                &ignored) == LE_OK)
         return LE_OK;
-    return run_init_command(LE_INIT_MDNSD, "start");
+    return run_init_command_within(LE_INIT_MDNSD, "start", deadline, &ignored);
 }
 static int valid_pipeline_token(const char *value)
 {
@@ -488,6 +523,13 @@ static int valid_pipeline_token(const char *value)
    the group: it signals, returns, and checks again on a later tick, so the web
    daemon's event loop is not held while a wedged worker dies. */
 #define LE_VOICE_PIPELINE_RESTART_KILL_GRACE_MS 1000
+/* Worker exit status for a job that ran into its deadline. The worker decides
+   this itself: the parent only reaps on a tick, up to a second late, so the
+   reap time cannot tell a late success from a timeout. */
+#define LE_VOICE_PIPELINE_EXIT_TIMED_OUT 3
+/* The job's overall budget; a variable so a host test can shorten it. */
+static long long voice_pipeline_restart_timeout_ms =
+    LE_VOICE_PIPELINE_RESTART_TIMEOUT_MS;
 static pid_t voice_pipeline_restart_pid = -1;
 static int voice_pipeline_restart_result = LE_OK;
 /* Snapshot only voice-owned state. Restoring a whole api_context would lose
@@ -506,7 +548,102 @@ static long long voice_pipeline_restart_deadline_ms;
 static long long voice_pipeline_restart_escalate_ms;
 /* 0 until the tick escalates, 1 once SIGTERM was sent, 2 once SIGKILL was. */
 static int voice_pipeline_restart_kill_stage;
-static int voice_pipeline_restart(const char *mode);
+/* In the web daemon: the read end of the worker's report pipe, and the init
+   script process group it last reported (0 when none is running). */
+static int voice_pipeline_script_fd = -1;
+static pid_t voice_pipeline_script_pgid;
+static int voice_pipeline_restart(const char *mode, long long deadline);
+
+static void voice_pipeline_script_poll(void)
+{
+    pid_t pgid;
+
+    if (voice_pipeline_script_fd < 0)
+        return;
+    while (read(voice_pipeline_script_fd, &pgid, sizeof(pgid)) ==
+           (ssize_t)sizeof(pgid))
+        voice_pipeline_script_pgid = pgid;
+}
+
+/* The worker is gone. If it died while an init script it started was still
+   running, that script leads its own process group, which killing the worker
+   did not reach: kill it too, before a rollback can start another script. The
+   group is not reused while it has a member, and this runs as soon as the
+   worker is reaped. */
+static void voice_pipeline_script_release(void)
+{
+    voice_pipeline_script_poll();
+    if (voice_pipeline_script_pgid > 0)
+        (void)kill(-voice_pipeline_script_pgid, SIGKILL);
+    voice_pipeline_script_pgid = 0;
+    if (voice_pipeline_script_fd >= 0)
+        close(voice_pipeline_script_fd);
+    voice_pipeline_script_fd = -1;
+}
+
+/*
+ * Fork a restart worker (forward or rollback). The worker is forked from the
+ * web daemon and would otherwise keep its handlers: main.c's SIGTERM/SIGINT
+ * handler only clears a flag, so the tick's SIGTERM would do nothing, and the
+ * server's SIGCHLD reaper must not run inside the worker. Both are reset to
+ * the default straight after fork, before the worker does anything else.
+ */
+static pid_t voice_pipeline_worker_fork(void)
+{
+    int report[2] = { -1, -1 };
+    pid_t child;
+
+    if (pipe(report) == 0) {
+        (void)fcntl(report[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(report[1], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(report[0], F_SETFL, O_NONBLOCK);
+    } else {
+        report[0] = report[1] = -1;
+    }
+    child = fork();
+    if (child == 0) {
+        sigset_t unblock;
+
+        (void)signal(SIGTERM, SIG_DFL);
+        (void)signal(SIGINT, SIG_DFL);
+        (void)signal(SIGCHLD, SIG_DFL);
+        sigemptyset(&unblock);
+        sigaddset(&unblock, SIGTERM);
+        sigaddset(&unblock, SIGINT);
+        sigaddset(&unblock, SIGCHLD);
+        (void)sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+        (void)setpgid(0, 0);
+        if (report[0] >= 0)
+            close(report[0]);
+        if (voice_pipeline_script_fd >= 0)
+            close(voice_pipeline_script_fd);
+        voice_pipeline_script_fd = -1;
+        voice_pipeline_report_fd = report[1];
+        voice_pipeline_deadline_hit = 0;
+        return 0;
+    }
+    if (report[1] >= 0)
+        close(report[1]);
+    if (child < 0) {
+        if (report[0] >= 0)
+            close(report[0]);
+        return child;
+    }
+    voice_pipeline_script_release();
+    voice_pipeline_script_fd = report[0];
+    voice_pipeline_script_pgid = 0;
+    return child;
+}
+
+/* Start tracking a worker forked for a job that ends at `deadline`. */
+static void voice_pipeline_track(pid_t child, long long deadline)
+{
+    voice_pipeline_restart_pid = child;
+    voice_pipeline_restart_deadline_ms = deadline;
+    voice_pipeline_restart_escalate_ms = deadline +
+        LE_VOICE_PIPELINE_RESTART_ESCALATE_MS;
+    voice_pipeline_restart_kill_stage = 0;
+}
 static int esphome_satellite_ready(void);
 static void voice_transition_capture(struct api_context *c)
 {
@@ -559,6 +696,8 @@ static int voice_pipeline_restart_advance(int allow_rollback)
     long long now;
 
     if (voice_pipeline_restart_pid > 0) {
+        int escalated = voice_pipeline_restart_kill_stage;
+
         result = waitpid(voice_pipeline_restart_pid, &status, WNOHANG);
         now = le_service_monotonic_ms();
         if (result == 0) {
@@ -566,28 +705,29 @@ static int voice_pipeline_restart_advance(int allow_rollback)
                so it normally exits just after it. Escalating is the backstop
                for a child wedged outside a service command; give it the grace
                it needs to stop that script group first. One step per tick:
-               SIGTERM, then SIGKILL a grace later if it is still there. The
-               waitpid above reaps it on a later tick or request. */
+               SIGTERM, then SIGKILL a grace later if it is still there, each
+               to the worker's group and to the init script group it reported.
+               The waitpid above reaps it on a later tick or request. */
             if (allow_rollback && voice_pipeline_restart_escalate_ms &&
                 now >= voice_pipeline_restart_escalate_ms) {
-                voice_pipeline_restart_timed_out = 1;
-                if (!voice_pipeline_restart_kill_stage) {
-                    le_service_group_signal(voice_pipeline_restart_pid, SIGTERM);
+                int sig = voice_pipeline_restart_kill_stage ? SIGKILL : SIGTERM;
+
+                voice_pipeline_script_poll();
+                le_service_group_signal(voice_pipeline_restart_pid, sig);
+                if (voice_pipeline_script_pgid > 0)
+                    (void)kill(-voice_pipeline_script_pgid, sig);
+                if (sig == SIGTERM) {
                     voice_pipeline_restart_kill_stage = 1;
                     voice_pipeline_restart_escalate_ms =
                         now + LE_VOICE_PIPELINE_RESTART_KILL_GRACE_MS;
                 } else {
-                    le_service_group_signal(voice_pipeline_restart_pid, SIGKILL);
                     voice_pipeline_restart_kill_stage = 2;
                     voice_pipeline_restart_escalate_ms = 0;
                 }
             }
             return LE_BUSY;
         }
-        if (result == voice_pipeline_restart_pid &&
-            voice_pipeline_restart_deadline_ms &&
-            now >= voice_pipeline_restart_deadline_ms)
-            voice_pipeline_restart_timed_out = 1;
+        voice_pipeline_script_release();
         voice_pipeline_restart_pid = -1;
         voice_pipeline_restart_deadline_ms = 0;
         voice_pipeline_restart_escalate_ms = 0;
@@ -599,15 +739,23 @@ static int voice_pipeline_restart_advance(int allow_rollback)
             voice_transition.context = NULL;
             return voice_pipeline_restart_result;
         }
-        if (result < 0 || !WIFEXITED(status)) {
+        /* The worker's own exit status says whether it timed out; a worker
+           that the tick had to kill timed out too. When the tick reaps it is
+           irrelevant: a success reaped a second late is still a success. */
+        if (result < 0) {
             voice_pipeline_restart_result = LE_IO;
-        } else if (WEXITSTATUS(status) == 0 &&
-                   !voice_pipeline_restart_timed_out) {
+        } else if (!WIFEXITED(status)) {
+            voice_pipeline_restart_result = LE_IO;
+            if (escalated)
+                voice_pipeline_restart_timed_out = 1;
+        } else if (WEXITSTATUS(status) == 0) {
             voice_pipeline_restart_result = LE_OK;
         } else if (WEXITSTATUS(status) == 2) {
             voice_pipeline_restart_result = LE_NOT_SUPPORTED;
         } else {
             voice_pipeline_restart_result = LE_IO;
+            if (WEXITSTATUS(status) == LE_VOICE_PIPELINE_EXIT_TIMED_OUT)
+                voice_pipeline_restart_timed_out = 1;
         }
         if (voice_transition.context && voice_pipeline_restart_result != LE_OK)
             voice_pipeline_rollback_needed = 1;
@@ -629,26 +777,21 @@ static int voice_pipeline_restart_advance(int allow_rollback)
             voice_transition.context = NULL;
             return voice_pipeline_restart_result;
         }
-        child = fork();
+        deadline = le_service_monotonic_ms() + voice_pipeline_restart_timeout_ms;
+        child = voice_pipeline_worker_fork();
         if (child == 0) {
-            (void)setpgid(0, 0);
             if (voice_transition.context->config_path[0] &&
                 setenv("LE_CONFIG_PATH", voice_transition.context->config_path, 1))
                 _exit(1);
-            _exit(voice_pipeline_restart(voice_transition.mode) == LE_OK ? 0 : 1);
+            _exit(voice_pipeline_restart(voice_transition.mode, deadline) == LE_OK
+                  ? 0 : 1);
         }
         if (child < 0) {
             voice_pipeline_rollback_failed = 1;
             voice_transition.context = NULL;
         } else {
-            deadline = le_service_monotonic_ms() +
-                LE_VOICE_PIPELINE_RESTART_TIMEOUT_MS;
-            voice_pipeline_restart_pid = child;
+            voice_pipeline_track(child, deadline);
             voice_pipeline_rolling_back = 1;
-            voice_pipeline_restart_deadline_ms = deadline;
-            voice_pipeline_restart_escalate_ms = deadline +
-                LE_VOICE_PIPELINE_RESTART_ESCALATE_MS;
-            voice_pipeline_restart_kill_stage = 0;
         }
     }
     return voice_pipeline_restart_result;
@@ -704,12 +847,10 @@ static const char *voice_pipeline_restart_error(void)
  * until the device was rebooted. A failure to stop is a reason to report an
  * error, never a reason to skip the restart.
  */
-static int voice_pipeline_restart(const char *mode)
+static int voice_pipeline_restart(const char *mode, long long deadline)
 {
     int failed = 0, satellite_stop_failed = 0;
     const int ha = !strcmp(mode, "home-assistant");
-    long long deadline = le_service_monotonic_ms() +
-        LE_VOICE_PIPELINE_RESTART_TIMEOUT_MS;
 
     if (access(LE_INIT_AGENTD,X_OK)==0 && run_init_command_until(LE_INIT_AGENTD, "stop", deadline))
         failed = 1;
@@ -735,11 +876,16 @@ static int voice_pipeline_restart(const char *mode)
         /* Best effort: the tts feature may be absent or disabled by policy. */
         if (access(LE_INIT_TTSD, X_OK) == 0)
             (void)run_init_command_until(LE_INIT_TTSD, "start", deadline);
+        /* Up to five seconds for the satellite to report ready, never past
+           the job's deadline. */
         for(tick=0;tick<50;tick++){
+            long long left;
             if(esphome_satellite_ready()){
-                (void)refresh_home_assistant_discovery();return LE_OK;
+                (void)refresh_home_assistant_discovery(deadline);return LE_OK;
             }
-            {struct timespec delay={0,100000000L};nanosleep(&delay,NULL);}
+            left=deadline-le_service_monotonic_ms();
+            if(left<=0){voice_pipeline_deadline_hit=1;break;}
+            {struct timespec delay={0,(long)(left<100?left:100)*1000000L};nanosleep(&delay,NULL);}
         }
         return LE_IO;
     }
@@ -751,7 +897,7 @@ static int voice_pipeline_restart(const char *mode)
         failed = 1;
     if (run_init_command_until(LE_INIT_AGENTD, "start", deadline))
         failed = 1;
-    (void)refresh_home_assistant_discovery();
+    (void)refresh_home_assistant_discovery(deadline);
     return failed ? LE_IO : LE_OK;
 }
 
@@ -768,6 +914,7 @@ static int apply_voice_pipeline_mode(const char *mode)
 {
     int result;
     pid_t child;
+    long long deadline;
 
     result = voice_pipeline_restart_advance(0);
     if (voice_pipeline_restart_pid > 0 || voice_pipeline_rollback_needed)
@@ -784,25 +931,21 @@ static int apply_voice_pipeline_mode(const char *mode)
          access(LE_INIT_AGENTD, X_OK) < 0))
         return LE_NOT_SUPPORTED;
 
-    child = fork();
+    deadline = le_service_monotonic_ms() + voice_pipeline_restart_timeout_ms;
+    child = voice_pipeline_worker_fork();
     if (child < 0)
         return LE_IO;
     if (child == 0) {
-        (void)setpgid(0, 0);
         if(voice_transition.context && voice_transition.context->config_path[0] &&
            setenv("LE_CONFIG_PATH",voice_transition.context->config_path,1))_exit(1);
-        result = voice_pipeline_restart(mode);
+        result = voice_pipeline_restart(mode, deadline);
         _exit(result == LE_OK ? 0 :
+              voice_pipeline_deadline_hit ? LE_VOICE_PIPELINE_EXIT_TIMED_OUT :
               result == LE_NOT_SUPPORTED ? 2 : 1);
     }
-    voice_pipeline_restart_pid = child;
+    voice_pipeline_track(child, deadline);
     voice_pipeline_restart_result = LE_OK;
     voice_pipeline_restart_timed_out = 0;
-    voice_pipeline_restart_deadline_ms = le_service_monotonic_ms() +
-        LE_VOICE_PIPELINE_RESTART_TIMEOUT_MS;
-    voice_pipeline_restart_escalate_ms = voice_pipeline_restart_deadline_ms +
-        LE_VOICE_PIPELINE_RESTART_ESCALATE_MS;
-    voice_pipeline_restart_kill_stage = 0;
     return LE_BUSY;
 }
 static int pipeline_endpoint_reachable(const struct api_context *c,

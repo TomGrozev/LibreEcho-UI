@@ -16,6 +16,11 @@ grep -q 'A voice pipeline restart is already in progress' src/api.c
 grep -q 'restart.state' docs/API.md web/openapi.json
 grep -q '"202"' web/openapi.json
 grep -q '"409"' web/openapi.json
+# The worker must not keep the web daemon's SIGTERM/SIGCHLD handlers, and it
+# reports a timeout through its own exit status.
+grep -q 'signal(SIGTERM, SIG_DFL)' src/api.c
+grep -q 'signal(SIGCHLD, SIG_DFL)' src/api.c
+grep -q 'LE_VOICE_PIPELINE_EXIT_TIMED_OUT' src/api.c
 # The restart must remain a single tracked child, not an untracked double-fork.
 ! grep -q 'pid_t worker = fork();' src/api.c
 ! grep -q 'setsid()' src/api.c
