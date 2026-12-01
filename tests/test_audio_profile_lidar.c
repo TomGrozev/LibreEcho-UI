@@ -42,6 +42,28 @@ int main(void)
     CHECK(profile.aec_card == 0 && profile.aec_device == 2);
     CHECK(profile.aec_rate == 48000 && profile.aec_channels == 2);
     CHECK(profile.aec_format == LE_AUDIO_FORMAT_S16_LE);
+    CHECK(profile.default_volume == 35);
+    CHECK(profile.chirp_amplitude == 16384.0);
+    CHECK(!strcmp(profile.output_route_control, "Output Route"));
+    CHECK(!strcmp(profile.output_route_value, "Speaker"));
+    CHECK(!strcmp(profile.output_route_disabled_value, "Line Out"));
+    CHECK(!strcmp(profile.playback_switch_control, "LO DAC Playback Switch"));
+    CHECK(!strcmp(profile.output_mixer_left,
+                  "LOL Output Mixer L_DAC Switch"));
+    CHECK(!strcmp(profile.output_mixer_right,
+                  "LOR Output Mixer R_DAC Switch"));
+    CHECK(profile.capture_adc_count == 4);
+    for (channel = 0; channel < 4; ++channel) {
+        char expected[8];
+
+        snprintf(expected, sizeof(expected), "ADC%u", channel + 1);
+        CHECK(!strcmp(profile.capture_adcs[channel], expected));
+    }
+    CHECK(!strcmp(profile.capture_left_switch_template,
+                  "%s Left Input DIF_2L_3L Capture Switch"));
+    CHECK(!strcmp(profile.capture_right_switch_template,
+                  "%s Right Input DIF_2R_3R Capture Switch"));
+    CHECK(!strcmp(profile.capture_volume_template, "%s PGA Capture Volume"));
 
     puts("audio profile: the Lidar image profile parses");
     return 0;

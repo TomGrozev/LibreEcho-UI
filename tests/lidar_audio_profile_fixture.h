@@ -29,6 +29,18 @@ static const char lidar_profile[] =
     "aec_device=2\n"
     "aec_rate=48000\n"
     "aec_channels=2\n"
-    "aec_format=s16_le\n";
+    "aec_format=s16_le\n"
+    "default_volume=35\n"
+    "chirp_amplitude=16384.0\n"
+    "output_route_control=Output Route\n"
+    "output_route_value=Speaker\n"
+    "output_route_disabled_value=Line Out\n"
+    "playback_switch_control=LO DAC Playback Switch\n"
+    "output_mixer_left=LOL Output Mixer L_DAC Switch\n"
+    "output_mixer_right=LOR Output Mixer R_DAC Switch\n"
+    "capture_adcs=ADC1,ADC2,ADC3,ADC4\n"
+    "capture_left_switch_template=%s Left Input DIF_2L_3L Capture Switch\n"
+    "capture_right_switch_template=%s Right Input DIF_2R_3R Capture Switch\n"
+    "capture_volume_template=%s PGA Capture Volume\n";
 
 #endif

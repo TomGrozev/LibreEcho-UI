@@ -282,6 +282,85 @@ int main(void)
         CHECK(abs((int)output[channel] - (int)reference.last) <= 3);
     puts("micd lidar: an underrunning reference holds its last sample");
 
+    /* The target capture path must consume the rendered profile, not a
+     * compiled ADC table. */
+    {
+        char mixer_path[128];
+        char mixer_log[128];
+        struct micd_config target_config;
+        struct le_audio_profile older;
+
+        snprintf(mixer_path, sizeof(mixer_path), "%s/fake-tinymix",
+                 directory);
+        snprintf(mixer_log, sizeof(mixer_log), "%s/tinymix.args", directory);
+        {
+            FILE *file = fopen(mixer_path, "w");
+
+            CHECK(file != NULL);
+            CHECK(fprintf(file,
+                  "#!/bin/sh\nprintf '%%s\\n' \"$*\" >> '%s'\n",
+                  mixer_log) > 0);
+            CHECK(fclose(file) == 0);
+            CHECK(chmod(mixer_path, 0700) == 0);
+        }
+        CHECK(le_audio_profile_read(profile_path, &profile) == 1);
+        CHECK(setenv("LE_MIC_CAPTURE_GAIN", "50", 1) == 0);
+        memset(&target_config, 0, sizeof(target_config));
+        target_config.mixer_bin = mixer_path;
+        target_config.profile = profile;
+        CHECK(configure_target_capture_path(&target_config) == 0);
+        {
+            char args[4096];
+            FILE *file = fopen(mixer_log, "r");
+            size_t used;
+
+            CHECK(file != NULL);
+            used = fread(args, 1, sizeof(args) - 1, file);
+            CHECK(fclose(file) == 0);
+            args[used] = '\0';
+            CHECK(strstr(args, "set ADC1 Left Input DIF_2L_3L Capture "
+                          "Switch 1\n") != NULL);
+            CHECK(strstr(args, "set ADC4 Right Input DIF_2R_3R Capture "
+                          "Switch 1\n") != NULL);
+            CHECK(strstr(args, "set ADC1 PGA Capture Volume 50% 50%\n") !=
+                  NULL);
+            CHECK(strstr(args, "set ADC4 PGA Capture Volume 50% 50%\n") !=
+                  NULL);
+        }
+        puts("micd lidar: the target capture path follows the profile ADCs");
+
+        /* Rename the program: the target must follow the profile again. */
+        unlink(mixer_log);
+        strcpy(profile.capture_adcs[0], "CODECA");
+        strcpy(profile.capture_left_switch_template, "Custom %s Left");
+        strcpy(profile.capture_right_switch_template, "Custom %s Right");
+        strcpy(profile.capture_volume_template, "Custom %s Volume");
+        target_config.profile = profile;
+        CHECK(configure_target_capture_path(&target_config) == 0);
+        {
+            char args[4096];
+            FILE *file = fopen(mixer_log, "r");
+            size_t used;
+
+            CHECK(file != NULL);
+            used = fread(args, 1, sizeof(args) - 1, file);
+            CHECK(fclose(file) == 0);
+            args[used] = '\0';
+            CHECK(strstr(args, "set Custom CODECA Left 1\n") != NULL);
+            CHECK(strstr(args, "set Custom CODECA Volume 50% 50%\n") !=
+                  NULL);
+            CHECK(strstr(args, "ADC1 Left Input") == NULL);
+        }
+        puts("micd lidar: renamed profile controls are the ones applied");
+
+        /* An old profile without the ADC program keeps the MT8163 path. */
+        le_audio_profile_defaults(&older);
+        CHECK(le_micd_target_capture_path(&older, mixer_path, 50) == 0);
+
+        unlink(mixer_log);
+        unlink(mixer_path);
+    }
+
     unlink(args_path);
     unlink(capture_path);
     unlink(profile_path);
