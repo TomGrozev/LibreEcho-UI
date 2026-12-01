@@ -196,6 +196,8 @@ make build/test-wake-decode
 ./build/test-wake-decode
 make build/test-wake-model
 ./build/test-wake-model
+make build/test-wake-engine-mww-quantize
+./build/test-wake-engine-mww-quantize
 make build/test-voice-clip-store
 ./build/test-voice-clip-store
 make build/test-wake-health build/test-wake-health-api
