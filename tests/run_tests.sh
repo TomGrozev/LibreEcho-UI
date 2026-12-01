@@ -192,6 +192,7 @@ make build/libreecho-timerd build/libreecho-watchdogd
 python3 tests/test_watchdog_timer_recovery.py
 python3 tests/test_install_completeness.py
 python3 tests/test_watchdog_build_contract.py
+python3 tests/test_target_build_switch.py
 make build/test-wake-decode
 ./build/test-wake-decode
 make build/test-wake-model

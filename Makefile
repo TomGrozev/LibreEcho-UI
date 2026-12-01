@@ -60,6 +60,18 @@ NETWORKD_TARGET_SOURCE = $(wildcard $(TARGET_SOURCE_DIR)/networkd.c)
 ifneq ($(strip $(NETWORKD_TARGET_SOURCE)),)
 override CPPFLAGS += -DLE_NETWORKD_TARGET=1
 endif
+# TARGET changes both the source lists and the -DLE_*_TARGET macros the
+# shared daemons compile with, but every host object keeps its build/ path.
+# Record the selection in a stamp that every object depends on; the recipe
+# rewrites it only when the content changes, so switching TARGET rebuilds the
+# affected common objects and an unchanged invocation stays incremental.
+TARGET_FLAGS = TARGET=$(TARGET) RADIO_API=$(if $(strip $(RADIO_API_SOURCE)),1,0) \
+	AUDIOD=$(if $(strip $(AUDIOD_TARGET_SOURCE)),1,0) \
+	BTD=$(if $(strip $(BTD_TARGET_SOURCE)),1,0) \
+	LEDD=$(if $(strip $(LEDD_TARGET_SOURCE)),1,0) \
+	MICD=$(if $(strip $(MICD_TARGET_SOURCE)),1,0) \
+	NETWORKD=$(if $(strip $(NETWORKD_TARGET_SOURCE)),1,0)
+TARGET_STAMP = $(BUILD)/.target-flags
 LOGD_TARGET = $(BUILD)/libreecho-logd
 ADAPTER_TARGETS = $(BUILD)/libreecho-networkd $(BUILD)/libreecho-timed $(BUILD)/libreecho-audiod $(BUILD)/libreecho-micd $(BUILD)/libreecho-ledd $(BUILD)/libreecho-buttond $(BUILD)/libreecho-watchdogd $(BUILD)/libreecho-timerd $(BUILD)/libreecho-capture-mux $(BUILD)/libreecho-radiod $(BUILD)/libreecho-btd $(BUILD)/libreecho-airplayd $(BUILD)/libreecho-ttsd $(BUILD)/libreecho-sttd $(BUILD)/libreecho-agentd $(BUILD)/libreecho-esphomed $(BUILD)/libreecho-lived $(BUILD)/libreecho-sttd-wyoming $(BUILD)/libreecho-ttsd-wyoming $(BUILD)/libreecho-mdnsd
 NETWORKD_SOURCES = src/adapter/networkd.c src/adapter/network_health.c \
@@ -1539,7 +1551,12 @@ $(BUILD)/adapter/radiod.o $(BUILD)/adapter/radio_opus.o: $(RADIOD_OPUS_STAMP)
 .PHONY: FORCE
 FORCE:
 
-$(BUILD)/%.o: src/%.c
+$(TARGET_STAMP): FORCE
+	@mkdir -p $(BUILD)
+	@printf '%s\n' '$(TARGET_FLAGS)' | cmp -s - $@ || \
+		printf '%s\n' '$(TARGET_FLAGS)' > $@
+
+$(BUILD)/%.o: src/%.c $(TARGET_STAMP)
 	@mkdir -p $(BUILD) $(BUILD)/adapter $(BUILD)/adapter/bt-sbc $(dir $@)
 	$(CROSS_COMPILE)$(CC) $(CPPFLAGS) $(CSTD) $(WARN) $(CFLAGS) -MMD -MP -Isrc -c $< -o $@
 
@@ -1580,7 +1597,7 @@ install: $(WEB_TARGET) $(LOGD_TARGET) adapters stage-web
 clean:
 	rm -f $(BUILD)/libreecho-wyomingd $(BUILD)/libreecho-wyomingd-test $(BUILD)/test-wyomingd $(BUILD)/adapter/wyomingd.o
 	rm -f $(shell find $(BUILD) -name '*.d' 2>/dev/null)
-	rm -f $(BUILD)/.radiod-opus-flags
+	rm -f $(BUILD)/.radiod-opus-flags $(BUILD)/.target-flags
 	rm -rf $(BUILD)/opus-host-prefix $(BUILD)/led-core $(BUILD)/voice-history-harness $(BUILD)/web
 	rm -f $(BUILD)/tls.o $(BUILD)/tls_stub.o
 	rm -f $(CAPTURE_MUX_OBJECTS) $(RADIOD_OBJECTS) $(OBJECTS) $(NETWORKD_OBJECTS) $(TIMED_OBJECTS) $(AUDIOD_OBJECTS) $(MICD_OBJECTS) $(LEDD_OBJECTS) \
