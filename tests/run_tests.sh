@@ -388,8 +388,9 @@ cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
 ./build/test-audio-profile-lidar
 # The Lidar path: 8-channel S32 capture, capture_roles lane mapping, the
 # separate 48 kHz AEC reference, and the MT8163 passthrough relay.
-cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
-    -Isrc -Isrc/adapter tests/test_micd_lidar.c src/adapter/mic_beamformer.c \
+cc -D_POSIX_C_SOURCE=200809L -DLE_MICD_TARGET -std=c99 -Wall -Wextra \
+    -Wpedantic -Werror -Isrc -Isrc/adapter tests/test_micd_lidar.c \
+    src/adapter/targets/lidar/micd.c src/adapter/mic_beamformer.c \
     src/adapter/voice_dsp.c src/adapter/adapter_server.c src/log.c \
     -lm -o build/test-micd-lidar
 ./build/test-micd-lidar
