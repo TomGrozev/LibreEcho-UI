@@ -788,7 +788,8 @@ static int enumerate_controls(struct audio_hw *audio)
             continue;
         }
 #ifdef LE_AUDIOD_TARGET
-        if (le_audiod_target_claim_control(audio, (const char *)ids[i].name,
+        if (le_audiod_target_claim_control(audio, &audio_profile,
+                                           (const char *)ids[i].name,
                                            &ids[i], &info))
             continue;
 #endif
@@ -1462,7 +1463,7 @@ static void audio_init(struct audio_hw *audio, int card)
     audio->card = card;
     audio->ctl_fd = -1;
 #ifdef LE_AUDIOD_TARGET
-    audio->volume = le_audiod_target_master_volume();
+    audio->volume = le_audiod_target_master_volume(&audio_profile);
 #else
     audio->volume = 50;
 #endif
@@ -1525,7 +1526,7 @@ static void audio_init(struct audio_hw *audio, int card)
     (void)enumerate_controls(audio);
 #ifdef LE_AUDIOD_TARGET
     /* A target codec may need extra mixer writes before the first playback. */
-    le_audiod_target_init_hardware(audio);
+    le_audiod_target_init_hardware(audio, &audio_profile);
 #endif
     refresh_state(audio);
     audio->amplifier_on = 0;

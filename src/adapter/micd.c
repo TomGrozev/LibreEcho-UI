@@ -536,7 +536,8 @@ static int configure_capture_path(const struct micd_config *config);
 
 static int configure_target_capture_path(const struct micd_config *config)
 {
-    int handled = le_micd_target_capture_path(config->mixer_bin,
+    int handled = le_micd_target_capture_path(&config->profile,
+                                              config->mixer_bin,
                                               capture_gain_percent());
 
     if (handled > 0)

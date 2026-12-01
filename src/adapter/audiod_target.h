@@ -9,6 +9,7 @@
 #include <stddef.h>
 
 struct audio_hw;
+struct le_audio_profile;
 struct snd_ctl_elem_id;
 struct snd_ctl_elem_info;
 
@@ -18,18 +19,20 @@ enum le_audiod_control_slot {
     LE_AUDIOD_CONTROL_OUTPUT_ROUTE
 };
 
-/* Called for every enumerated element after the shared speaker-amplifier
- * match.  A target that recognises the element claims it and returns nonzero;
- * the shared matching then skips it. */
-int le_audiod_target_claim_control(struct audio_hw *audio, const char *name,
+/* The profile is the image's rendered audio policy: a target takes its mixer
+ * names and levels from it instead of carrying them in compiled constants. */
+int le_audiod_target_claim_control(struct audio_hw *audio,
+                                   const struct le_audio_profile *profile,
+                                   const char *name,
                                    const struct snd_ctl_elem_id *id,
                                    const struct snd_ctl_elem_info *info);
 
 /* Extra mixer writes after enumeration and before the first playback. */
-void le_audiod_target_init_hardware(struct audio_hw *audio);
+void le_audiod_target_init_hardware(struct audio_hw *audio,
+                                    const struct le_audio_profile *profile);
 
-int le_audiod_target_master_volume(void);
-double le_audiod_target_chirp_amplitude(void);
+int le_audiod_target_master_volume(const struct le_audio_profile *profile);
+double le_audiod_target_chirp_amplitude(const struct le_audio_profile *profile);
 
 /* Helpers the target source calls back into the shared daemon. */
 void le_audiod_claim_control(struct audio_hw *audio,
