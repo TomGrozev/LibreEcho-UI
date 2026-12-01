@@ -257,6 +257,24 @@ static int airplay_mdns_restart_due(const struct airplay_mdns_generation *regist
     return !playing;
 }
 
+/* A stream is in progress when the metadata says so or when Shairport Sync's
+ * session hook holds the airplay.active marker. The marker does not depend on
+ * the metadata pipe, which says nothing for some AirPlay 2 compatibility
+ * mode senders (Music Assistant); restarting Shairport Sync then ends the
+ * stream (LibreEcho-UI#513). */
+static int airplay_session_active(const struct airplay_ctx *ctx)
+{
+    char marker[256];
+    struct stat state;
+
+    if (ctx->playing)
+        return 1;
+    if (snprintf(marker, sizeof(marker), "%s/airplay.active",
+                 ctx->volume_root) >= (int)sizeof(marker))
+        return 0;
+    return stat(marker, &state) == 0 && S_ISREG(state.st_mode);
+}
+
 /* Records the live responder instance and reports whether it is running and
  * has stayed the same for AIRPLAY_MDNS_SETTLE_MS. */
 static int airplay_mdns_settled(struct airplay_ctx *ctx,
@@ -1785,7 +1803,7 @@ static void airplay_mdns_poll(struct airplay_ctx *ctx)
     char target[256];
     struct airplay_mdns_generation live;
     uint64_t now = airplay_monotonic_ms();
-    int result, settled;
+    int result, settled, session_active;
 
     if (last_check_ms && now - last_check_ms < AIRPLAY_LED_BRIDGE_CHECK_MS)
         return;
@@ -1811,9 +1829,10 @@ static void airplay_mdns_poll(struct airplay_ctx *ctx)
         }
         return;
     }
+    session_active = airplay_session_active(ctx);
     if (!airplay_mdns_restart_due(&ctx->shairport_mdns, &live, settled,
-                                  ctx->playing)) {
-        if (settled && ctx->playing && !ctx->shairport_mdns_deferred &&
+                                  session_active)) {
+        if (settled && session_active && !ctx->shairport_mdns_deferred &&
             memcmp(&ctx->shairport_mdns, &live, sizeof(live)) != 0) {
             le_log_info("airplayd: shared mDNS responder restarted; re-registering after playback");
             ctx->shairport_mdns_deferred = 1;
