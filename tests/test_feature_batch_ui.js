@@ -226,11 +226,17 @@ async function caseLedControls() {
     check(!html.includes('effective_brightness'), 'output diagnostics render values, not raw field names');
     has(html, 'Frame limited', 'output limiting labels the frame-limited verdict');
     check(/<option value="indicator" selected>/.test(html), 'idle mode renders the current value selected');
+    check(/<option value="aurora"/.test(html), 'idle mode offers the aurora option');
     check(/<option value="pulse" selected>/.test(html), 'sleep mode renders the current value selected');
 
     check(/<option value="10" selected>/.test(html), 'idle auto-off renders the stored time selected (#323)');
     has(html, 'Mute, setup and errors always show', 'idle auto-off states what is never suppressed');
     has(html, 'The idle light is off now.', 'idle auto-off reports when the light is currently off');
+    $app('#led-idle-mode').value = 'aurora';
+    $app('#led-idle-auto-off').value = '30';
+    await $app('#save-led-idle').onclick();
+    clearTimers();
+    checkEqual(JSON.stringify(lastBody('/led/idle', 'PUT')), JSON.stringify({ mode: 'aurora', auto_off_minutes: 30 }), 'saving aurora idle behaviour PUTs the mode and auto-off time');
     $app('#led-idle-mode').value = 'always';
     $app('#led-idle-auto-off').value = '30';
     await $app('#save-led-idle').onclick();
