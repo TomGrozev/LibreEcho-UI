@@ -71,6 +71,9 @@ int main(void)
     CHECK(profile.aec_source == LE_AUDIO_AEC_IN_STREAM);
     CHECK(!strcmp(profile.capture_chain, "radar"));
     CHECK(!strcmp(profile.speaker_chain, "radar_puffin"));
+    CHECK(profile.default_volume == 50);
+    CHECK(profile.chirp_amplitude == 4200.0);
+    CHECK(profile.capture_adc_count == 0);
     for (channel = 0; channel < 7; ++channel)
         CHECK(profile.capture_roles[channel] ==
               LE_AUDIO_ROLE_MIC0 + (int)channel);
@@ -95,6 +98,22 @@ int main(void)
     CHECK(profile.aec_card == 0 && profile.aec_device == 2);
     CHECK(profile.aec_rate == 48000 && profile.aec_channels == 2);
     CHECK(profile.aec_format == LE_AUDIO_FORMAT_S16_LE);
+    CHECK(profile.default_volume == 42);
+    CHECK(profile.chirp_amplitude == 9000.0);
+    CHECK(!strcmp(profile.output_route_control, "Test Output Route"));
+    CHECK(!strcmp(profile.output_route_value, "Test Speaker"));
+    CHECK(!strcmp(profile.output_route_disabled_value, "Test Line Out"));
+    CHECK(!strcmp(profile.playback_switch_control, "Test Playback Switch"));
+    CHECK(!strcmp(profile.output_mixer_left, "Test Left Mixer"));
+    CHECK(!strcmp(profile.output_mixer_right, "Test Right Mixer"));
+    CHECK(profile.capture_adc_count == 2);
+    CHECK(!strcmp(profile.capture_adcs[0], "ADCX1"));
+    CHECK(!strcmp(profile.capture_adcs[1], "ADCX2"));
+    CHECK(!strcmp(profile.capture_left_switch_template,
+                  "%s Left Test Switch"));
+    CHECK(!strcmp(profile.capture_right_switch_template,
+                  "%s Right Test Switch"));
+    CHECK(!strcmp(profile.capture_volume_template, "%s Test Volume"));
     unlink(path);
 
     /* Capture roles are matched to capture_channels by key, not line order. */
@@ -142,6 +161,23 @@ int main(void)
         "capture_channels=8\ncapture_roles=mic0,mic1\n") == 0);
     CHECK(expect_rejected(directory, "bad-aec-source",
         "schema=1\ntarget_id=testboard\naec_source=usb\n") == 0);
+    CHECK(expect_rejected(directory, "bad-volume",
+        "schema=1\ntarget_id=testboard\ndefault_volume=101\n") == 0);
+    CHECK(expect_rejected(directory, "bad-chirp",
+        "schema=1\ntarget_id=testboard\nchirp_amplitude=40000\n") == 0);
+    CHECK(expect_rejected(directory, "bad-template",
+        "schema=1\ntarget_id=testboard\n"
+        "capture_volume_template=%s %d\n") == 0);
+    CHECK(expect_rejected(directory, "two-slots",
+        "schema=1\ntarget_id=testboard\n"
+        "capture_volume_template=%s %s\n") == 0);
+    CHECK(expect_rejected(directory, "empty-adc",
+        "schema=1\ntarget_id=testboard\ncapture_adcs=ADC1,,ADC2\n") == 0);
+    CHECK(expect_rejected(directory, "trailing-adc",
+        "schema=1\ntarget_id=testboard\ncapture_adcs=ADC1,\n") == 0);
+    CHECK(expect_rejected(directory, "too-many-adcs",
+        "schema=1\ntarget_id=testboard\n"
+        "capture_adcs=A,B,C,D,E,F,G,H,I\n") == 0);
     CHECK(expect_rejected(directory, "no-equals",
         "schema=1\ntarget_id=testboard\ngarbage\n") == 0);
     CHECK(expect_rejected(directory, "empty", "") == 0);

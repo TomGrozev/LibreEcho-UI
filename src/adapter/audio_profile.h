@@ -24,6 +24,12 @@
  * tables must hold the default as well. */
 #define LE_AUDIO_PROFILE_ROLE_SLOTS 9
 #define LE_AUDIO_PROFILE_TEXT 1024
+/* Codec control names and the templates that build per-ADC names.  ALSA caps
+ * an element name at 44 bytes; the profile allows the renderer headroom and
+ * the daemons bound their own buffers to these values. */
+#define LE_AUDIO_PROFILE_CONTROL_TEXT 64
+#define LE_AUDIO_PROFILE_ADC_MAX 8
+#define LE_AUDIO_PROFILE_ADC_TEXT 32
 
 enum le_audio_format {
     LE_AUDIO_FORMAT_S16_LE = 0,
@@ -76,6 +82,23 @@ struct le_audio_profile {
     unsigned int aec_rate;
     unsigned int aec_channels;
     enum le_audio_format aec_format;
+
+    /* Codec behaviour the image wants the daemons to apply.  An absent key
+     * leaves the field empty/zero, so the daemon keeps its own MT8163
+     * defaults and an older profile behaves exactly as before. */
+    int default_volume;
+    double chirp_amplitude;
+    char output_route_control[LE_AUDIO_PROFILE_CONTROL_TEXT];
+    char output_route_value[LE_AUDIO_PROFILE_CONTROL_TEXT];
+    char output_route_disabled_value[LE_AUDIO_PROFILE_CONTROL_TEXT];
+    char playback_switch_control[LE_AUDIO_PROFILE_CONTROL_TEXT];
+    char output_mixer_left[LE_AUDIO_PROFILE_CONTROL_TEXT];
+    char output_mixer_right[LE_AUDIO_PROFILE_CONTROL_TEXT];
+    unsigned int capture_adc_count;
+    char capture_adcs[LE_AUDIO_PROFILE_ADC_MAX][LE_AUDIO_PROFILE_ADC_TEXT];
+    char capture_left_switch_template[LE_AUDIO_PROFILE_CONTROL_TEXT];
+    char capture_right_switch_template[LE_AUDIO_PROFILE_CONTROL_TEXT];
+    char capture_volume_template[LE_AUDIO_PROFILE_CONTROL_TEXT];
 };
 
 static inline int le_audio_profile_bits(enum le_audio_format format)
@@ -141,6 +164,72 @@ static inline int le_audio_profile_chain_valid(const char *text, size_t size)
     return 1;
 }
 
+/* Codec control names carry spaces; any printable ASCII fits, but the length
+ * must stay inside the daemons' buffers and an empty value would silently
+ * disable a control the image asked for. */
+static inline int le_audio_profile_text_valid(const char *text, size_t size)
+{
+    size_t i;
+
+    if (!text[0] || strlen(text) >= size)
+        return 0;
+    for (i = 0; text[i]; ++i)
+        if (text[i] < 0x20 || text[i] > 0x7e)
+            return 0;
+    return 1;
+}
+
+/* The daemons expand one %s with an ADC name, so a template with any other
+ * conversion or two slots would build a name the renderer never intended. */
+static inline int le_audio_profile_template_valid(const char *text, size_t size)
+{
+    size_t i;
+    unsigned int slots = 0;
+
+    if (!le_audio_profile_text_valid(text, size))
+        return 0;
+    for (i = 0; text[i]; ++i) {
+        if (text[i] != '%')
+            continue;
+        if (text[i + 1] != 's')
+            return 0;
+        ++slots;
+        ++i;
+    }
+    return slots == 1;
+}
+
+/* Comma-separated ADC names, each rendered into a %s template later. */
+static inline int le_audio_profile_adcs(
+    const char *text,
+    char adcs[][LE_AUDIO_PROFILE_ADC_TEXT],
+    unsigned int *count)
+{
+    const char *start = text;
+    unsigned int n = 0;
+
+    for (;;) {
+        const char *comma = strchr(start, ',');
+        size_t length = comma ? (size_t)(comma - start) : strlen(start);
+
+        if (length == 0 || length >= LE_AUDIO_PROFILE_ADC_TEXT ||
+            n >= LE_AUDIO_PROFILE_ADC_MAX)
+            return -1;
+        memcpy(adcs[n], start, length);
+        adcs[n][length] = '\0';
+        if (!le_audio_profile_text_valid(adcs[n], LE_AUDIO_PROFILE_ADC_TEXT))
+            return -1;
+        ++n;
+        if (!comma)
+            break;
+        start = comma + 1;
+        if (!*start)
+            return -1;
+    }
+    *count = n;
+    return 0;
+}
+
 static inline int le_audio_profile_roles(const char *text, int *roles,
                                          unsigned int channels)
 {
@@ -188,6 +277,11 @@ static inline void le_audio_profile_defaults(struct le_audio_profile *profile)
     profile->aec_rate = 16000;
     profile->aec_channels = 2;
     profile->aec_format = LE_AUDIO_FORMAT_S24_3LE;
+    /* The daemons' own boot levels.  A target that needs different ones
+     * renders the keys; without them nothing about a Radar or Biscuit image
+     * changes. */
+    profile->default_volume = 50;
+    profile->chirp_amplitude = 4200.0;
 }
 
 /* Returns 1 parsed, 0 missing, -1 present but rejected, -2 unreadable. */
@@ -196,7 +290,9 @@ static inline int le_audio_profile_read(const char *path,
 {
     char text[LE_AUDIO_PROFILE_TEXT];
     char role_text[LE_AUDIO_PROFILE_TEXT / 4];
-    const char *keys[32];
+    /* Enough for every key the renderer can write, with headroom for the
+     * per-target additions without making a valid file look truncated. */
+    const char *keys[64];
     char *line, *save = NULL;
     struct le_audio_profile parsed;
     unsigned int key_count = 0;
@@ -324,6 +420,64 @@ static inline int le_audio_profile_read(const char *path,
             if (!strcmp(value, "in-stream")) parsed.aec_source = LE_AUDIO_AEC_IN_STREAM;
             else if (!strcmp(value, "separate-pcm")) parsed.aec_source = LE_AUDIO_AEC_SEPARATE_PCM;
             else return -1;
+        } else if (!strcmp(line, "default_volume")) {
+            errno = 0;
+            number = strtoul(value, &end, 10);
+            if (errno || end == value || *end || number > 100)
+                return -1;
+            parsed.default_volume = (int)number;
+        } else if (!strcmp(line, "chirp_amplitude")) {
+            double amplitude;
+
+            errno = 0;
+            amplitude = strtod(value, &end);
+            if (errno || end == value || *end ||
+                !(amplitude >= 0.0 && amplitude <= 32767.0))
+                return -1;
+            parsed.chirp_amplitude = amplitude;
+        } else if (!strcmp(line, "output_route_control") ||
+                   !strcmp(line, "output_route_value") ||
+                   !strcmp(line, "output_route_disabled_value") ||
+                   !strcmp(line, "playback_switch_control") ||
+                   !strcmp(line, "output_mixer_left") ||
+                   !strcmp(line, "output_mixer_right")) {
+            char *field;
+
+            if (!strcmp(line, "output_route_control"))
+                field = parsed.output_route_control;
+            else if (!strcmp(line, "output_route_value"))
+                field = parsed.output_route_value;
+            else if (!strcmp(line, "output_route_disabled_value"))
+                field = parsed.output_route_disabled_value;
+            else if (!strcmp(line, "playback_switch_control"))
+                field = parsed.playback_switch_control;
+            else if (!strcmp(line, "output_mixer_left"))
+                field = parsed.output_mixer_left;
+            else
+                field = parsed.output_mixer_right;
+            if (!le_audio_profile_text_valid(value,
+                                             LE_AUDIO_PROFILE_CONTROL_TEXT))
+                return -1;
+            strcpy(field, value);
+        } else if (!strcmp(line, "capture_adcs")) {
+            if (le_audio_profile_adcs(value, parsed.capture_adcs,
+                                      &parsed.capture_adc_count))
+                return -1;
+        } else if (!strcmp(line, "capture_left_switch_template") ||
+                   !strcmp(line, "capture_right_switch_template") ||
+                   !strcmp(line, "capture_volume_template")) {
+            char *field;
+
+            if (!strcmp(line, "capture_left_switch_template"))
+                field = parsed.capture_left_switch_template;
+            else if (!strcmp(line, "capture_right_switch_template"))
+                field = parsed.capture_right_switch_template;
+            else
+                field = parsed.capture_volume_template;
+            if (!le_audio_profile_template_valid(
+                    value, LE_AUDIO_PROFILE_CONTROL_TEXT))
+                return -1;
+            strcpy(field, value);
         } else {
             return -1;
         }

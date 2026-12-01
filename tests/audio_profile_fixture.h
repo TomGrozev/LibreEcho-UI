@@ -29,6 +29,18 @@ static const char full_profile[] =
     "aec_device=2\n"
     "aec_rate=48000\n"
     "aec_channels=2\n"
-    "aec_format=s16_le\n";
+    "aec_format=s16_le\n"
+    "default_volume=42\n"
+    "chirp_amplitude=9000.0\n"
+    "output_route_control=Test Output Route\n"
+    "output_route_value=Test Speaker\n"
+    "output_route_disabled_value=Test Line Out\n"
+    "playback_switch_control=Test Playback Switch\n"
+    "output_mixer_left=Test Left Mixer\n"
+    "output_mixer_right=Test Right Mixer\n"
+    "capture_adcs=ADCX1,ADCX2\n"
+    "capture_left_switch_template=%s Left Test Switch\n"
+    "capture_right_switch_template=%s Right Test Switch\n"
+    "capture_volume_template=%s Test Volume\n";
 
 #endif
