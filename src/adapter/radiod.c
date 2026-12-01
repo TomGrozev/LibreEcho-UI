@@ -269,6 +269,92 @@ static void publish_metadata(char kind, const char *value)
     (void)written;
 }
 
+/* Append one code point as UTF-8; returns the new length (unchanged on overflow). */
+static size_t put_utf8(char *out, size_t size, size_t used, unsigned long cp)
+{
+    unsigned char b[4];
+    size_t n = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+
+    if (!cp || cp > 0x10ffff || (cp >= 0xd800 && cp < 0xe000) || used + n + 1 > size)
+        return used;
+    if (n == 1) b[0] = (unsigned char)cp;
+    else if (n == 2) { b[0] = 0xc0 | (cp >> 6); b[1] = 0x80 | (cp & 0x3f); }
+    else if (n == 3) { b[0] = 0xe0 | (cp >> 12); b[1] = 0x80 | ((cp >> 6) & 0x3f); b[2] = 0x80 | (cp & 0x3f); }
+    else { b[0] = 0xf0 | (cp >> 18); b[1] = 0x80 | ((cp >> 12) & 0x3f); b[2] = 0x80 | ((cp >> 6) & 0x3f); b[3] = 0x80 | (cp & 0x3f); }
+    memcpy(out + used, b, n);
+    return used + n;
+}
+
+/* Copy one XML element's text into out with entities decoded; 0 when absent or empty. */
+static int xml_field(const char *text, size_t length, const char *tag, char *out, size_t size)
+{
+    char open[40], close[40];
+    size_t i, used = 0, end, olen;
+    const char *p = NULL, *q = NULL, *c;
+
+    out[0] = '\0';
+    snprintf(open, sizeof(open), "<%s>", tag);
+    snprintf(close, sizeof(close), "</%s>", tag);
+    olen = strlen(open);
+    for (i = 0; i + olen <= length; ++i)
+        if (!memcmp(text + i, open, olen)) { p = text + i + olen; break; }
+    if (!p)
+        return 0;
+    for (c = p; c + strlen(close) <= text + length; ++c)
+        if (!memcmp(c, close, strlen(close))) { q = c; break; }
+    if (!q)
+        return 0;
+    for (i = 0; p + i < q && used + 1 < size;) {
+        if (p[i] == '&') {
+            const char *semi = memchr(p + i, ';', (size_t)(q - p) - i);
+            size_t n = semi ? (size_t)(semi - (p + i)) : 0;
+            if (semi && n >= 3 && n <= 10) {
+                char ent[12];
+                memcpy(ent, p + i + 1, n - 1);
+                ent[n - 1] = '\0';
+                if (!strcmp(ent, "amp")) out[used++] = '&';
+                else if (!strcmp(ent, "lt")) out[used++] = '<';
+                else if (!strcmp(ent, "gt")) out[used++] = '>';
+                else if (!strcmp(ent, "quot")) out[used++] = '"';
+                else if (!strcmp(ent, "apos")) out[used++] = '\'';
+                else if (ent[0] == '#') {
+                    char *tail;
+                    unsigned long cp = ent[1] == 'x' || ent[1] == 'X' ? strtoul(ent + 2, &tail, 16) : strtoul(ent + 1, &tail, 10);
+                    if (*tail || ent[1] == '\0') { out[used++] = '&'; ++i; continue; }
+                    used = put_utf8(out, size, used, cp);
+                } else { out[used++] = '&'; ++i; continue; }
+                i += n + 1;
+                continue;
+            }
+        }
+        out[used++] = p[i++];
+    }
+    out[used] = '\0';
+    end = used;
+    while (end && (out[end - 1] == ' ' || out[end - 1] == '\n' || out[end - 1] == '\r' || out[end - 1] == '\t')) out[--end] = '\0';
+    return end > 0;
+}
+
+/*
+ * Some stations (Bauer Media) put a whole XML document in StreamTitle. Show
+ * "Artist - Title" from the song fields, else the presenter's show name, else
+ * nothing: raw markup never reaches the display.
+ */
+static void xml_title(const char *text, size_t length, char *out, size_t size)
+{
+    char artist[TITLE_MAX], name[TITLE_MAX], raw[TITLE_MAX * 2 + 4];
+
+    out[0] = '\0';
+    if (xml_field(text, length, "DB_DALET_TITLE_NAME", name, sizeof(name))) {
+        if (xml_field(text, length, "DB_DALET_ARTIST_NAME", artist, sizeof(artist)))
+            snprintf(raw, sizeof(raw), "%s - %s", artist, name);
+        else
+            snprintf(raw, sizeof(raw), "%s", name);
+    } else if (!xml_field(text, length, "SHOW_NAME", raw, sizeof(raw)))
+        return;
+    sanitise_text(out, size, raw, strlen(raw));
+}
+
 /*
  * Pull the track title out of one metadata block. An empty StreamTitle is a
  * real answer -- the station is saying it no longer knows -- so it is
@@ -279,7 +365,7 @@ static void metadata_block(const char *text, size_t length)
     static const char key[] = "StreamTitle='";
     const size_t key_len = sizeof(key) - 1;
     char title[TITLE_MAX];
-    size_t i, start;
+    size_t i, start, xml;
 
     for (i = 0; i + key_len <= length; ++i) {
         if (memcmp(text + i, key, key_len))
@@ -288,7 +374,11 @@ static void metadata_block(const char *text, size_t length)
         for (i = start; i < length; ++i)
             if (text[i] == '\'' && (i + 1 >= length || text[i + 1] == ';'))
                 break;
-        sanitise_text(title, sizeof(title), text + start, i - start);
+        for (xml = start; xml < i && (text[xml] == ' ' || text[xml] == '\t'); ++xml) ;
+        if (xml < i && text[xml] == '<')
+            xml_title(text + start, i - start, title, sizeof(title));
+        else
+            sanitise_text(title, sizeof(title), text + start, i - start);
         publish_metadata('T', title);
         return;
     }
