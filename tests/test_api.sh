@@ -303,6 +303,19 @@ curl -fsS "$URL/api/v1/bluetooth" | jq -e \
 curl -fsS -X PUT "$URL/api/v1/bluetooth" -H "$CSRF" -H 'Content-Type: application/json' --data '{"enabled":true}' | jq -e '.ok and .data.enabled == true' >/dev/null
 curl -fsS -X PUT "$URL/api/v1/bluetooth" -H "$CSRF" -H 'Content-Type: application/json' --data '{"connectable":false}' | jq -e '.ok and .data.capabilities.connectable == false' >/dev/null
 curl -fsS -X PUT "$URL/api/v1/bluetooth" -H "$CSRF" -H 'Content-Type: application/json' --data '{"discoverable":true}' | jq -e '.ok and .data.capabilities.discoverable == true' >/dev/null
+# Echo Wall Clock: off by default (no SPP), resync refused while off, the
+# switch round-trips, and resync is accepted (and CSRF-protected) while on.
+curl -fsS "$URL/api/v1/bluetooth" | jq -e '.data.wall_clock.enabled == false and .data.wall_clock.connected == false and .data.profile_services.rfcomm == false' >/dev/null
+code=$(curl -sS -o /tmp/le-clock-resync-off.out -w '%{http_code}' -X POST "$URL/api/v1/bluetooth/clock-resync" -H "$CSRF" -H 'Content-Type: application/json' --data '{}')
+[ "$code" = 503 ]
+jq -e '.ok == false and .data == null and (.error.code | type) == "string"' /tmp/le-clock-resync-off.out >/dev/null
+curl -fsS -X PUT "$URL/api/v1/bluetooth" -H "$CSRF" -H 'Content-Type: application/json' --data '{"wall_clock":true}' | jq -e '.ok and .data.wall_clock.enabled == true and .data.profile_state == "pairing-only"' >/dev/null
+code=$(curl -sS -o /tmp/le-clock-resync-csrf.out -w '%{http_code}' -X POST "$URL/api/v1/bluetooth/clock-resync" -H 'Content-Type: application/json' --data '{}')
+[ "$code" = 403 ]
+curl -fsS -X POST "$URL/api/v1/bluetooth/clock-resync" -H "$CSRF" -H 'Content-Type: application/json' --data '{}' | jq -e '.ok and .data.resynced == true' >/dev/null
+code=$(curl -sS -o /tmp/le-clock-resync-get.out -w '%{http_code}' "$URL/api/v1/bluetooth/clock-resync")
+[ "$code" != 200 ]
+curl -fsS -X PUT "$URL/api/v1/bluetooth" -H "$CSRF" -H 'Content-Type: application/json' --data '{"wall_clock":false}' | jq -e '.ok and .data.wall_clock.enabled == false and .data.profile_services.rfcomm == false' >/dev/null
 curl -fsS -X POST "$URL/api/v1/bluetooth/scan" -H "$CSRF" -H 'Content-Type: application/json' --data '{}' | jq -e '.ok and .data.scanning == true' >/dev/null
 # Starting a scan clears the previous results; the device is only discovered,
 # and so only pairable, once the scan has ended on its own.

@@ -145,6 +145,9 @@ struct le_bluetooth_state {
     int classic, le, ssp, secure_connection, connectable, discoverable, bondable;
     int profile_sdp, profile_a2dp_sink, profile_avrcp, profile_rfcomm;
     int profile_bnep, profile_hidp;
+    /* Echo Wall Clock hosting: the owner's switch (default off) and whether a
+       clock is talking to btd right now. */
+    int wall_clock_enabled, wall_clock_connected;
     size_t discovered_count, known_count;
     struct le_bluetooth_device discovered[LE_MAX_BLUETOOTH_DEVICES];
     struct le_bluetooth_device known[LE_MAX_BLUETOOTH_DEVICES];
@@ -231,6 +234,10 @@ int le_recovery_stop(struct le_backend*);
 int le_get_wake_word_state(struct le_backend*,struct le_wake_word_state*); int le_set_wake_word(struct le_backend*,const char*); int le_set_wake_word_sensitivity(struct le_backend*,int); int le_test_wake_word(struct le_backend*);
 int le_get_bluetooth_state(struct le_backend*,struct le_bluetooth_state*); int le_set_bluetooth_enabled(struct le_backend*,int);
 int le_bluetooth_scan(struct le_backend*,int); int le_bluetooth_pair(struct le_backend*,const char*,int,int); int le_bluetooth_unpair(struct le_backend*,const char*,int); int le_bluetooth_disconnect(struct le_backend*,const char*,int); int le_bluetooth_pairing_response(struct le_backend*,const char*,int,const char*,unsigned int,const char*); int le_bluetooth_set_discoverable(struct le_backend*,int); int le_bluetooth_set_connectable(struct le_backend*,int); int le_bluetooth_set_pairing_mode(struct le_backend*,int);
+/* Force the wall clock to re-sync (the 204 s sweep). */
+int le_bluetooth_clock_resync(struct le_backend*);
+/* Turn Echo Wall Clock hosting on or off; btd keeps the choice on /data. */
+int le_bluetooth_set_wall_clock(struct le_backend*,int);
 int le_get_airplay_state(struct le_backend*,struct le_airplay_state*); int le_set_airplay_enabled(struct le_backend*,int);
 int le_get_sendspin_state(struct le_backend*,struct le_sendspin_state*); int le_set_sendspin_enabled(struct le_backend*,int);
 /* The player's pairing token, for the authenticated pairing flow only. */

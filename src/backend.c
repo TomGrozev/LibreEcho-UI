@@ -36,3 +36,6 @@ int le_set_owner_eq(struct le_backend*b,const char*preset,const int halves[4]){c
 int le_set_led_listening_direction(struct le_backend*b,int enabled){if(enabled!=0&&enabled!=1)return LE_INVALID;return b&&b->ops->led_listening_direction?b->ops->led_listening_direction(b,enabled):LE_NOT_SUPPORTED;}
 int le_set_speaker_boost(struct le_backend*b,int db){if(!le_boost_valid(db))return LE_INVALID;return b&&b->ops->speaker_boost?b->ops->speaker_boost(b,db):LE_NOT_SUPPORTED;}
 int le_set_do_not_disturb(struct le_backend*b,int enabled){return b&&b->ops->do_not_disturb?b->ops->do_not_disturb(b,enabled):LE_NOT_SUPPORTED;}
+
+int le_bluetooth_clock_resync(struct le_backend*b){return b&&b->ops->bluetooth_clock_resync?b->ops->bluetooth_clock_resync(b):LE_NOT_SUPPORTED;}
+int le_bluetooth_set_wall_clock(struct le_backend*b,int v){if(v!=0&&v!=1)return LE_INVALID;return b&&b->ops->bluetooth_wall_clock?b->ops->bluetooth_wall_clock(b,v):LE_NOT_SUPPORTED;}

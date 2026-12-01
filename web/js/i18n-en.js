@@ -65,5 +65,15 @@ window.LeI18n.register('en', 'English', {
  'audio.boost.off': 'Off',
  'audio.boost.note': 'Makes the speaker louder. The speaker protection still limits loud passages.',
  'led.direction.title': 'Point the listening ring at the speaker',
- 'led.direction.help': 'When the wake word is heard, show the ring in the Listening colour with a brighter segment pointing at whoever is speaking, instead of the red pulse.'
+ 'led.direction.help': 'When the wake word is heard, show the ring in the Listening colour with a brighter segment pointing at whoever is speaking, instead of the red pulse.',
+ 'bt.wall_clock.title': 'Echo Wall Clock',
+ 'bt.wall_clock.toggle': 'Serve an Echo Wall Clock',
+ 'bt.wall_clock.status': 'Clock',
+ 'bt.wall_clock.connected': 'Connected',
+ 'bt.wall_clock.waiting': 'Not connected',
+ 'bt.wall_clock.off': 'Off',
+ 'bt.wall_clock.help': 'Shows the time and your timers, alarms and reminders on a paired Echo Wall Clock. Pair the clock while its light flashes amber.',
+ 'bt.wall_clock.resync': 'Re-set clock time',
+ 'bt.wall_clock.saved': 'Echo Wall Clock setting saved',
+ 'bt.wall_clock.resyncing': 'The clock re-sets its hands (about 3 minutes)'
 });
