@@ -87,6 +87,8 @@ struct le_led_state {
     int night_enabled, night_active, night_start_minute, night_end_minute;
     int animation_active, animation_profile, pattern_active;
     int visualizer_enabled, visualizer_active;
+    /* Opt-in directional listening ring (off unless the owner turns it on). */
+    int listening_direction;
     char pattern[16], visualizer_owner[32], visualizer_mood[16];
     uint8_t visualizer_levels[LE_LED_PIXELS];
     struct le_led_pixel pixels[LE_LED_PIXELS];
@@ -143,6 +145,9 @@ struct le_bluetooth_state {
     int classic, le, ssp, secure_connection, connectable, discoverable, bondable;
     int profile_sdp, profile_a2dp_sink, profile_avrcp, profile_rfcomm;
     int profile_bnep, profile_hidp;
+    /* Echo Wall Clock hosting: the owner's switch (default off) and whether a
+       clock is talking to btd right now. */
+    int wall_clock_enabled, wall_clock_connected;
     size_t discovered_count, known_count;
     struct le_bluetooth_device discovered[LE_MAX_BLUETOOTH_DEVICES];
     struct le_bluetooth_device known[LE_MAX_BLUETOOTH_DEVICES];
@@ -212,6 +217,9 @@ int le_start_noise_ex(struct le_backend*,const struct le_noise_request*);
 /* Owner equaliser: preset is a canonical name from owner_eq.h ("custom"
    included), halves the four band gains; LE_INVALID outside the rules. */
 int le_set_owner_eq(struct le_backend*,const char*preset,const int halves[4]); int le_set_speaker_boost(struct le_backend*,int db);
+/* Opt-in directional listening ring: 1 points the wake/listening ring at the
+   talker, 0 keeps the red wake pulse (the default). */
+int le_set_led_listening_direction(struct le_backend*,int enabled);
 int le_get_led_state(struct le_backend*,struct le_led_state*); int le_set_led_colour(struct le_backend*,uint8_t,uint8_t,uint8_t); int le_set_led_brightness(struct le_backend*,int); int le_set_led_visualizer_enabled(struct le_backend*,int); int le_set_boot_led(struct le_backend*,const struct le_led_profile*); int le_set_led_profile(struct le_backend*,const char*,const struct le_led_profile*); int le_set_led_night(struct le_backend*,int,int,int); int le_run_led_test(struct le_backend*); int le_get_spotify_state(struct le_backend*,struct le_spotify_state*); int le_set_spotify_enabled(struct le_backend*,int); int le_get_light_state(struct le_backend*,struct le_light_state*);
 /* auto_off_minutes: 0, 5, 10, 30 or 60; -1 leaves the stored value unchanged. */
 int le_set_led_idle_mode(struct le_backend*,const char*,int auto_off_minutes);
@@ -226,6 +234,10 @@ int le_recovery_stop(struct le_backend*);
 int le_get_wake_word_state(struct le_backend*,struct le_wake_word_state*); int le_set_wake_word(struct le_backend*,const char*); int le_set_wake_word_sensitivity(struct le_backend*,int); int le_test_wake_word(struct le_backend*);
 int le_get_bluetooth_state(struct le_backend*,struct le_bluetooth_state*); int le_set_bluetooth_enabled(struct le_backend*,int);
 int le_bluetooth_scan(struct le_backend*,int); int le_bluetooth_pair(struct le_backend*,const char*,int,int); int le_bluetooth_unpair(struct le_backend*,const char*,int); int le_bluetooth_disconnect(struct le_backend*,const char*,int); int le_bluetooth_pairing_response(struct le_backend*,const char*,int,const char*,unsigned int,const char*); int le_bluetooth_set_discoverable(struct le_backend*,int); int le_bluetooth_set_connectable(struct le_backend*,int); int le_bluetooth_set_pairing_mode(struct le_backend*,int);
+/* Force the wall clock to re-sync (the 204 s sweep). */
+int le_bluetooth_clock_resync(struct le_backend*);
+/* Turn Echo Wall Clock hosting on or off; btd keeps the choice on /data. */
+int le_bluetooth_set_wall_clock(struct le_backend*,int);
 int le_get_airplay_state(struct le_backend*,struct le_airplay_state*); int le_set_airplay_enabled(struct le_backend*,int);
 int le_get_sendspin_state(struct le_backend*,struct le_sendspin_state*); int le_set_sendspin_enabled(struct le_backend*,int);
 /* The player's pairing token, for the authenticated pairing flow only. */

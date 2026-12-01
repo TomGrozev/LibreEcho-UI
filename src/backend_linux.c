@@ -1628,6 +1628,10 @@ static int led(struct le_backend *b, struct le_led_state *o)
     if (json_get_bool(response, "visualizer_enabled",
                       &o->visualizer_enabled) <= 0)
         o->visualizer_enabled = 1;
+    /* Off unless ledd says it is on: an older ledd has no direction ring. */
+    if (json_get_bool(response, "listening_direction",
+                      &o->listening_direction) <= 0)
+        o->listening_direction = 0;
     (void)json_get_string(response, "pattern", o->pattern, sizeof(o->pattern));
     (void)json_get_string(response, "visualizer_owner",
                           o->visualizer_owner, sizeof(o->visualizer_owner));
@@ -1763,6 +1767,18 @@ static int visualizer_enabled(struct le_backend *b, int enabled)
              enabled ? "true" : "false");
     return adapter_json_command(LE_ADAPTER_LED_SOCK,
                                 "set_visualizer_enabled", args);
+}
+
+static int led_listening_direction(struct le_backend *b, int enabled)
+{
+    char args[64];
+    (void)b;
+    if (enabled != 0 && enabled != 1)
+        return LE_INVALID;
+    snprintf(args, sizeof(args), "{\"enabled\":%s}",
+             enabled ? "true" : "false");
+    return adapter_json_command(LE_ADAPTER_LED_SOCK,
+                                "set_listening_direction", args);
 }
 
 static int boot_led(struct le_backend *b, const struct le_led_profile *profile)
@@ -2217,6 +2233,8 @@ static int bluetooth(struct le_backend *b, struct le_bluetooth_state *o)
     (void)json_get_bool(response, "rfcomm", &o->profile_rfcomm);
     (void)json_get_bool(response, "bnep", &o->profile_bnep);
     (void)json_get_bool(response, "hidp", &o->profile_hidp);
+    (void)json_get_bool(response, "wall_clock_enabled", &o->wall_clock_enabled);
+    (void)json_get_bool(response, "wall_clock_connected", &o->wall_clock_connected);
     bluetooth_parse_devices(response, "\"discovered\"", o->discovered,
                             &o->discovered_count);
     bluetooth_parse_devices(response, "\"known_devices\"", o->known,
@@ -2361,6 +2379,17 @@ static int bluetooth_discoverable(struct le_backend *b, int enabled)
 static int bluetooth_connectable(struct le_backend *b, int enabled)
 {
     return bluetooth_controller_setting(b, "set_connectable", enabled);
+}
+
+static int bluetooth_clock_resync(struct le_backend *b)
+{
+    (void)b;
+    return adapter_json_command(LE_ADAPTER_BLUETOOTH_SOCK, "clock_resync", NULL);
+}
+
+static int bluetooth_wall_clock(struct le_backend *b, int enabled)
+{
+    return bluetooth_controller_setting(b, "set_wall_clock", enabled);
 }
 
 static int bluetooth_pairing_mode(struct le_backend *b, int enabled)
@@ -3580,6 +3609,7 @@ static const struct le_backend_ops ops = {
     bluetooth, bluetooth_set, bluetooth_scan, bluetooth_pair,
     bluetooth_unpair, bluetooth_disconnect, bluetooth_pairing_response,
     bluetooth_discoverable, bluetooth_connectable, bluetooth_pairing_mode,
+    bluetooth_clock_resync, bluetooth_wall_clock,
     airplay, airplay_set, playback,
     linux_reboot, linux_shutdown, factory_reset, tick, control,
     spotify, spotify_set,
@@ -3598,7 +3628,8 @@ static const struct le_backend_ops ops = {
     timer_sunrise_get, timer_sunrise_set,
     sendspin_set_unpaired,
     do_not_disturb,
-    owner_eq, speaker_boost
+    owner_eq, speaker_boost,
+    led_listening_direction
 };
 
 int le_linux_create(struct le_backend *b, const char *cfg)

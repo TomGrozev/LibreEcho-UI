@@ -48,7 +48,7 @@ sh tests/test_timezone_setup.sh
 sh tests/test_pycache_untracked.sh
 python3 tests/test_pr244_review_contract.py
 python3 tests/test_pr245_review_contract.py
-make build/test-network-health build/test-adapter-client-events build/test-gateway-probe build/test-networkd-health build/test-networkd-scan-security build/test-networkd-ap-scan build/test-nl80211-scan-transport build/test-bt-mgmt-events build/test-bt-pairing-events build/test-factory-reset
+make build/test-network-health build/test-adapter-client-events build/test-gateway-probe build/test-networkd-health build/test-networkd-scan-security build/test-networkd-ap-scan build/test-nl80211-scan-transport build/test-bt-mgmt-events build/test-bt-agt build/test-bt-gadget build/test-bt-spp-liveness build/test-bt-wall-clock build/test-bt-pairing-events build/test-factory-reset
 ./build/test-networkd-scan-security
 ./build/test-networkd-ap-scan
 ./build/test-nl80211-scan-transport
@@ -86,6 +86,10 @@ make build/test-backend-linux-wifi-emission build/test-thermal-zone-selection bu
 ./build/test-thermal-zone-selection
 ./build/test-light-sensor
 ./build/test-bt-mgmt-events
+./build/test-bt-agt
+./build/test-bt-gadget
+./build/test-bt-spp-liveness
+./build/test-bt-wall-clock
 ./build/test-bt-pairing-events
 python3 tests/test_networkd_health_integration.py
 python3 tests/test_backend_linux_wifi_contract.py
@@ -108,14 +112,14 @@ sh tests/test_bluetooth_enable_persistence.sh
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic \
     -Isrc -Isrc/adapter tests/test_bluetooth_status_capacity.c \
     src/adapter/bt_mgmt_events.c src/adapter/bt_pairing_events.c \
-    src/adapter/bt_adv_proxy.c \
+    src/adapter/bt_adv_proxy.c src/adapter/bt_gadget.c src/adapter/bt_agt.c \
     src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c \
     -o build/test-bluetooth-status-capacity
 ./build/test-bluetooth-status-capacity
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic \
     -Isrc -Isrc/adapter tests/test_bluetooth_bond_persistence.c \
     src/adapter/bt_mgmt_events.c src/adapter/bt_pairing_events.c \
-    src/adapter/bt_adv_proxy.c \
+    src/adapter/bt_adv_proxy.c src/adapter/bt_gadget.c src/adapter/bt_agt.c \
     src/adapter/adapter_server.c src/log.c \
     -o build/test-bluetooth-bond-persistence
 ./build/test-bluetooth-bond-persistence
@@ -159,6 +163,8 @@ make build/test-sound-store build/test-event-sound
 ./build/test-buttond-gesture
 make build/test-wake-led-profile
 ./build/test-wake-led-profile
+make build/test-listening-ring
+./build/test-listening-ring
 sh tests/test_voice_listening_led_profile.sh
 sh tests/test_startup_animation.sh
 ./build/test-watchdog-policy
