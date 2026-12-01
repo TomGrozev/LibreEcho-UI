@@ -158,6 +158,11 @@ TLS_AVAILABLE = $(if $(and $(strip $(WEB_TLS_LIBS)),$(strip $(RADIOD_TLS_LIBS)))
 SOURCES = src/main.c src/http_server.c src/inherited_fds.c $(TLS_SOURCES) src/api.c src/sound_store.c src/news.c src/provision.c src/update_identity.c src/diagnostic_export.c src/boot_control.c src/feature_provenance.c src/authority_provenance.c src/factory_reset.c src/auth.c src/backend.c src/backend_mock.c src/backend_linux.c src/config_store.c src/event_bus.c src/json.c src/log.c src/service_env.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/adapter/wyoming_client.c src/adapter/voice_stream.c src/wake_model.c src/wake_model_store.c src/peers.c src/adapter/mdns_client.c src/adapter/mdns_lease.c src/peer_auth.c src/peer_link.c src/peer_group.c src/peer_settings.c src/peer_announce.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c $(RADIO_API_SOURCE)
 OBJECTS = $(SOURCES:src/%.c=$(BUILD)/%.o)
 CONFIG_IMPORT_RADIO_OBJECTS = $(filter-out $(BUILD)/main.o $(BUILD)/http_server.o $(BUILD)/api.o,$(OBJECTS))
+# A target that provides api_radio.c already contributes its object above.
+# The Lidar variant rule links that source itself, so drop the object to link
+# it exactly once when TARGET=lidar.
+RADIO_API_OBJECT = $(RADIO_API_SOURCE:src/%.c=$(BUILD)/%.o)
+CONFIG_IMPORT_RADIO_LIDAR_OBJECTS = $(filter-out $(RADIO_API_OBJECT),$(CONFIG_IMPORT_RADIO_OBJECTS))
 NETWORKD_OBJECTS = $(NETWORKD_SOURCES:src/%.c=$(BUILD)/%.o)
 TIMED_OBJECTS = $(TIMED_SOURCES:src/%.c=$(BUILD)/%.o)
 AUDIOD_OBJECTS = $(AUDIOD_SOURCES:src/%.c=$(BUILD)/%.o)
@@ -679,11 +684,11 @@ $(BUILD)/test-config-import-radio: tests/test_config_import_radio.c \
 		$(CSTD) $(WARN) -Werror -Wno-format-truncation -Wno-misleading-indentation -Wno-unused-variable -Isrc -Isrc/adapter $^ $(LDFLAGS) -lm -lpthread -o $@
 
 $(BUILD)/test-config-import-radio-lidar: tests/test_config_import_radio.c \
-	$(CONFIG_IMPORT_RADIO_OBJECTS) src/adapter/targets/lidar/api_radio.c
+	$(CONFIG_IMPORT_RADIO_LIDAR_OBJECTS) src/adapter/targets/lidar/api_radio.c
 	@mkdir -p $(BUILD)
 	$(CC) -D_POSIX_C_SOURCE=200809L $(CPPFLAGS) $(CSTD) $(WARN) -Werror -Wno-format-truncation -Wno-misleading-indentation -Wno-unused-variable \
 		-DLE_RADIO_API=1 -Isrc -Isrc/adapter tests/test_config_import_radio.c \
-		$(CONFIG_IMPORT_RADIO_OBJECTS) src/adapter/targets/lidar/api_radio.c \
+		$(CONFIG_IMPORT_RADIO_LIDAR_OBJECTS) src/adapter/targets/lidar/api_radio.c \
 		$(LDFLAGS) -lm -lpthread -o $@
 
 $(BUILD)/test-wake-decode: tests/test_wake_decode.c \
