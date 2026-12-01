@@ -29,6 +29,12 @@ while :; do sleep 1; done
 FAKE_ESPHOMED = """#!/bin/sh
 exit "$FAKE_ESPHOMED_STATUS"
 """
+PAYLOADS = ("stt", "tts", "assistant")
+
+
+def mount_line(index, mount_point, options="ro,nosuid,nodev", fstype="squashfs"):
+    return (f"{30 + index} 20 7:{index} / {mount_point} {options} - "
+            f"{fstype} /dev/loop{index} ro\n")
 
 
 class StartupReadinessTests(unittest.TestCase):
@@ -44,6 +50,16 @@ class StartupReadinessTests(unittest.TestCase):
         self.config = self.root / "web-config.json"
         self.policy = self.root / "feature-policy"
         self.policy.write_text("redistributable\n")
+        # A production image whose feature transaction succeeded and mounted
+        # every local-assistant payload: the reconciler starts sttd, ttsd and
+        # agentd.  Cases that change the topology rewrite these.
+        self.profile = self.root / "service-profile"
+        self.profile.write_text("production\n")
+        self.features_status = self.root / "features-status"
+        self.features_status.write_text("features_state=ready\nfeatures_error=\n")
+        self.feature_root = self.root / "features"
+        self.mountinfo = self.root / "mountinfo"
+        self.mount_payloads(PAYLOADS)
         self.daemon = self.root / "fake-web"
         self.daemon.write_text(FAKE_DAEMON)
         self.daemon.chmod(0o755)
@@ -71,6 +87,11 @@ class StartupReadinessTests(unittest.TestCase):
                 pass
         self.temporary.cleanup()
 
+    def mount_payloads(self, payloads) -> None:
+        self.mountinfo.write_text("".join(
+            mount_line(index, self.feature_root / name / "root")
+            for index, name in enumerate(payloads)))
+
     def publish(self, services, sockets) -> None:
         for name in (*BASE_SERVICES, *services):
             (self.var_run / f"libreecho-{name}.pid").write_text(
@@ -80,14 +101,17 @@ class StartupReadinessTests(unittest.TestCase):
             holder.bind(str(self.socket_dir / f"{name}.sock"))
             self.holders.append(holder)
 
-    def start(self, integrations, esphomed_status=0) -> None:
+    def start(self, integrations, esphomed_status=0, mode=None) -> None:
         # None writes a config without the key; a string is written verbatim.
         if integrations is None:
             self.config.write_text(json.dumps({"hostname": "fixture"}))
         elif isinstance(integrations, str):
             self.config.write_text(integrations)
         else:
-            self.config.write_text(json.dumps({"integrations": integrations}))
+            document = {"integrations": integrations}
+            if mode is not None:
+                document["voice_pipeline_mode"] = mode
+            self.config.write_text(json.dumps(document))
         environment = {
             **os.environ,
             "VAR_RUN": str(self.var_run),
@@ -99,6 +123,10 @@ class StartupReadinessTests(unittest.TestCase):
             "DEFAULT_CONFIG_FILE": str(self.root / "missing-default"),
             "BT_READY_PATH": str(self.root / "bluetooth-ready"),
             "FEATURE_POLICY_FILE": str(self.policy),
+            "SERVICE_PROFILE_FILE": str(self.profile),
+            "FEATURES_STATUS_FILE": str(self.features_status),
+            "FEATURE_ROOT": str(self.feature_root),
+            "MOUNTINFO_FILE": str(self.mountinfo),
             "DAEMON": str(self.daemon),
             "LIBREECHO_ESPHOMED_DAEMON": str(self.esphomed),
             "LIBREECHO_ESPHOMED_PIDFILE": str(self.root / "esphomed.pid"),
@@ -191,6 +219,68 @@ class StartupReadinessTests(unittest.TestCase):
         self.assertTrue(self.marker.exists(), "gate never opened")
         self.assertLess(time.monotonic() - published, 1.0,
                         "gate opened too long after the last service")
+
+    # The gate derives the voice services from the active topology and never
+    # waits for one that nothing starts; otherwise the animation never ends.
+
+    def test_local_topology_skips_a_payload_that_is_not_mounted(self) -> None:
+        # No assistant payload: the reconciler cannot start agentd.
+        self.mount_payloads(("stt", "tts"))
+        self.publish(("sttd", "ttsd"), ("stt", "tts"))
+        self.start(integrations=0)
+        self.wait_for_marker(True, "local assistant without its payload")
+
+    def test_local_topology_still_waits_for_a_mounted_payload(self) -> None:
+        self.mount_payloads(("stt", "tts", "assistant"))
+        self.publish(("sttd", "ttsd"), ("stt", "tts"))
+        self.start(integrations=0)
+        self.wait_for_marker(False, "agentd payload mounted but agentd down")
+
+    def test_writable_payload_mount_is_not_started(self) -> None:
+        # The reconciler refuses a payload root that is not a read-only
+        # squashfs, so agentd never starts from it.
+        self.mountinfo.write_text(
+            mount_line(0, self.feature_root / "stt" / "root")
+            + mount_line(1, self.feature_root / "tts" / "root")
+            + mount_line(2, self.feature_root / "assistant" / "root",
+                         options="rw,nosuid,nodev"))
+        self.publish(("sttd", "ttsd"), ("stt", "tts"))
+        self.start(integrations=0)
+        self.wait_for_marker(True, "writable assistant payload")
+
+    def test_custom_topology_waits_for_its_boot_contained_clients(self) -> None:
+        # Custom (Wyoming) STT and TTS need no payload; with no payloads at
+        # all, they are still started and still awaited, agentd is not.
+        self.mount_payloads(())
+        self.publish(("sttd",), ("stt",))
+        self.start(integrations=0, mode="custom")
+        self.wait_for_marker(False, "custom topology without ttsd")
+
+    def test_custom_topology_without_assistant_payload_opens(self) -> None:
+        self.mount_payloads(())
+        self.publish(("sttd", "ttsd"), ("stt", "tts"))
+        self.start(integrations=0, mode="custom")
+        self.wait_for_marker(True, "custom topology clients up")
+
+    def test_degraded_feature_transaction_starts_no_assistant(self) -> None:
+        # libreecho-init skips the reconciler after a failed transaction.
+        self.features_status.write_text(
+            "features_state=degraded\nfeatures_error=target_activation_failed\n")
+        self.publish((), ())
+        self.start(integrations=0)
+        self.wait_for_marker(True, "degraded features")
+
+    def test_excluded_policy_starts_no_voice_services(self) -> None:
+        self.policy.write_text("exclude\n")
+        self.publish((), ())
+        self.start(integrations=0)
+        self.wait_for_marker(True, "excluded features")
+
+    def test_diagnostic_profile_starts_no_voice_services(self) -> None:
+        self.profile.write_text("diagnostic\n")
+        self.publish((), ())
+        self.start(integrations=1, esphomed_status=1)
+        self.wait_for_marker(True, "diagnostic profile")
 
     def publish_more(self, services, sockets) -> None:
         for name in services:
