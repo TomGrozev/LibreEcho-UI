@@ -1473,6 +1473,16 @@ $(BUILD)/test-wake-engine-mww: tests/test_wake_engine_mww.cpp \
 		$(filter %.cpp,$^) $(WAKE_TFLM_LIB) $(WAKE_TFLM_FRONTEND_LIB) \
 		-lpthread -lm -o $@
 
+# The int8 input quantizer saturates beyond the int8 range; this needs neither
+# the models nor the TFLite runtime, only the header the engine compiles.
+$(BUILD)/test-wake-engine-mww-quantize: tests/test_wake_engine_mww_quantize.cpp \
+		src/adapter/wake_engine_mww_quantize.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc $< -o $@
+
+test-wake-engine-mww-quantize: $(BUILD)/test-wake-engine-mww-quantize
+	./$(BUILD)/test-wake-engine-mww-quantize
+
 test-wake-engine-mww: $(BUILD)/test-wake-engine-mww
 	@test -d "$(WAKE_TEST_MODELS)" || { \
 		echo "error: WAKE_TEST_MODELS is required; set it to models/v2 from" \
@@ -1712,7 +1722,7 @@ clean:
 		$(BUILD)/test-auth-transport $(BUILD)/test-radiod-json \
 		$(BUILD)/test-radiod-mp3-frames \
 		$(BUILD)/test-http-worker-registry $(BUILD)/test-http-client-state \
-		$(BUILD)/test-wake-decode \
+		$(BUILD)/test-wake-decode $(BUILD)/test-wake-engine-mww-quantize \
 		$(BUILD)/test-wake-led $(BUILD)/test-clap-detector $(BUILD)/test-smoke-alarm-detector $(BUILD)/test-spoken-time $(BUILD)/test-timezone \
 		$(BUILD)/test-voice-stream \
 		$(BUILD)/test-sttd $(BUILD)/test-llm-provider \
