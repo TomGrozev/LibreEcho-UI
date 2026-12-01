@@ -1140,7 +1140,7 @@
      "Bluetooth"
     ],
     "summary": "Read Bluetooth controller, discovery, pairing, bond and profile-service state",
-    "description": "The response separates controller protocol capabilities from registered userspace profile services. Kernel RFCOMM, BNEP, or HIDP support alone does not make a profile service available. profile_state is pairing-only until SDP/profile services are installed and supervised. When the controller adapter is absent, the 200 response contains data.available=false and data.unavailable=true. The response includes address (live HCI address), address_factory (board-recorded address when available), and address_configured (persisted override; empty means no override).",
+    "description": "The response separates controller protocol capabilities from registered userspace profile services. Kernel RFCOMM, BNEP, or HIDP support alone does not make a profile service available. profile_state is pairing-only until SDP/profile services are installed and supervised. When the controller adapter is absent, the 200 response contains data.available=false and data.unavailable=true. The response includes address (live HCI address), address_factory (board-recorded address when available), and address_configured (persisted override; empty means no override). It also includes wall_clock {enabled, connected}: the Echo Wall Clock switch (default false) and whether a clock is connected; profile_services.rfcomm is true only while the switch is on and never affects profile_state.",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
@@ -1154,7 +1154,8 @@
     "tags": [
      "Bluetooth"
     ],
-    "summary": "Enable Bluetooth or update discoverable/connectable settings",
+    "summary": "Enable Bluetooth or update discoverable/connectable/wall_clock settings",
+    "description": "Send one boolean setting: enabled, discoverable, connectable, or wall_clock. wall_clock turns Echo Wall Clock support on or off (default off); while off btd publishes no SPP record, opens no RFCOMM channel 4 listener, dials nothing and does not poll timerd. btd stores the choice on /data.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
@@ -1273,6 +1274,31 @@
       "$ref": "#/components/responses/Success"
      },
      "400": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/bluetooth/clock-resync": {
+   "post": {
+    "tags": [
+     "Bluetooth"
+    ],
+    "summary": "Force the wall clock to re-set its time",
+    "description": "Sends the current local time to a connected Echo Wall Clock now, or clears the stored timeinfo so the next connect sends it. 503 when Echo Wall Clock support is off or btd does not answer; 501 when the backend has no Bluetooth. The clock answers a timeinfo by driving its hands from 12:00 to the given time, which takes about 204 seconds (12 x 17 s, measured), so use this after a daylight-saving change, a battery swap or a long power loss rather than routinely.",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/Csrf"
+     }
+    ],
+    "responses": {
+     "200": {
+      "$ref": "#/components/responses/Success"
+     },
+     "501": {
+      "$ref": "#/components/responses/Error"
+     },
+     "503": {
       "$ref": "#/components/responses/Error"
      }
     }
@@ -3104,7 +3130,7 @@
      "LED and buttons"
     ],
     "summary": "Read LED state",
-    "description": "Returns available LED state. On images without ledd, the 200 response contains data.available=false and data.unavailable=true. The data object also carries idle_mode and the sleep_light, output (effective_brightness/frame_load/max_load/limited/slew_limited) and music (active/grammar/mood/effect/session) objects, matching ledd status exactly.",
+    "description": "Returns available LED state. On images without ledd, the 200 response contains data.available=false and data.unavailable=true. The data object also carries idle_mode, listening_direction (boolean, the opt-in directional listening ring; false by default) and the sleep_light, output (effective_brightness/frame_load/max_load/limited/slew_limited) and music (active/grammar/mood/effect/session) objects, matching ledd status exactly.",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
@@ -3118,18 +3144,60 @@
     "tags": [
      "LED and buttons"
     ],
-    "summary": "Update LED colour, brightness or music visualizer preference",
+    "summary": "Update LED colour, brightness, music visualizer or listening direction preference",
+    "description": "All fields are optional. r/g/b (0-255) set the colour together, brightness is 0-100, visualizer_enabled is a boolean, and listening_direction (boolean, off by default) makes the wake and listening cue point a brighter segment of the Listening theme colour at the talker instead of the red wake pulse; ledd persists it. A non-boolean visualizer_enabled or listening_direction is rejected with 400 and nothing is applied.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
      }
     ],
     "requestBody": {
-     "$ref": "#/components/requestBodies/JsonObject"
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "r": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+         },
+         "g": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+         },
+         "b": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+         },
+         "brightness": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+         },
+         "visualizer_enabled": {
+          "type": "boolean"
+         },
+         "listening_direction": {
+          "type": "boolean"
+         }
+        }
+       }
+      }
+     }
     },
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
+     },
+     "400": {
+      "$ref": "#/components/responses/Error"
+     },
+     "501": {
+      "$ref": "#/components/responses/Error"
      }
     }
    }

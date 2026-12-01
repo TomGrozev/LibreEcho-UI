@@ -1,6 +1,7 @@
 #include "wake_led.h"
 
 #include "adapter.h"
+#include "listening_ring.h"
 
 #include <stddef.h>
 
@@ -51,14 +52,17 @@ int le_wake_led_trigger(struct le_wake_led *led, uint64_t now_ns)
      */
     (void)stop_pattern(led);
     /*
-     * "profile" takes the brightness from the Listening theme, so the wake
-     * indicator stays visible when the ring's master brightness is turned
-     * down to zero for idle, and its level is set by editing that theme.
-     * The literal brightness below remains the fallback for an LED daemon
-     * that does not understand the field.
+     * The default wake cue stays the red pulse.  "profile" takes the
+     * brightness from the Listening theme, so the wake indicator stays
+     * visible when the ring's master brightness is turned down to zero for
+     * idle, and its level is set by editing that theme.  The literal
+     * brightness remains the fallback for an LED daemon that does not
+     * understand the field.  With the opt-in directional listening ring on,
+     * the helper shows that ring instead (Listening theme colour, a brighter
+     * segment at micd's talker beam, solid without a confident direction).
      */
-    result = send_pattern(
-        led,
+    result = le_listening_ring_show(
+        led->socket_path, WAKE_LED_OWNER,
         "{\"name\":\"pulse\",\"r\":255,\"g\":0,\"b\":0,"
         "\"brightness\":70,\"repeats\":0,"
         "\"profile\":\"listening\",\"owner\":\""
