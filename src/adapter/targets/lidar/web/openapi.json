@@ -3850,7 +3850,7 @@
    "get": {
     "tags": ["Device"],
     "summary": "Read the 802.15.4 radio setting",
-    "description": "Lidar only; every other target answers 404. Reports whether the EFR32 runs Thread, Zigbee, or neither. The value is saved in web-config.json and read by the thread service when it starts.",
+    "description": "Lidar only; every other target answers 404. Reports whether the EFR32 runs the OpenThread border router or is left alone. Zigbee firmware switching is not implemented: a zigbee value stored by an older build loads as none and is never reported active. The value is saved in web-config.json and read by the thread service when it starts.",
     "responses": {
      "200": {"$ref": "#/components/responses/Success"},
      "404": {"$ref": "#/components/responses/Error"}
@@ -3859,7 +3859,7 @@
    "put": {
     "tags": ["Device"],
     "summary": "Set the 802.15.4 radio setting",
-    "description": "Lidar only; every other target answers 404. Body: {\"radio\":\"thread\"|\"zigbee\"|\"none\"}; any other value is 400 and nothing changes. The value is persisted only; it applies when the thread service next starts.",
+    "description": "Lidar only; every other target answers 404. Body: {\"radio\":\"thread\"|\"none\"}; any other value is 400 and nothing changes. Zigbee is rejected because switching the stock firmware is not implemented. The value is persisted only; it applies when the thread service next starts.",
     "parameters": [{"$ref": "#/components/parameters/Csrf"}],
     "requestBody": {
      "required": true,
@@ -3869,7 +3869,7 @@
         "type": "object",
         "required": ["radio"],
         "properties": {
-         "radio": {"type": "string", "enum": ["thread", "zigbee", "none"]}
+         "radio": {"type": "string", "enum": ["thread", "none"]}
         }
        }
       }

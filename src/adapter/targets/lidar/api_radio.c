@@ -1,6 +1,9 @@
 /* Echo Plus 2nd Gen carries an EFR32 for Thread and Zigbee.  "thread" is the
- * only value libreecho-threadd acts on; "zigbee" and "none" leave the EFR32
- * untouched.  Only this image exposes the radio setting in the API. */
+ * only value libreecho-threadd acts on; "none" leaves the EFR32 untouched.
+ * Switching the stock Zigbee firmware is not implemented, so "zigbee" is
+ * rejected rather than stored as if it were applied.  A value left in an
+ * older build's configuration loads as "none".  Only this image exposes the
+ * radio setting in the API. */
 #include <stdio.h>
 #include <string.h>
 
@@ -10,8 +13,7 @@
 
 static int radio_setting_valid(const char *v)
 {
-    return v && (!strcmp(v, "thread") || !strcmp(v, "zigbee") ||
-                 !strcmp(v, "none"));
+    return v && (!strcmp(v, "thread") || !strcmp(v, "none"));
 }
 
 void le_api_target_radio_route(struct api_context *c,
@@ -32,7 +34,7 @@ void le_api_target_radio_route(struct api_context *c,
         if (json_get_string(q->body, "radio", radio, sizeof(radio)) != 1 ||
             !radio_setting_valid(radio)) {
             le_api_target_error(r, 400, LE_INVALID,
-                                "radio must be thread, zigbee or none");
+                                "radio must be thread or none");
             return;
         }
         strcpy(c->radio_setting, radio);

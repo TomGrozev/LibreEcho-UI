@@ -5,20 +5,27 @@
   const baseDevicePage = window.devicePage;
   if (typeof baseDevicePage !== 'function') return;
 
+  /* Zigbee firmware switching is not implemented, so the panel offers only
+     Thread and Off.  A value stored by an older build is shown as
+     unsupported and is never selected or reported as active. */
   const labels = {
     thread: 'Thread (OpenThread border router)',
-    zigbee: 'Zigbee',
-    none: 'Off'
+    none: 'Off (leave the radio alone)'
   };
+  const options = Object.keys(labels);
 
   function radioSettingPanel(radio) {
-    const options = ['thread', 'zigbee', 'none'].map(v =>
-      `<option value="${v}"${v === radio.radio ? ' selected' : ''}>${labels[v]}</option>`
+    const saved = options.includes(radio.radio) ? radio.radio : 'none';
+    const unsupported = Boolean(radio.radio) && !options.includes(radio.radio);
+    const selectOptions = options.map(v =>
+      `<option value="${v}"${v === saved ? ' selected' : ''}>${labels[v]}</option>`
     ).join('');
+    const note = unsupported
+      ? `<p class="muted">The saved radio setting is not supported by this build, so the EFR32 is left alone. Choose Thread or Off.</p>`
+      : `<p class="muted">The EFR32 runs the OpenThread border router, or is left alone. The choice applies at the next restart. Zigbee switching is not implemented: the radio keeps whatever firmware it already has.</p>`;
     return panel('Radio',
-      `<label class="field"><span>802.15.4 radio</span><select id="radio-setting">${options}</select></label>` +
-      saveButton('save-radio') +
-      `<p class="muted">The EFR32 radio runs Thread, Zigbee, or neither. The choice applies at the next restart. The stock Echo Plus runs Zigbee.</p>`);
+      `<label class="field"><span>802.15.4 radio</span><select id="radio-setting">${selectOptions}</select></label>` +
+      saveButton('save-radio') + note);
   }
 
   function bindRadioSetting(radio) {
