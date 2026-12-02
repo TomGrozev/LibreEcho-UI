@@ -1173,8 +1173,14 @@ static void metadata_parser_feed(struct airplay_ctx *ctx,
                 memmove(parser->item, start, parser->used);
                 parser->item[parser->used] = '\0';
             }
-            end = bounded_find(parser->item, parser->used, item_end,
-                               sizeof(item_end) - 1);
+            /* The item is checked after every byte, so a closing tag can
+             * only end at the byte just appended: look at the tail instead
+             * of rescanning the whole item (quadratic, and a busy loop on a
+             * large item such as an AirPlay 2 now-playing plist). */
+            end = parser->used >= sizeof(item_end) - 1 &&
+                  !memcmp(parser->item + parser->used - (sizeof(item_end) - 1),
+                          item_end, sizeof(item_end) - 1) ?
+                  parser->item + parser->used - (sizeof(item_end) - 1) : NULL;
             if (!end) {
                 if (parser->used >= AIRPLAY_METADATA_ITEM_MAX) {
                     parser->used = 0;
