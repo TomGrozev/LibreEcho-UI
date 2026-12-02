@@ -54,6 +54,10 @@ bool engine_dropped_generation(uint32_t status) {
            status == LE_AUDIO_SINK_ERR_STALE_EPOCH;
 }
 
+// Upper bound on datagrams skipped while waiting for one awaited reply. The
+// wait itself is bounded by its deadline; this only stops a flooding peer.
+constexpr int kMaxReplyDatagrams = 256;
+
 }  // namespace
 
 EngineSink::~EngineSink() {
@@ -175,6 +179,23 @@ SinkResult EngineSink::send_datagram(uint8_t type, const uint8_t* payload,
         connected_ = false;
         return SinkResult::Io;
     }
+}
+
+// Discards datagrams already queued on the socket without blocking. Late
+// replies to requests that timed out pile up here (the engine answers
+// PROGRESS_REQ even when sendspind has given up), and must never be mistaken
+// for the answer to the next request. Callers invoke this only when no request
+// is in flight and no CREDIT is pending, so nothing owed to us is discarded.
+int EngineSink::drain_stale_locked() {
+    if (fd_ < 0) return 0;
+    int drained = 0;
+    for (int i = 0; i < kMaxReplyDatagrams; ++i) {
+        ssize_t n = ::recv(fd_, rx_, sizeof(rx_), MSG_DONTWAIT | MSG_TRUNC);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;  // empty (or closed/error: the next real I/O reports it)
+        ++drained;
+    }
+    return drained;
 }
 
 SinkResult EngineSink::recv_datagram(uint8_t* type, const uint8_t** payload,
@@ -341,6 +362,11 @@ SinkResult EngineSink::open(uint32_t generation, uint32_t timeout_ms) {
     SinkResult r = SinkResult::Ok;
     if (inflight_open_generation_ != generation) {
         inflight_open_generation_ = 0;
+        if (!inflight_finish_ && pending_frames_ == 0) {
+            int stale = drain_stale_locked();
+            if (stale > 0)
+                std::fprintf(stderr, "sendspind: skipped %d stale engine replies before OPEN_ACK\n", stale);
+        }
         r = send_datagram(LE_AUDIO_SINK_TYPE_OPEN, payload, sizeof(payload),
                           deadline);
         if (r != SinkResult::Ok) {
@@ -350,7 +376,7 @@ SinkResult EngineSink::open(uint32_t generation, uint32_t timeout_ms) {
         inflight_open_generation_ = generation;
     }
 
-    for (int guard = 0; guard < 8; ++guard) {
+    for (int guard = 0; guard < kMaxReplyDatagrams; ++guard) {
         uint8_t type = 0;
         const uint8_t* pl = nullptr;
         uint32_t len = 0;
@@ -464,7 +490,7 @@ SinkResult EngineSink::pending_credit_locked(const uint8_t* pl, uint32_t len) {
 
 SinkResult EngineSink::await_pending_locked(int64_t deadline) {
     if (pending_ready_ || pending_frames_ == 0) return SinkResult::Ok;
-    for (int guard = 0; guard < 8; ++guard) {
+    for (int guard = 0; guard < kMaxReplyDatagrams; ++guard) {
         uint8_t type = 0;
         const uint8_t* pl = nullptr;
         uint32_t len = 0;
@@ -627,6 +653,7 @@ SinkResult EngineSink::finish(uint64_t exact_total_frames, uint32_t timeout_ms,
         commit_pending_locked();
         exact_total_frames = next_frame_;
     }
+    if (!resuming && pending_frames_ == 0) drain_stale_locked();
     uint8_t payload[LE_AUDIO_SINK_FINISH_PAYLOAD_BYTES];
     le_audio_sink_put_u32(payload + 0, epoch_);
     le_audio_sink_put_u32(payload + 4, generation_);
@@ -646,7 +673,7 @@ SinkResult EngineSink::finish(uint64_t exact_total_frames, uint32_t timeout_ms,
         inflight_finish_total_ = exact_total_frames;
     }
 
-    for (int guard = 0; guard < 8; ++guard) {
+    for (int guard = 0; guard < kMaxReplyDatagrams; ++guard) {
         uint8_t type = 0;
         const uint8_t* pl = nullptr;
         uint32_t len = 0;
@@ -721,6 +748,7 @@ SinkResult EngineSink::cancel(uint32_t timeout_ms) {
     le_audio_sink_put_u32(payload + 12, 0);
 
     const int64_t deadline = now_us() + static_cast<int64_t>(timeout_ms) * 1000;
+    drain_stale_locked();  // a CANCEL fences everything still owed to us
     SinkResult r = send_datagram(LE_AUDIO_SINK_TYPE_CANCEL, payload,
                                  sizeof(payload), deadline);
     if (r != SinkResult::Ok) {
@@ -728,7 +756,7 @@ SinkResult EngineSink::cancel(uint32_t timeout_ms) {
         return r;
     }
 
-    for (int guard = 0; guard < 8; ++guard) {
+    for (int guard = 0; guard < kMaxReplyDatagrams; ++guard) {
         uint8_t type = 0;
         const uint8_t* pl = nullptr;
         uint32_t len = 0;
@@ -812,6 +840,8 @@ SinkResult EngineSink::progress(EngineSinkTiming* out, uint32_t timeout_ms) {
     le_audio_sink_put_u32(payload + 4, generation_);
 
     const int64_t deadline = now_us() + static_cast<int64_t>(timeout_ms) * 1000;
+    if (pending_frames_ == 0 && !inflight_finish_ && inflight_open_generation_ == 0)
+        drain_stale_locked();  // late replies to earlier timed-out requests
     SinkResult r = send_datagram(LE_AUDIO_SINK_TYPE_PROGRESS_REQ, payload,
                                  sizeof(payload), deadline);
     if (r != SinkResult::Ok) {
@@ -819,7 +849,7 @@ SinkResult EngineSink::progress(EngineSinkTiming* out, uint32_t timeout_ms) {
         return r;
     }
 
-    for (int guard = 0; guard < 8; ++guard) {
+    for (int guard = 0; guard < kMaxReplyDatagrams; ++guard) {
         uint8_t type = 0;
         const uint8_t* pl = nullptr;
         uint32_t len = 0;
