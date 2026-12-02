@@ -59,8 +59,14 @@ class Announce(Services):
  def test_announce_speaks_text_through_audiod(self):
   self.subscribe();self.s.sendall(call(ANNOUNCE,string_arg('Dinner is ready "now"')))
   self.assertEqual(self.wait_for(lambda:self.last_args('audio','speak')),{'text':'Dinner is ready "now"'})
+ def test_long_text_is_spoken_whole(self):
+  # #542: text over the old 200-byte cap was refused; a ~900 byte announcement, even all quotes, must reach audiod intact.
+  self.subscribe()
+  for text in ('Dinner is ready. '*52,'"'*900):
+   self.s.sendall(call(ANNOUNCE,string_arg(text)));self.assertEqual(self.wait_for(lambda:self.last_args('audio','speak') if (self.last_args('audio','speak') or {}).get('text')==text else None),{'text':text})
+   time.sleep(.2)
  def test_malformed_text_closes_client_without_speaking(self):
-  for bad in ('','a'*201,'hi\nthere'):
+  for bad in ('','a'*901,'hi\nthere'):
    self.fresh_client();self.s.sendall(call(ANNOUNCE,string_arg(bad)));self.assert_closed()
   time.sleep(.1);self.assertEqual(self.calls('audio','speak'),[])
 
