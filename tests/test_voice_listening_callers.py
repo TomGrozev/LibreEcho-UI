@@ -62,6 +62,10 @@ class SilentWake(Fixture):
             if ended is None:
                 time.sleep(.02)
         self.assertIsNotNone(ended, 'the ended turn must release or expire its own indicator')
+        # The turn also releases the wakeword owner (a separate stop), so the
+        # wake pulse is not restored once the turn's own indicator ends.
+        self.assertTrue(any(req['cmd'] == 'pattern' and (req.get('args') or {}).get('owner') == 'wakeword'
+                            and req['args'].get('name') == 'stop' for req in self.adapters['led'].calls))
         self.assertFalse(any(req['cmd'] == 'animate' for req in self.adapters['led'].calls))
 
 
