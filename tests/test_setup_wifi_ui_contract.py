@@ -86,6 +86,13 @@ def test_unknown_owner_local_firmware_requires_explicit_setup_acceptance():
 
 
 
+def test_failed_firmware_import_is_terminal_with_a_reason_and_recheck():
+    assert "VENDOR_IMPORT_NO_COMPATIBLE_SET" in SETUP_JS
+    assert "VENDOR_IMPORT_NO_HASH_PINNED_SET" in SETUP_JS
+    assert "firmwareFailed()" in SETUP_JS
+    assert 'id="recheck-wifi-hardware"' in SETUP_HTML
+
+
 def test_accepted_firmware_offers_reboot_and_return_path():
     # The accepted state must give the owner a way to reboot and get back to setup.
     assert "if(fw.force_next_boot){await rebootForFirmware();return}" in SETUP_JS

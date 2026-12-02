@@ -115,6 +115,10 @@ int main(void)
     assert(timer_poll_timeout(&ctx, 15000, 1767225600) <= LE_TIMER_RING_SECONDS * 1000LL);
     event(&ctx, 2, "ha-b", 60, 22, 0, 1);
     command(&ctx, "status", "{}", 1); assert(!strstr(response, "ha-b") && strstr(response, "ha-a"));
+    command(&ctx, "dismiss_remote", "{}", 1); assert(strstr(response, "\"dismissed\":1"));
+    command(&ctx, "dismiss_remote", "{}", 1); assert(strstr(response, "\"dismissed\":0"));
+    assert(le_timer_find(&ctx.timers, local) && le_timer_find(&ctx.timers, alarm));
+    event(&ctx, 0, "ha-a", 10, 0, 1, 1); event(&ctx, 3, "ha-a", 10, 0, 0, 1);
     command(&ctx, "dismiss", "{}", 1); assert(strstr(response, "\"dismissed\":1"));
     assert(le_timer_find(&ctx.timers, local) && le_timer_find(&ctx.timers, alarm));
     event(&ctx, 0, "ha-a", 10, 0, 1, 1); event(&ctx, 3, "ha-a", 10, 0, 0, 1);
