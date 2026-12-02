@@ -496,6 +496,12 @@ $(BUILD)/libreecho-ttsd-wyoming: src/adapter/ttsd.c \
 	$(CROSS_COMPILE)$(CC) $(CPPFLAGS) $(CSTD) $(WARN) $(CFLAGS) -Isrc \
 		-DLE_TTSD_ENGINE_WYOMING $^ $(LDFLAGS) -lpthread -lm -o $@
 
+$(BUILD)/test-alarm-time-consistency: tests/test_alarm_time_consistency.c \
+	$(filter-out $(BUILD)/main.o $(BUILD)/http_server.o,$(OBJECTS))
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter \
+		$^ $(LDFLAGS) -lm -lpthread -o $@
+
 $(BUILD)/test-button-settings: tests/test_button_settings.c \
 	$(filter-out $(BUILD)/main.o $(BUILD)/http_server.o,$(OBJECTS))
 	@mkdir -p $(BUILD)
@@ -1540,7 +1546,7 @@ clean:
 		$(BUILD)/test-voice-aec-guard \
 		$(BUILD)/test-voice-ns $(BUILD)/test-voice-pipeline-noise \
 		$(BUILD)/test-network-health $(BUILD)/test-gateway-probe \
-		$(BUILD)/test-button-settings $(BUILD)/test-buttond-privacy \
+		$(BUILD)/test-button-settings $(BUILD)/test-alarm-time-consistency $(BUILD)/test-buttond-privacy \
 		$(BUILD)/test-buttond-events $(BUILD)/test-buttond-actions \
 		$(BUILD)/test-buttond-timing \
 		$(BUILD)/test-action-sample \
