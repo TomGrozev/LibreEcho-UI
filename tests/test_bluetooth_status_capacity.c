@@ -52,6 +52,25 @@ int le_profile_registered_sdp(const struct le_profiles *p) { (void)p; return 0; 
 int le_profile_registered_a2dp_sink(const struct le_profiles *p) { (void)p; return 0; }
 int le_profile_registered_avrcp(const struct le_profiles *p) { (void)p; return 0; }
 int le_profile_stream_active(const struct le_profiles *p) { (void)p; return 0; }
+/* Echo Wall Clock (SPP) entry points: hosting stays off in these tests. */
+int le_profile_registered_spp(const struct le_profiles *p) { (void)p; return 0; }
+int le_profile_spp_enable(struct le_profiles *p, struct le_gadget *gadget)
+{ (void)p; (void)gadget; return 0; }
+int le_profile_spp_enabled(const struct le_profiles *p) { (void)p; return 0; }
+int le_profile_spp_connect(struct le_profiles *p, const uint8_t *address, int type)
+{ (void)p; (void)address; (void)type; return -1; }
+int le_profile_spp_session_open(const struct le_profiles *p) { (void)p; return 0; }
+int le_profile_spp_connected(const struct le_profiles *p) { (void)p; return 0; }
+void le_profile_spp_tick(struct le_profiles *p, time_t now) { (void)p; (void)now; }
+int le_profile_spp_resync(struct le_profiles *p) { (void)p; return -1; }
+void le_profile_spp_sync_alerts(struct le_profiles *p, const char *timers_json)
+{ (void)p; (void)timers_json; }
+void le_profile_set_volume_handler(struct le_profiles *p,
+                                   int (*set)(void *context, int percent),
+                                   void *context)
+{ (void)p; (void)set; (void)context; }
+void le_profile_set_local_volume(struct le_profiles *p, int percent)
+{ (void)p; (void)percent; }
 
 /* A table full of the worst case the controller can hand us: every slot taken,
  * every entry both freshly discovered and bonded, and a 63-character EIR name

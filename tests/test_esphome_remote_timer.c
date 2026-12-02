@@ -41,6 +41,14 @@ void le_adapter_set_io_timeout(struct le_adapter *a, int ms)
 int le_adapter_call(struct le_adapter *a, const char *cmd, const char *args,
                     char *out, size_t size)
 {
+    /* No owner timer sound uploaded (#410): audiod tells timerd to use its
+       built-in cue, which is what this fixture counts. */
+    if (a != NULL && !strcmp(cmd, "event_sound")) {
+        assert(args && strstr(args, "\"event\":\"timer\""));
+        if (out && size)
+            snprintf(out, size, "{\"custom\":false,\"playing\":false}");
+        return LE_ADAPTER_OK;
+    }
     assert(a != NULL && !strcmp(cmd, "cue"));
     assert(strstr(args, "\"ms\":250")); (void)out; (void)size;
     ++cues; return audio_result;
@@ -107,6 +115,10 @@ int main(void)
     assert(timer_poll_timeout(&ctx, 15000, 1767225600) <= LE_TIMER_RING_SECONDS * 1000LL);
     event(&ctx, 2, "ha-b", 60, 22, 0, 1);
     command(&ctx, "status", "{}", 1); assert(!strstr(response, "ha-b") && strstr(response, "ha-a"));
+    command(&ctx, "dismiss_remote", "{}", 1); assert(strstr(response, "\"dismissed\":1"));
+    command(&ctx, "dismiss_remote", "{}", 1); assert(strstr(response, "\"dismissed\":0"));
+    assert(le_timer_find(&ctx.timers, local) && le_timer_find(&ctx.timers, alarm));
+    event(&ctx, 0, "ha-a", 10, 0, 1, 1); event(&ctx, 3, "ha-a", 10, 0, 0, 1);
     command(&ctx, "dismiss", "{}", 1); assert(strstr(response, "\"dismissed\":1"));
     assert(le_timer_find(&ctx.timers, local) && le_timer_find(&ctx.timers, alarm));
     event(&ctx, 0, "ha-a", 10, 0, 1, 1); event(&ctx, 3, "ha-a", 10, 0, 0, 1);
