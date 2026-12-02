@@ -28,8 +28,15 @@ USERS_FILE=${USERS_FILE:-/data/libreecho/config/users}
 ARGS="$ARGS --users-file $USERS_FILE"
 STARTUP_READY=${STARTUP_READY:-/run/libreecho/startup-ready}
 STARTUP_READY_TIMEOUT_TICKS=${STARTUP_READY_TIMEOUT_TICKS:-600}
+STARTUP_READY_SLOW_DELAY=${STARTUP_READY_SLOW_DELAY:-1}
+VAR_RUN=${VAR_RUN:-/var/run}
+SOCKET_DIR=${SOCKET_DIR:-/run/libreecho}
 BT_READY_PATH=${BT_READY_PATH:-/run/libreecho/bluetooth-ready}
 FEATURE_POLICY_FILE=${FEATURE_POLICY_FILE:-/etc/libreecho/feature-policy}
+SERVICE_PROFILE_FILE=${SERVICE_PROFILE_FILE:-/etc/libreecho/service-profile}
+FEATURES_STATUS_FILE=${FEATURES_STATUS_FILE:-/data/libreecho/update/features-status}
+FEATURE_ROOT=${FEATURE_ROOT:-/run/libreecho/features}
+MOUNTINFO_FILE=${MOUNTINFO_FILE:-/proc/self/mountinfo}
 ESPHOMED_PIDFILE=${LIBREECHO_ESPHOMED_PIDFILE:-/var/run/libreecho-esphomed.pid}
 ESPHOME_STATUS_FILE=${LIBREECHO_ESPHOME_STATUS_FILE:-/run/libreecho/esphome-status.json}
 ESPHOMED_DAEMON=${LIBREECHO_ESPHOMED_DAEMON:-/usr/local/sbin/libreecho-esphomed}
@@ -77,7 +84,14 @@ terminate() {
     kill -KILL "$target" 2>/dev/null || true
 }
 
-airplay_integration_state() {
+# Prints enabled when the given bit is set in the configuration's integrations
+# mask, disabled otherwise.  A missing or malformed mask prints the caller's
+# default: AirPlay (16) keeps its historical "enabled", and Home Assistant (1)
+# reads as disabled, matching the reconciler's select_topology, which treats
+# such a mask as no Home Assistant integration.
+integration_state() {
+    bit=$1
+    default=$2
     integrations=
     if [ -r "$CONFIG_FILE" ]; then
         integrations=$(sed -n \
@@ -85,9 +99,9 @@ airplay_integration_state() {
             "$CONFIG_FILE" 2>/dev/null | sed -n '1p' | tr -d '[:space:]')
     fi
     case "$integrations" in
-        ''|*[!0-9]*) printf '%s\n' enabled ;;
+        ''|*[!0-9]*) printf '%s\n' "$default" ;;
         *)
-            if [ $((integrations & 16)) -ne 0 ]; then
+            if [ $((integrations & bit)) -ne 0 ]; then
                 printf '%s\n' enabled
             else
                 printf '%s\n' disabled
@@ -137,63 +151,133 @@ bluetooth_ready() {
     esac
 }
 
+# Exactly one read-only, nosuid, nodev squashfs mount at the runtime root: the
+# predicate the reconciler (Platform libreecho-reconcile-features,
+# feature_runtime_mounted) and the feature init scripts apply before they start
+# a payload daemon.
+feature_runtime_mounted() {
+    [ -r "$MOUNTINFO_FILE" ] || return 1
+    awk -v p="$1" '
+        $5 == p {
+            n++
+            opts = "," $6 ","
+            if (opts !~ /,ro,/ || opts !~ /,nosuid,/ || opts !~ /,nodev,/) bad = 1
+            for (i = 7; i <= NF; i++) if ($i == "-" && $(i + 1) != "squashfs") bad = 1
+        }
+        END { exit n != 1 || bad }' "$MOUNTINFO_FILE"
+}
+
+voice_pipeline_mode() {
+    [ -r "$CONFIG_FILE" ] || return 0
+    sed -n \
+        's/.*"voice_pipeline_mode"[[:space:]]*:[[:space:]]*"\([a-z_-]*\)".*/\1/p' \
+        "$CONFIG_FILE" 2>/dev/null | sed -n '1p'
+}
+
+# The voice services the active topology starts, as daemon names on one
+# line.  Answered from the same inputs the boot graph uses (Platform
+# libreecho-init start_ui_services and libreecho-reconcile-features
+# select_topology/start_feature): the service profile, the feature policy, the
+# feature transaction's outcome, the Home Assistant integration bit, the saved
+# voice pipeline mode and the mounted payloads.  The gate must never wait for a
+# service nothing will start, or the startup animation never ends.
+topology_voice_services() {
+    [ "$(sed -n '1p' "$SERVICE_PROFILE_FILE" 2>/dev/null)" = production ] ||
+        return 0
+    case "$(feature_policy)" in
+        preserve|redistributable|community-noncommercial) ;;
+        *) return 0 ;;
+    esac
+    # esphomed is boot-contained and started with the platform graph.
+    if [ "$(integration_state 1 disabled)" = enabled ]; then
+        printf '%s\n' esphomed
+        return 0
+    fi
+    # The local assistant is started by the reconciler, which a failed
+    # feature transaction skips.
+    if [ -r "$FEATURES_STATUS_FILE" ] &&
+       grep -q '^features_state=degraded$' "$FEATURES_STATUS_FILE" 2>/dev/null; then
+        return 0
+    fi
+    started=
+    custom=
+    [ "$(voice_pipeline_mode)" = custom ] && custom=1
+    for entry in stt:sttd tts:ttsd assistant:agentd; do
+        feature=${entry%%:*}
+        daemon=${entry#*:}
+        # Custom STT and TTS are boot-contained Wyoming clients, not payloads.
+        if [ -n "$custom" ] && [ "$feature" != assistant ]; then
+            started="$started $daemon"
+        elif feature_runtime_mounted "$FEATURE_ROOT/$feature/root"; then
+            started="$started $daemon"
+        fi
+    done
+    printf '%s\n' "${started# }"
+}
+
+service_alive() {
+    pidfile="$VAR_RUN/libreecho-$1.pid"
+    [ -s "$pidfile" ] || return 1
+    pid=$(sed -n '1p' "$pidfile")
+    case "$pid" in *[!0-9]*|'') return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null
+}
+
 startup_services_ready() {
     service=
     for service in networkd timed audiod micd ledd web; do
-        pidfile="/var/run/libreecho-$service.pid"
+        pidfile="$VAR_RUN/libreecho-$service.pid"
         [ -s "$pidfile" ] || return 1
         pid=$(sed -n '1p' "$pidfile")
         case "$pid" in *[!0-9]*|'') return 1 ;; esac
         kill -0 "$pid" 2>/dev/null || return 1
     done
     for socket in network audio mic led; do
-        [ -S "/run/libreecho/$socket.sock" ] || return 1
+        [ -S "$SOCKET_DIR/$socket.sock" ] || return 1
     done
-    case "$(airplay_integration_state)" in
+    case "$(integration_state 16 enabled)" in
         disabled) ;;
         enabled)
-            pidfile=/var/run/libreecho-airplayd.pid
-            [ -s "$pidfile" ] || return 1
-            pid=$(sed -n '1p' "$pidfile")
-            case "$pid" in *[!0-9]*|'') return 1 ;; esac
-            kill -0 "$pid" 2>/dev/null || return 1
-            [ -S /run/libreecho/airplay.sock ] || return 1
+            service_alive airplayd || return 1
+            [ -S "$SOCKET_DIR/airplay.sock" ] || return 1
             ;;
         *) return 1 ;;
     esac
     if [ "$(feature_policy)" = community-noncommercial ]; then
-        pidfile=/var/run/libreecho-waked.pid
-        [ -s "$pidfile" ] || return 1
-        pid=$(sed -n '1p' "$pidfile")
-        case "$pid" in *[!0-9]*|'') return 1 ;; esac
-        kill -0 "$pid" 2>/dev/null || return 1
-        [ -S /run/libreecho/wakeword.sock ] || return 1
+        service_alive waked || return 1
+        [ -S "$SOCKET_DIR/wakeword.sock" ] || return 1
     fi
     case "$(bluetooth_integration_state)" in
         disabled) ;;
         enabled)
-            [ -s /var/run/libreecho-btd.pid ] || return 1
-            pid=$(sed -n '1p' /var/run/libreecho-btd.pid)
-            case "$pid" in *[!0-9]*|'') return 1 ;; esac
-            kill -0 "$pid" 2>/dev/null || return 1
-            [ -S /run/libreecho/bluetooth.sock ] || return 1
+            service_alive btd || return 1
+            [ -S "$SOCKET_DIR/bluetooth.sock" ] || return 1
             bluetooth_ready || return 1
             ;;
         *) return 1 ;;
     esac
-    if [ -S /run/libreecho/stt.sock ] &&
-       [ -S /run/libreecho/tts.sock ] &&
-       [ -S /run/libreecho/agent.sock ]; then
+    # select_topology mounts either the local assistant (sttd, ttsd and
+    # agentd) or the ESPHome satellite, chosen by the Home Assistant
+    # integration bit.  Wait for the graph the configured topology runs; the
+    # other one is stopped by the reconciler and must not hold the gate.
+    # A service the topology does not start (topology_voice_services) is not
+    # waited for.
+    started=" $(topology_voice_services) "
+    if [ "$(integration_state 1 disabled)" = enabled ]; then
+        case "$started" in
+            *" esphomed "*) esphome_service_ready || return 1 ;;
+        esac
+    else
         for service in sttd ttsd agentd; do
-            pidfile="/var/run/libreecho-$service.pid"
-            [ -s "$pidfile" ] || return 1
-            pid=$(sed -n '1p' "$pidfile")
-            case "$pid" in *[!0-9]*|'') return 1 ;; esac
-            kill -0 "$pid" 2>/dev/null || return 1
+            case "$started" in *" $service "*) ;; *) continue ;; esac
+            service_alive "$service" || return 1
         done
-        return 0
+        for socket in stt tts agent; do
+            case "$started" in *" ${socket}d "*) ;; *) continue ;; esac
+            [ -S "$SOCKET_DIR/$socket.sock" ] || return 1
+        done
     fi
-    esphome_service_ready
+    return 0
 }
 
 esphome_service_ready() {
@@ -212,9 +296,17 @@ mark_startup_ready() {
             mv -f "$tmp" "$STARTUP_READY"
             return 0
         fi
-        sleep 0.1
-        count=$((count + 1))
-        [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0
+        # Probe ten times a second through the boot window (60 s by default,
+        # long enough for WMT/CONSYS while btd retries), so a normal boot
+        # opens the gate within 0.1 s of its last service.  Each probe forks
+        # several helpers, so past that window, while waiting for services
+        # that may never come, probe once a second instead of forever at 10 Hz.
+        if [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ]; then
+            count=$((count + 1))
+            sleep 0.1
+        else
+            sleep "$STARTUP_READY_SLOW_DELAY"
+        fi
     done
 }
 
