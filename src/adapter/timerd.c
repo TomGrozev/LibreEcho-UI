@@ -1417,6 +1417,14 @@ static int dispatch(struct context *ctx, const char *cmd, const char *args,
                                       "cancel requires id or label");
     }
 
+    /* The action button while a Home Assistant timer rings (#428): HA's timer
+       is already finished, so only the local ring is silenced. Local timers
+       and alarms are not touched. */
+    if (!strcmp(cmd, "dismiss_remote")) {
+        snprintf(data, sizeof(data), "{\"dismissed\":%d}", remote_dismiss_all(ctx));
+        return le_adapter_respond_ok(out, size, id, data);
+    }
+
     /* What "Alexa, stop" reaches. Silences every ring and leaves pending
        timers alone. */
     if (!strcmp(cmd, "dismiss") || !strcmp(cmd, "dismiss_all")) {
