@@ -103,6 +103,12 @@ the one-shot compatibility marker is pending, and `wlan0_registered` reports
 whether the kernel currently exposes the Wi-Fi interface. A degraded wake-word
 adapter returns the valid fallback `wake_word: "LibreEcho"`.
 
+`error` is `VENDOR_IMPORT_NO_COMPATIBLE_SET` when no complete, structurally
+compatible firmware set exists (images before 0.14.7 report the same condition
+as `VENDOR_IMPORT_NO_HASH_PINNED_SET`; the setup page treats both identically).
+With `state: "failed"` the setup page shows the reason and a "Check again"
+button instead of retrying indefinitely.
+
 ```json
 {
   "ok": true,
