@@ -147,6 +147,15 @@ int le_profile_registered_avrcp(const struct le_profiles *p);
 int le_profile_registered_spp(const struct le_profiles *p);
 int le_profile_stream_active(const struct le_profiles *p);
 
+#define LE_A2DP_DELAY_START_TENTHS 3375U
+
+long le_profile_a2dp_queued_frames(int fd);
+uint16_t le_profile_a2dp_delay_tenths(uint64_t queued_frames);
+int le_profile_a2dp_delay_report_due(uint64_t now_ms,
+                                     uint64_t streaming_since_ms,
+                                     uint64_t sent_at_ms, uint16_t sent,
+                                     uint16_t value);
+
 /*
  * Host-test seam.  le_profile_test_init builds the record set and session
  * slots without binding any L2CAP socket; le_profile_test_sdp_exchange feeds
@@ -164,6 +173,14 @@ ssize_t le_profile_test_avdtp_exchange(struct le_profiles *p,
                                        size_t request_len,
                                        uint8_t *response,
                                        size_t response_max);
+ssize_t le_profile_test_avdtp_exchange_followup(struct le_profiles *p,
+                                                const uint8_t *request,
+                                                size_t request_len,
+                                                uint8_t *response,
+                                                size_t response_max,
+                                                uint8_t *followup,
+                                                size_t followup_max,
+                                                ssize_t *followup_len);
 /* Read back the SBC block length, subband and allocation values negotiated by
  * the first AVDTP session's SET_CONFIGURATION (raw sbc_struct codes).
  * Returns 0 when a codec was configured, -1 otherwise. */
