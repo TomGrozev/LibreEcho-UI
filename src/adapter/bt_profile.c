@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -67,6 +68,7 @@
 
 #define LE_AVDTP_CAT_MEDIA_TRANSPORT 0x01
 #define LE_AVDTP_CAT_MEDIA_CODEC 0x07
+#define LE_AVDTP_CAT_DELAY_REPORTING 0x08
 
 #define LE_AVDTP_MEDIA_TYPE_AUDIO 0
 #define LE_AVDTP_CODEC_SBC 0x00
@@ -82,6 +84,13 @@
 #define LE_MEDIA_RATE 48000
 #define LE_MEDIA_CHUNK_FRAMES 512
 #define LE_MEDIA_FIFO "/run/libreecho-audio/media.pcm"
+#define LE_MEDIA_FRAME_BYTES 4
+
+#define LE_A2DP_DELAY_REMAINDER_FRAMES 5200U
+#define LE_A2DP_DELAY_MAX_TENTHS 10000U
+#define LE_A2DP_DELAY_SETTLE_MS 3000U
+#define LE_A2DP_DELAY_UPDATE_MS 1000U
+#define LE_A2DP_DELAY_STEP_TENTHS 200U
 
 /* AVRCP / AVCTP constants (AVRCP 1.6, AVCTP 1.4). */
 #define LE_AVRCP_PID_CONTROL 0x110E
@@ -218,6 +227,15 @@ struct le_avdtp_session {
     size_t signal_used;
     uint8_t media_buf[65536];
     size_t media_used;
+    int delay_reporting;
+    uint8_t remote_seid;
+    uint8_t next_label;
+    uint16_t delay_sent;
+    uint64_t delay_sent_at_ms;
+    uint64_t streaming_since_ms;
+    uint64_t delay_window_at_ms;
+    uint64_t delay_window_frames;
+    uint32_t delay_window_samples;
 };
 
 struct le_avrcp_session {
@@ -1288,6 +1306,92 @@ static void avdtp_send(struct le_avdtp_session *session, uint8_t transaction,
     (void)ignore_write(session->fd, packet, total);
 }
 
+static uint64_t monotonic_ms(void)
+{
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return 0;
+    return (uint64_t)now.tv_sec * 1000U + (uint64_t)now.tv_nsec / 1000000U;
+}
+
+long le_profile_a2dp_queued_frames(int fd)
+{
+    int queued = 0;
+
+    if (fd < 0 || ioctl(fd, FIONREAD, &queued) != 0 || queued < 0)
+        return -1;
+    return (long)queued / LE_MEDIA_FRAME_BYTES;
+}
+
+uint16_t le_profile_a2dp_delay_tenths(uint64_t queued_frames)
+{
+    uint64_t tenths = (queued_frames + LE_A2DP_DELAY_REMAINDER_FRAMES) *
+        10000U / LE_MEDIA_RATE;
+
+    return (uint16_t)(tenths > LE_A2DP_DELAY_MAX_TENTHS ?
+                      LE_A2DP_DELAY_MAX_TENTHS : tenths);
+}
+
+int le_profile_a2dp_delay_report_due(uint64_t now_ms,
+                                     uint64_t streaming_since_ms,
+                                     uint64_t sent_at_ms, uint16_t sent,
+                                     uint16_t value)
+{
+    uint16_t step = value > sent ? (uint16_t)(value - sent) :
+        (uint16_t)(sent - value);
+
+    return now_ms - streaming_since_ms >= LE_A2DP_DELAY_SETTLE_MS &&
+           now_ms - sent_at_ms >= LE_A2DP_DELAY_UPDATE_MS &&
+           step >= LE_A2DP_DELAY_STEP_TENTHS;
+}
+
+static void avdtp_send_delay_report(struct le_avdtp_session *session,
+                                    uint16_t tenths)
+{
+    uint8_t payload[3];
+
+    payload[0] = (uint8_t)(session->remote_seid << 2);
+    payload[1] = (uint8_t)(tenths >> 8);
+    payload[2] = (uint8_t)(tenths & 0xff);
+    avdtp_send(session, session->next_label, LE_AVDTP_MSG_COMMAND,
+               LE_AVDTP_DELAY_REPORT, payload, sizeof(payload));
+    session->next_label = (uint8_t)((session->next_label + 1U) & 0x0f);
+    session->delay_sent = tenths;
+    session->delay_sent_at_ms = monotonic_ms();
+    le_log_info("btd-profiles: a2dp delay report %u.%u ms",
+                (unsigned)(tenths / 10U), (unsigned)(tenths % 10U));
+}
+
+static void avdtp_track_delay(struct le_profiles *p,
+                              struct le_avdtp_session *session)
+{
+    long queued;
+    uint64_t now;
+    uint16_t value;
+
+    if (!session->delay_reporting || !session->streaming)
+        return;
+    queued = le_profile_a2dp_queued_frames(p->media_bus_fd);
+    if (queued < 0)
+        return;
+    now = monotonic_ms();
+    if (!session->delay_window_samples)
+        session->delay_window_at_ms = now;
+    session->delay_window_frames += (uint64_t)queued;
+    session->delay_window_samples++;
+    if (now - session->delay_window_at_ms < LE_A2DP_DELAY_UPDATE_MS)
+        return;
+    value = le_profile_a2dp_delay_tenths(session->delay_window_frames /
+                                         session->delay_window_samples);
+    session->delay_window_frames = 0;
+    session->delay_window_samples = 0;
+    if (le_profile_a2dp_delay_report_due(now, session->streaming_since_ms,
+                                         session->delay_sent_at_ms,
+                                         session->delay_sent, value))
+        avdtp_send_delay_report(session, value);
+}
+
 static void avdtp_accept(struct le_avdtp_session *session, uint8_t transaction,
                          uint8_t signal_id)
 {
@@ -1338,6 +1442,10 @@ static void avdtp_handle_get_capabilities(struct le_avdtp_session *session,
     payload[offset++] = 0xff; /* all block lengths/subbands/allocation */
     payload[offset++] = 2;    /* min bitpool */
     payload[offset++] = 53;   /* max bitpool */
+    if (signal_id == LE_AVDTP_GET_ALL_CAPABILITIES) {
+        payload[offset++] = LE_AVDTP_CAT_DELAY_REPORTING;
+        payload[offset++] = 0;
+    }
     avdtp_send(session, transaction, LE_AVDTP_MSG_ACCEPT, signal_id, payload,
                offset);
 }
@@ -1350,6 +1458,7 @@ static void avdtp_handle_set_configuration(struct le_profiles *p,
 {
     size_t offset;
     int codec_seen = 0;
+    int delay_reporting = 0;
 
     if (length < 2) {
         avdtp_reject(session, transaction, LE_AVDTP_SET_CONFIGURATION,
@@ -1414,6 +1523,13 @@ static void avdtp_handle_set_configuration(struct le_profiles *p,
                 SBC_AM_LOUDNESS;
             session->sbc.bitpool = value[5] > 53 ? 53 : value[5];
             codec_seen = 1;
+        } else if (category == LE_AVDTP_CAT_DELAY_REPORTING) {
+            if (cap_length != 0) {
+                avdtp_reject(session, transaction, LE_AVDTP_SET_CONFIGURATION,
+                             LE_AVDTP_ERR_BAD_CAPABILITIES);
+                return;
+            }
+            delay_reporting = 1;
         } else if (category != LE_AVDTP_CAT_MEDIA_TRANSPORT) {
             avdtp_reject(session, transaction, LE_AVDTP_SET_CONFIGURATION,
                          LE_AVDTP_ERR_BAD_CAPABILITIES);
@@ -1427,8 +1543,13 @@ static void avdtp_handle_set_configuration(struct le_profiles *p,
         return;
     }
     session->configured = 1;
+    session->delay_reporting = delay_reporting;
+    session->remote_seid = (uint8_t)(payload[1] >> 2);
     avdtp_accept(session, transaction, LE_AVDTP_SET_CONFIGURATION);
-    le_log_info("btd-profiles: a2dp stream configured");
+    le_log_info("btd-profiles: a2dp stream configured%s",
+                delay_reporting ? " with delay reporting" : "");
+    if (delay_reporting)
+        avdtp_send_delay_report(session, LE_A2DP_DELAY_START_TENTHS);
     (void)p;
 }
 
@@ -1480,6 +1601,9 @@ static void avdtp_handle_start(struct le_avdtp_session *session,
     }
     session->streaming = 1;
     session->media_used = 0;
+    session->streaming_since_ms = monotonic_ms();
+    session->delay_window_frames = 0;
+    session->delay_window_samples = 0;
     avdtp_accept(session, transaction, LE_AVDTP_START);
 }
 
@@ -1511,6 +1635,7 @@ static void avdtp_handle_abort(struct le_avdtp_session *session,
                                uint8_t transaction)
 {
     session->configured = 0;
+    session->delay_reporting = 0;
     session->open = 0;
     session->streaming = 0;
     if (session->media_fd >= 0) {
@@ -1644,6 +1769,7 @@ static void avdtp_media_read(struct le_profiles *p,
                packet + payload_offset, payload_length);
         session->media_used += payload_length;
         sbc_decode_chunk(p, session);
+        avdtp_track_delay(p, session);
     }
 }
 
@@ -3426,12 +3552,28 @@ ssize_t le_profile_test_avdtp_exchange(struct le_profiles *p,
                                        uint8_t *response,
                                        size_t response_max)
 {
+    return le_profile_test_avdtp_exchange_followup(p, request, request_len,
+                                                   response, response_max,
+                                                   NULL, 0, NULL);
+}
+
+ssize_t le_profile_test_avdtp_exchange_followup(struct le_profiles *p,
+                                                const uint8_t *request,
+                                                size_t request_len,
+                                                uint8_t *response,
+                                                size_t response_max,
+                                                uint8_t *followup,
+                                                size_t followup_max,
+                                                ssize_t *followup_len)
+{
     struct le_profile_sessions *sessions = p ? p->sessions : NULL;
     struct le_avdtp_session *session;
     struct pollfd pollfd;
     int fds[2];
     ssize_t result = -1;
 
+    if (followup_len)
+        *followup_len = -1;
     if (!sessions || !request || !request_len || !response || !response_max)
         return -1;
     if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds) < 0)
@@ -3447,6 +3589,11 @@ ssize_t le_profile_test_avdtp_exchange(struct le_profiles *p,
     pollfd.revents = 0;
     if (poll(&pollfd, 1, 100) > 0)
         result = read(fds[1], response, response_max);
+    if (result > 0 && followup && followup_max && followup_len) {
+        pollfd.revents = 0;
+        if (poll(&pollfd, 1, 100) > 0)
+            *followup_len = read(fds[1], followup, followup_max);
+    }
 
 done:
     close(fds[0]);
