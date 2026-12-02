@@ -13,6 +13,8 @@
 #define open buttond_fixture_open
 static char test_config_path[256];
 #define LE_BUTTOND_CONFIG test_config_path
+static char test_timer_path[256];
+#define TIMER_SOCK_PATH test_timer_path
 #define main buttond_program_main
 #include "../src/adapter/buttond.c"
 #undef main
@@ -23,8 +25,8 @@ static char test_config_path[256];
 #include <sys/un.h>
 #include <sys/wait.h>
 
-enum { MOCK_LED, MOCK_AUDIO, MOCK_WAKE, MOCK_RADIO, MOCK_COUNT };
-static const char *mock_names[MOCK_COUNT] = {"led", "audio", "wake", "radio"};
+enum { MOCK_LED, MOCK_AUDIO, MOCK_WAKE, MOCK_RADIO, MOCK_TIMER, MOCK_COUNT };
+static const char *mock_names[MOCK_COUNT] = {"led", "audio", "wake", "radio", "timer"};
 static pid_t mock_pids[MOCK_COUNT], fixture_owner;
 static char directory[] = "/tmp/libreecho-button-actions-XXXXXX";
 static char sockets[MOCK_COUNT][256], logs[MOCK_COUNT][256];
@@ -74,7 +76,7 @@ static int make_listener(const char *path)
  * playing", "sleep sound on" or "muted" without restarting the mock:
  * "muted noise radio_playing radio_paused" as four integers.
  */
-static char state_path[256];
+static char state_path[256], remote_flag[256];
 
 static void read_state(int *muted, int *noise, int *playing, int *paused)
 {
@@ -140,6 +142,10 @@ static void mock_daemon(int listen_fd, int kind)
             ok = paused;
             if (ok) write_state(muted, noise, 1, 0);
         }
+        if (kind == MOCK_TIMER && strstr(request, "\"cmd\":\"snooze\""))
+            snprintf(response, sizeof(response), "{\"v\":1,\"id\":1,\"ok\":true,\"data\":{\"snoozed\":0}}\n");
+        else if (kind == MOCK_TIMER && strstr(request, "\"cmd\":\"dismiss_remote\""))
+            snprintf(response, sizeof(response), "{\"v\":1,\"id\":1,\"ok\":true,\"data\":{\"dismissed\":%d}}\n", access(remote_flag, F_OK) == 0);
         if (!ok)
             snprintf(response, sizeof(response),
                      "{\"v\":1,\"id\":1,\"ok\":false,\"error\":\"no player\"}\n");
@@ -184,11 +190,13 @@ int main(void)
     REQUIRE(mkdtemp(directory) != NULL);
     snprintf(state_path, sizeof(state_path), "%s/state", directory);
     snprintf(test_config_path, sizeof(test_config_path), "%s/config.json", directory);
+    snprintf(remote_flag, sizeof(remote_flag), "%s/remote_ringing", directory);
     write_state(0, 0, 0, 0);
     for (i = 0; i < MOCK_COUNT; ++i) {
         int fd;
         snprintf(sockets[i], sizeof(sockets[i]), "%s/%s.sock", directory, mock_names[i]);
         snprintf(logs[i], sizeof(logs[i]), "%s/%s.log", directory, mock_names[i]);
+        if (i == MOCK_TIMER) snprintf(test_timer_path, sizeof(test_timer_path), "%s", sockets[i]);
         fd = make_listener(sockets[i]);
         mock_pids[i] = fork();
         REQUIRE(mock_pids[i] >= 0);
@@ -218,6 +226,23 @@ int main(void)
     CHECK(count_in(MOCK_WAKE, "\"cmd\":\"listen\"") == 1);
     /* waked draws the listening ring; the action flash must not cover it. */
     CHECK(count_in(MOCK_LED, "\"owner\":\"action\"") == 0);
+
+    /* A ringing Home Assistant timer: the press dismisses the ring and does
+       not start a listening turn (#428). With nothing ringing it listens. */
+    {
+        FILE *flag = fopen(remote_flag, "w");
+        REQUIRE(flag != NULL); fclose(flag);
+        truncate_logs();
+        handle_key(&ctx, KEY_HELP, 1);
+        handle_key(&ctx, KEY_HELP, 0);
+        CHECK(count_in(MOCK_TIMER, "\"cmd\":\"dismiss_remote\"") == 1);
+        CHECK(count_in(MOCK_WAKE, "\"cmd\":\"listen\"") == 0);
+        unlink(remote_flag);
+        truncate_logs();
+        handle_key(&ctx, KEY_HELP, 1);
+        handle_key(&ctx, KEY_HELP, 0);
+        CHECK(count_in(MOCK_WAKE, "\"cmd\":\"listen\"") == 1);
+    }
 
     /* A muted microphone would send silence: refused, with a tone and flash. */
     write_state(1, 0, 0, 0);
