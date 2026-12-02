@@ -388,9 +388,57 @@ async function testFirmwareAcceptThenReboot() {
         'reboot must be requested at most once');
 }
 
+async function testFirmwareFailureIsTerminal() {
+    for (const code of ['VENDOR_IMPORT_NO_COMPATIBLE_SET', 'VENDOR_IMPORT_NO_HASH_PINNED_SET']) {
+        const elements = new Map();
+        for (const id of [
+            'wifi-list', 'setup-ssid', 'setup-security', 'setup-password', 'password-field', 'setup-error',
+            'scan-wifi', 'setup-back', 'setup-next', 'step-count', 'setup-actions', 'vendor-firmware-state',
+            'vendor-firmware-title', 'vendor-firmware-detail', 'force-vendor-import', 'recheck-wifi-hardware',
+            'show-password', 'setup-volume', 'volume-output', 'setup-sensitivity', 'sensitivity-output',
+            'setup-hostname', 'hostname-preview', 'setup-local', 'setup-telemetry'
+        ]) elements.set(id, element(id));
+        const document = {
+            querySelector: selector => selector.startsWith('#') ? elements.get(selector.slice(1)) || null : null,
+            querySelectorAll: () => [], createElement: tag => element(tag), addEventListener() {}
+        };
+        let setupCalls = 0;
+        const timers = [];
+        const context = {
+            console, document, window: {}, location: { replace() {} },
+            sessionStorage: storage(), setTimeout: fn => timers.push(fn), clearTimeout() {},
+            fetch: async url => {
+                if (url === '/api/v1/setup') setupCalls++;
+                const data = url.endsWith('/config') ? { csrf_token: 'test', bootstrap_required: true }
+                    : { backend: 'linux', wlan0_registered: false,
+                        vendor_firmware: { state: 'failed', verification: 'none', source_layout: 'none',
+                            error: code, force_next_boot: false } };
+                return { ok: true, json: async () => ({ ok: true, data }) };
+            }
+        };
+        vm.createContext(context);
+        vm.runInContext(fs.readFileSync('web/js/setup.js', 'utf8'), context, { filename: 'setup.js' });
+        await Promise.resolve();
+        await vm.runInContext('scan()', context);
+        assert.strictEqual(timers.length, 0, 'a failed import must not schedule automatic retries');
+        const list = elements.get('wifi-list').innerHTML;
+        assert.ok(!list.includes('retrying automatically') || list.includes('Not retrying'), list);
+        assert.ok(list.includes('Not retrying automatically'), list);
+        assert.strictEqual(elements.get('recheck-wifi-hardware').hidden, false, 'Check again must be offered');
+        assert.ok(elements.get('vendor-firmware-detail').textContent.includes('No complete, compatible Wi-Fi firmware set'));
+        assert.ok(elements.get('vendor-firmware-detail').textContent.includes(code));
+        assert.strictEqual(elements.get('force-vendor-import').hidden, true, 'no Accept for a non-acceptable failure');
+        const before = setupCalls;
+        await elements.get('recheck-wifi-hardware').onclick();
+        assert.strictEqual(setupCalls, before + 1, 'Check again re-reads the hardware status once');
+        assert.strictEqual(timers.length, 0);
+    }
+}
+
 (async () => {
     await testSetupUi();
     await testFirmwareAcceptThenReboot();
+    await testFirmwareFailureIsTerminal();
     await testNetworkUi();
     await testRecoveryScanUi();
     console.log('Wi-Fi security interaction regression: ok');

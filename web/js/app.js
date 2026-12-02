@@ -2257,6 +2257,8 @@ let t;
 try{t=await api('/timers')}catch(error){if(state.page!=='Timers'||generation!==state.renderGeneration)return;if(!state.timerViewReady){content.innerHTML=panel('Timers','<div class="panel loading">Loading timer service…</div>');state.timerViewReady=true}scheduleTimerRefresh(timerFormDraft()||draft);return}
  if(state.page!=='Timers'||generation!==state.renderGeneration)return;
  const liveDraft=timerFormDraft()||draft;
+ /* The native time picker and the repeat list close when their field is rebuilt, so the once-a-second refresh leaves the page alone while either has focus (#385). */
+ if(['alarm-time','alarm-days'].includes(document.activeElement?.id)){scheduleTimerRefresh(liveDraft);return}
  if(!t.available){content.innerHTML=panel('Timers',`<div class="empty-state"><p>The timer service is not running on this device.</p></div>`);state.timerViewReady=true;scheduleTimerRefresh(liveDraft);return}
  /* Alarms have their own list with the clock time (the server supplies it in
     the device zone); the countdown table keeps countdowns only. */
