@@ -26,6 +26,26 @@ static int write_text(const char *path, const char *text)
     return fclose(file);
 }
 
+/* A file the parser must accept: keys it does not use are ignored, and the
+ * known keys still apply. */
+static int expect_accepted(const char *directory, const char *name,
+                           const char *text)
+{
+    char path[256];
+    struct le_audio_profile profile;
+
+    snprintf(path, sizeof(path), "%s/%s", directory, name);
+    if (write_text(path, text) < 0)
+        return -1;
+    le_audio_profile_defaults(&profile);
+    if (le_audio_profile_read(path, &profile) != 1)
+        return -1;
+    if (strcmp(profile.target_id, "testboard") != 0)
+        return -1;
+    unlink(path);
+    return 0;
+}
+
 static int expect_rejected(const char *directory, const char *name,
                            const char *text)
 {
@@ -125,7 +145,7 @@ int main(void)
     CHECK(profile.capture_roles[7] == LE_AUDIO_ROLE_LINE_IN);
     unlink(path);
 
-    CHECK(expect_rejected(directory, "unknown-key",
+    CHECK(expect_accepted(directory, "unknown-key",
         "schema=1\ntarget_id=testboard\nspeaker_bass=3\n") == 0);
     CHECK(expect_rejected(directory, "no-schema",
         "target_id=testboard\nspeaker_chain=test_speaker\n") == 0);
@@ -140,7 +160,7 @@ int main(void)
         "capture_device=1\ncapture_device=1\n") == 0);
     CHECK(expect_rejected(directory, "bad-chain",
         "schema=1\ntarget_id=testboard\nspeaker_chain=Test Board\n") == 0);
-    CHECK(expect_rejected(directory, "bad-codec",
+    CHECK(expect_accepted(directory, "ignored-codec",
         "schema=1\ntarget_id=testboard\ncodec_profile=Warm\n") == 0);
     CHECK(expect_rejected(directory, "bad-format",
         "schema=1\ntarget_id=testboard\ncapture_format=float_le\n") == 0);
@@ -148,9 +168,9 @@ int main(void)
         "schema=1\ntarget_id=testboard\ncapture_rate=12345\n") == 0);
     CHECK(expect_rejected(directory, "bad-channels",
         "schema=1\ntarget_id=testboard\ncapture_channels=9\n") == 0);
-    CHECK(expect_rejected(directory, "bad-gain",
+    CHECK(expect_accepted(directory, "ignored-gain",
         "schema=1\ntarget_id=testboard\nhp_driver_gain=36\n") == 0);
-    CHECK(expect_rejected(directory, "bad-pre-gain",
+    CHECK(expect_accepted(directory, "ignored-pre-gain",
         "schema=1\ntarget_id=testboard\npre_gain_db=12.5\n") == 0);
     CHECK(expect_rejected(directory, "bad-role",
         "schema=1\ntarget_id=testboard\n"
