@@ -45,6 +45,7 @@ static const char *const codec_switch_names[4] = {
 };
 static int codec_switch_values[4];
 static int codec_switch_writes;
+static int codec_switch_fail_index = -1;
 
 static int codec_switch_index(const char *name)
 {
@@ -71,6 +72,11 @@ static int review_ioctl(int fd, unsigned long request, ...)
         int index = codec_switch_index((const char *)elem->id.name);
 
         if (index >= 0) {
+            if (request == SNDRV_CTL_IOCTL_ELEM_WRITE &&
+                index == codec_switch_fail_index) {
+                errno = EIO;
+                return -1;
+            }
             if (request == SNDRV_CTL_IOCTL_ELEM_WRITE) {
                 codec_switch_values[index] =
                     (int)elem->value.integer.value[0];
@@ -132,6 +138,26 @@ static void fixture_multi_pga_codec_switches(struct audio_hw *audio, int open)
         control->info.count = 2;
         codec_switch_values[i] = open;
     }
+}
+
+/* A write that fails on the third lane must put the first two back where
+ * they were read, so no lane is left at the new state. */
+static void test_multi_pga_codec_switch_rollback(void)
+{
+    struct audio_hw audio;
+    int i;
+    int before[4] = { 1, 0, 1, 1 };
+
+    fixture_multi_pga_codec_switches(&audio, 1);
+    for (i = 0; i < 4; ++i)
+        codec_switch_values[i] = before[i];
+    codec_switch_fail_index = 2;
+    require_condition(audio_set_mute(&audio, 1) == -1,
+                      "failed lane write reports failure");
+    codec_switch_fail_index = -1;
+    for (i = 0; i < 4; ++i)
+        require_condition(codec_switch_values[i] == before[i],
+                          "failed mute restores every lane it changed");
 }
 
 static void test_multi_pga_codec_switch_mute(void)
@@ -1393,6 +1419,7 @@ int main(void)
 
     test_physical_reference_range();
     test_multi_pga_codec_switch_mute();
+    test_multi_pga_codec_switch_rollback();
     test_startup_runtime_and_reference();
     test_startup_retry_cadence();
     test_restart_precedence();

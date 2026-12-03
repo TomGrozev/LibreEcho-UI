@@ -757,6 +757,59 @@ static void add_codec_control(struct audio_control *list, int *count,
     (*count)++;
 }
 
+/* Builds one control name from a profile template (one %s slot, checked by
+ * the parser).  Returns 0 when the name fits in size. */
+static int codec_control_name(char *out, size_t size, const char *template,
+                              const char *adc)
+{
+    const char *slot = strstr(template, "%s");
+    size_t head;
+    size_t adc_length = strlen(adc);
+    size_t tail_length;
+
+    if (!slot)
+        return -1;
+    head = (size_t)(slot - template);
+    tail_length = strlen(slot + 2);
+    if (head + adc_length + tail_length + 1 > size)
+        return -1;
+    memcpy(out, template, head);
+    memcpy(out + head, adc, adc_length);
+    memcpy(out + head + adc_length, slot + 2, tail_length + 1);
+    return 0;
+}
+
+/* Per-ADC PGA controls come from the audio profile (capture_adcs and the
+ * switch/volume templates), never from a scan of control names.  A profile
+ * without capture_adcs keeps the single-PGA path. */
+static void consider_codec_control(struct audio_hw *audio,
+                                   const struct snd_ctl_elem_id *id,
+                                   const struct snd_ctl_elem_info *info)
+{
+    char expected[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+    unsigned int adc;
+
+    for (adc = 0; adc < audio_profile.capture_adc_count; ++adc) {
+        const char *adc_name = audio_profile.capture_adcs[adc];
+
+        if (info->type == SNDRV_CTL_ELEM_TYPE_BOOLEAN &&
+            codec_control_name(expected, sizeof(expected),
+                               audio_profile.capture_left_switch_template,
+                               adc_name) == 0 &&
+            !strcmp((const char *)id->name, expected))
+            add_codec_control(audio->codec_switches,
+                              &audio->codec_switch_count, id, info);
+        else if ((info->type == SNDRV_CTL_ELEM_TYPE_INTEGER ||
+                  info->type == SNDRV_CTL_ELEM_TYPE_INTEGER64) &&
+                 codec_control_name(expected, sizeof(expected),
+                                    audio_profile.capture_volume_template,
+                                    adc_name) == 0 &&
+                 !strcmp((const char *)id->name, expected))
+            add_codec_control(audio->codec_volumes,
+                              &audio->codec_volume_count, id, info);
+    }
+}
+
 static int enumerate_controls(struct audio_hw *audio)
 {
     struct snd_ctl_elem_list list;
@@ -776,6 +829,8 @@ static int enumerate_controls(struct audio_hw *audio)
     ids = calloc(count, sizeof(*ids));
     if (!ids)
         return -1;
+    audio->codec_switch_count = 0;
+    audio->codec_volume_count = 0;
     memset(&list, 0, sizeof(list));
     list.space = count;
     list.pids = ids;
@@ -802,20 +857,18 @@ static int enumerate_controls(struct audio_hw *audio)
         consider_control(&audio->master, &ids[i], &info, 0);
         consider_control(&audio->capture, &ids[i], &info, 1);
         consider_control(&audio->capture_switch, &ids[i], &info, 2);
-        {
-            char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
-
-            lower_name(ids[i].name, name, sizeof(name));
-            if (info.type == SNDRV_CTL_ELEM_TYPE_BOOLEAN &&
-                contains(name, "pga capture switch"))
-                add_codec_control(audio->codec_switches,
-                                  &audio->codec_switch_count, &ids[i], &info);
-            else if ((info.type == SNDRV_CTL_ELEM_TYPE_INTEGER ||
-                      info.type == SNDRV_CTL_ELEM_TYPE_INTEGER64) &&
-                     contains(name, "pga capture volume"))
-                add_codec_control(audio->codec_volumes,
-                                  &audio->codec_volume_count, &ids[i], &info);
-        }
+        consider_codec_control(audio, &ids[i], &info);
+    }
+    /* All lanes or none: a profile that names ADCs whose controls are not all
+     * present falls back to the single PGA, never to a partial set. */
+    if (audio_profile.capture_adc_count > 0 &&
+        (audio->codec_switch_count != (int)audio_profile.capture_adc_count ||
+         audio->codec_volume_count != (int)audio_profile.capture_adc_count)) {
+        le_log_warn("audiod: profile names %u ADCs but %d PGA switches and %d volumes were found; using the single PGA",
+                    audio_profile.capture_adc_count, audio->codec_switch_count,
+                    audio->codec_volume_count);
+        audio->codec_switch_count = 0;
+        audio->codec_volume_count = 0;
     }
     free(ids);
     return 0;
@@ -1234,10 +1287,85 @@ static int audio_set_volume(struct audio_hw *audio, int volume)
     return 0;
 }
 
+/* Writes a raw control value to every element of a control.  Used to put a
+ * lane back exactly as it was read when a later lane's write fails. */
+static int write_raw_control(const struct audio_hw *audio,
+                             const struct audio_control *control, long long raw)
+{
+    struct snd_ctl_elem_value elem;
+    unsigned int i;
+
+    if (!control->found || !control->writable || audio->ctl_fd < 0)
+        return -1;
+    memset(&elem, 0, sizeof(elem));
+    elem.id = control->id;
+    if (control->info.type == SNDRV_CTL_ELEM_TYPE_INTEGER64) {
+        for (i = 0; i < control->info.count && i < 64; ++i)
+            elem.value.integer64.value[i] = raw;
+    } else if (control->info.type == SNDRV_CTL_ELEM_TYPE_INTEGER ||
+               control->info.type == SNDRV_CTL_ELEM_TYPE_BOOLEAN) {
+        for (i = 0; i < control->info.count && i < 128; ++i)
+            elem.value.integer.value[i] = (long)raw;
+    } else {
+        return -1;
+    }
+    return ioctl(audio->ctl_fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &elem) < 0 ? -1 : 0;
+}
+
+/* Applies the owner's gain to every per-ADC volume.  Every previous value is
+ * read first; a failed write restores the lanes already changed, so a fault
+ * never leaves some microphones at the new gain and others at the old. */
+static int set_codec_volumes(struct audio_hw *audio, int gain)
+{
+    long long previous[AUDIO_CODEC_CONTROLS];
+    int i;
+
+    for (i = 0; i < audio->codec_volume_count; ++i)
+        if (read_control_value(audio, &audio->codec_volumes[i], &previous[i]) < 0)
+            return -1;
+    for (i = 0; i < audio->codec_volume_count; ++i) {
+        if (write_percent_control(audio, &audio->codec_volumes[i], gain) < 0) {
+            int j;
+
+            for (j = 0; j < i; ++j)
+                (void)write_raw_control(audio, &audio->codec_volumes[j], previous[j]);
+            return -1;
+        }
+    }
+    audio->gain = gain;
+    return 0;
+}
+
+/* Mute or unmute every per-ADC switch, with the same all-or-nothing rule as
+ * set_codec_volumes. */
+static int set_codec_switches(struct audio_hw *audio, int muted)
+{
+    long long previous[AUDIO_CODEC_CONTROLS];
+    int i;
+
+    for (i = 0; i < audio->codec_switch_count; ++i)
+        if (read_control_value(audio, &audio->codec_switches[i], &previous[i]) < 0)
+            return -1;
+    for (i = 0; i < audio->codec_switch_count; ++i) {
+        const struct audio_control *control = &audio->codec_switches[i];
+        long long raw = control->mute_semantics ? (muted ? 1 : 0)
+                                                : (muted ? 0 : 1);
+
+        if (write_raw_control(audio, control, raw) < 0) {
+            int j;
+
+            for (j = 0; j < i; ++j)
+                (void)write_raw_control(audio, &audio->codec_switches[j], previous[j]);
+            return -1;
+        }
+    }
+    audio->muted = !!muted;
+    return 0;
+}
+
 static int audio_set_gain(struct audio_hw *audio, int gain)
 {
     char setting[16];
-    int i;
 
     if (gain < 0 || gain > 100)
         return -1;
@@ -1246,13 +1374,8 @@ static int audio_set_gain(struct audio_hw *audio, int gain)
      * other codecs at micd's level -- measured as +26 dB on ADC1 alone -- so
      * apply the owner's gain to every per-codec volume.
      */
-    if (audio->codec_volume_count > 0) {
-        for (i = 0; i < audio->codec_volume_count; ++i)
-            if (write_percent_control(audio, &audio->codec_volumes[i], gain) < 0)
-                return -1;
-        audio->gain = gain;
-        return 0;
-    }
+    if (audio->codec_volume_count > 0)
+        return set_codec_volumes(audio, gain);
     if (write_percent_control(audio, &audio->capture, gain) < 0) {
         (void)snprintf(setting, sizeof(setting), "%d%%", gain);
         if (run_amixer(audio,
@@ -1267,20 +1390,14 @@ static int audio_set_gain(struct audio_hw *audio, int gain)
 static int audio_set_mute(struct audio_hw *audio, int muted)
 {
     const char *setting = muted ? "nocap" : "cap";
-    int i;
 
     /*
      * The privacy latch mutes through this path, so an unmute has to clear
      * every per-codec switch.  Clearing only the first left the remaining
      * ADC lanes silent after the latch dropped.
      */
-    if (audio->codec_switch_count > 0) {
-        for (i = 0; i < audio->codec_switch_count; ++i)
-            if (write_switch_control(audio, &audio->codec_switches[i], muted) < 0)
-                return -1;
-        audio->muted = !!muted;
-        return 0;
-    }
+    if (audio->codec_switch_count > 0)
+        return set_codec_switches(audio, muted);
     if (write_switch_control(audio, &audio->capture_switch, muted) < 0) {
         if (run_amixer(audio,
                        control_name_or_default(&audio->capture_switch,
@@ -1389,7 +1506,10 @@ static void apply_persisted_levels(struct audio_hw *audio)
     /* micd no longer opens the codec PGA switches, so the boot state of the
      * persisted privacy mute has to be written here or an unmuted boot stays
      * silent. */
-    if (boolean_from_environment("LE_AUDIO_MIC_MUTED", &value)) {
+    /* Lanes exist only when the profile names per-ADC PGA controls (Lidar);
+     * radar and biscuit have a single PGA and get no boot write. */
+    if (audio->codec_switch_count > 0 &&
+        boolean_from_environment("LE_AUDIO_MIC_MUTED", &value)) {
         if (audio_set_mute(audio, value) == 0)
             le_log_info("audiod: restored microphone mute %d", value);
         else
