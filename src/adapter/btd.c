@@ -533,6 +533,18 @@ void le_btd_mark_activation_attempted(struct bt_context *context)
 }
 #endif
 
+/* A failed explicit activation must not block the owner's retry.  The Lidar
+ * transport clears the one-shot flag; the WMT path keeps its historic
+ * behaviour, so radar and biscuit are unchanged. */
+static void release_activation(struct bt_context *context)
+{
+#ifdef LE_BTD_TARGET
+    context->activation_attempted = 0;
+#else
+    (void)context;
+#endif
+}
+
 static void set_controller_ready(int ready)
 {
     int fd;
@@ -2281,6 +2293,7 @@ static int handle_request(struct bt_context *context, char *message,
         if (le_btd_target_prepare_activation(context) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "Bluetooth activation preparation failed");
+            release_activation(context);
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
@@ -2294,12 +2307,14 @@ static int handle_request(struct bt_context *context, char *message,
         if (run_helper(CONFIGURE_HELPER, "wmt_configure", configure) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "wmt_configure failed");
+            release_activation(context);
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
         if (run_helper(BT_ON_HELPER, "wmt_bt_on", bt_on) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "wmt_bt_on failed");
+            release_activation(context);
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
@@ -2313,6 +2328,7 @@ static int handle_request(struct bt_context *context, char *message,
             wait_for_controller_info(context) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "hci0 power-on failed");
+            release_activation(context);
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
@@ -2322,6 +2338,7 @@ static int handle_request(struct bt_context *context, char *message,
                 (void)set_powered(context, 0);
                 context->enabled = 0;
                 context->capability_ready = 0;
+                release_activation(context);
                 return le_adapter_respond_err(response, response_size, id,
                                                context->last_error);
             }
@@ -2329,6 +2346,7 @@ static int handle_request(struct bt_context *context, char *message,
                 (void)set_powered(context, 0);
                 context->enabled = 0;
                 context->capability_ready = 0;
+                release_activation(context);
                 return le_adapter_respond_err(response, response_size, id,
                                                context->last_error);
             }
@@ -2339,6 +2357,7 @@ static int handle_request(struct bt_context *context, char *message,
                 context->capability_ready = 0;
                 snprintf(context->last_error, sizeof(context->last_error),
                          "hci0 IO capability could not be configured");
+                release_activation(context);
                 return le_adapter_respond_err(response, response_size, id,
                                                context->last_error);
             }
@@ -2352,12 +2371,14 @@ static int handle_request(struct bt_context *context, char *message,
         if (set_controller_setting(context, MGMT_OP_SET_BONDABLE, 1) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "hci0 bondable mode could not be enabled");
+            release_activation(context);
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
         if (set_connectable_on_power(context) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "hci0 connectable mode could not be enabled");
+            release_activation(context);
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
