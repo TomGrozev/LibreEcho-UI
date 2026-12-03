@@ -1439,9 +1439,10 @@ static int audio_set_volume(struct audio_hw *audio, int volume)
 }
 
 /* Writes a raw control value to every element of a control.  Used to put a
- * lane back exactly as it was read when a later lane's write fails. */
-static int write_raw_control(const struct audio_hw *audio,
-                             const struct audio_control *control, long long raw)
+ * lane back exactly as it was read when a later lane's write fails.  Kept
+ * separate from the Lidar-only write_raw_control so every target builds it. */
+static int write_control_raw(const struct audio_hw *audio,
+                               const struct audio_control *control, long long raw)
 {
     struct snd_ctl_elem_value elem;
     unsigned int i;
@@ -1479,7 +1480,7 @@ static int set_codec_volumes(struct audio_hw *audio, int gain)
             int j;
 
             for (j = 0; j < i; ++j)
-                (void)write_raw_control(audio, &audio->codec_volumes[j], previous[j]);
+                (void)write_control_raw(audio, &audio->codec_volumes[j], previous[j]);
             return -1;
         }
     }
@@ -1501,7 +1502,7 @@ static int set_codec_switches(struct audio_hw *audio, int muted)
         long long raw = control->mute_semantics ? (muted ? 1 : 0)
                                                 : (muted ? 0 : 1);
 
-        if (write_raw_control(audio, control, raw) < 0)
+        if (write_control_raw(audio, control, raw) < 0)
             failed = 1;
     }
     if (failed)
