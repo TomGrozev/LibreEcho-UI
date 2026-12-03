@@ -8,6 +8,10 @@
 
 #include <stdio.h>
 
+/* The level a refused PGA write falls back to: 40 of the 0..80 range, the
+ * default the shared MT8163 path uses (MICPGA_DEFAULT_VOLUME). */
+#define LIDAR_PGA_FALLBACK "50%"
+
 int le_micd_target_capture_path(const struct le_audio_profile *profile,
                                 const char *mixer_bin, int gain_percent)
 {
@@ -41,9 +45,18 @@ int le_micd_target_capture_path(const struct le_audio_profile *profile,
                        profile->capture_volume_template, adc);
         if (le_micd_apply_mixer_setting(mixer_bin, pga_volume, volume,
                                         volume) < 0) {
-            le_log_warn("micd: capture PGA %s refused for %s", volume,
-                        pga_volume);
-            return -1;
+            /* As the shared path does: a refused level falls back to the
+             * default rather than failing every stream and leaving the device
+             * with no microphone.  Only a refused fallback is an error. */
+            le_log_warn("micd: capture PGA %s refused for %s; using %s",
+                        volume, pga_volume, LIDAR_PGA_FALLBACK);
+            if (le_micd_apply_mixer_setting(mixer_bin, pga_volume,
+                                            LIDAR_PGA_FALLBACK,
+                                            LIDAR_PGA_FALLBACK) < 0) {
+                le_log_warn("micd: capture PGA %s refused for %s",
+                            LIDAR_PGA_FALLBACK, pga_volume);
+                return -1;
+            }
         }
     }
     le_log_info("micd: Lidar OCM capture path configured (PGA %s)", volume);
