@@ -777,6 +777,16 @@ static int configure_capture_path(const struct micd_config *config)
     return 0;
 }
 
+/* Radar and Biscuit keep the name the API has always reported. */
+static const char *micd_array_name(const struct le_audio_profile *profile)
+{
+    if (!profile->target_id[0] ||
+        !strcmp(profile->target_id, "radar_puffin") ||
+        !strcmp(profile->target_id, "biscuit"))
+        return "Amazon MT8163";
+    return profile->target_id;
+}
+
 static int format_status(char *buffer, size_t size,
                          const struct micd_config *config,
                          int capture_active, int capture_configured)
@@ -828,8 +838,7 @@ static int format_status(char *buffer, size_t size,
         available ? "true" : "false",
         config->profile.capture_card, config->profile.capture_device,
         config->profile.capture_card, config->profile.capture_device,
-        config->profile.target_id[0] ? config->profile.target_id
-                                     : "Amazon MT8163",
+        micd_array_name(&config->profile),
         capture_active ? "true" : "false",
         capture_active ? "\"raw-stream\"" : "null",
         capture_configured ? "true" : "false",
@@ -1047,7 +1056,9 @@ struct reference_source {
     int have_last;
     int16_t history[REFERENCE_FIR_TAPS];
     size_t history_pos;
-    unsigned char residue[16];
+    /* A frame is at most LE_AUDIO_PROFILE_MAX_CHANNELS s32 samples and up to
+     * frame_bytes - 1 bytes can be left over between reads. */
+    unsigned char residue[LE_AUDIO_PROFILE_MAX_CHANNELS * sizeof(int32_t)];
     size_t residue_bytes;
 };
 

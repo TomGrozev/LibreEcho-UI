@@ -347,25 +347,6 @@ static inline int le_audio_profile_read(const char *path,
                                               sizeof(parsed.capture_chain)))
                 return -1;
             strcpy(parsed.capture_chain, value);
-        } else if (!strcmp(line, "codec_profile")) {
-            /* Validated for the image build; only the engine applies it. */
-            if (strcmp(value, "Radar") && strcmp(value, "Flat"))
-                return -1;
-        } else if (!strcmp(line, "hp_driver_gain") ||
-                   !strcmp(line, "lo_driver_gain")) {
-            errno = 0;
-            number = strtoul(value, &end, 10);
-            if (errno || end == value || *end || number > 35)
-                return -1;
-        } else if (!strcmp(line, "pre_gain_db") ||
-                   !strcmp(line, "bass_makeup_db")) {
-            double db;
-
-            errno = 0;
-            db = strtod(value, &end);
-            if (errno || end == value || *end ||
-                !(db >= 0.0 && db <= (line[0] == 'p' ? 12.0 : 6.0)))
-                return -1;
         } else if (!strcmp(line, "playback_card") ||
                    !strcmp(line, "playback_device") ||
                    !strcmp(line, "capture_card") ||
@@ -382,8 +363,7 @@ static inline int le_audio_profile_read(const char *path,
             else if (!strcmp(line, "capture_device")) parsed.capture_device = (int)number;
             else if (!strcmp(line, "aec_card")) parsed.aec_card = (int)number;
             else parsed.aec_device = (int)number;
-        } else if (!strcmp(line, "playback_rate") ||
-                   !strcmp(line, "capture_rate") ||
+        } else if (!strcmp(line, "capture_rate") ||
                    !strcmp(line, "aec_rate")) {
             errno = 0;
             number = strtoul(value, &end, 10);
@@ -393,8 +373,7 @@ static inline int le_audio_profile_read(const char *path,
                 return -1;
             if (!strcmp(line, "capture_rate")) parsed.capture_rate = (unsigned int)number;
             else if (!strcmp(line, "aec_rate")) parsed.aec_rate = (unsigned int)number;
-        } else if (!strcmp(line, "playback_channels") ||
-                   !strcmp(line, "capture_channels") ||
+        } else if (!strcmp(line, "capture_channels") ||
                    !strcmp(line, "aec_channels")) {
             errno = 0;
             number = strtoul(value, &end, 10);
@@ -403,8 +382,7 @@ static inline int le_audio_profile_read(const char *path,
                 return -1;
             if (!strcmp(line, "capture_channels")) parsed.capture_channels = (unsigned int)number;
             else if (!strcmp(line, "aec_channels")) parsed.aec_channels = (unsigned int)number;
-        } else if (!strcmp(line, "playback_format") ||
-                   !strcmp(line, "capture_format") ||
+        } else if (!strcmp(line, "capture_format") ||
                    !strcmp(line, "aec_format")) {
             enum le_audio_format format;
 
@@ -479,7 +457,8 @@ static inline int le_audio_profile_read(const char *path,
                 return -1;
             strcpy(field, value);
         } else {
-            return -1;
+            /* Unknown keys are ignored: a key Platform adds later must not
+             * reject the file and drop the image back to MT8163 defaults. */
         }
     }
     /* Roles are validated after the whole file is read, so key order does

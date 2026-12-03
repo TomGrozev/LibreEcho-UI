@@ -1105,7 +1105,8 @@ static int amplifier_active(const struct audio_hw *audio)
     if (read_control_value(audio, &audio->amplifier_switch, &value) == 0)
         return value != 0;
     (void)snprintf(status_path, sizeof(status_path),
-                   "/proc/asound/card%d/pcm23p/sub0/status", audio->card);
+                   "/proc/asound/card%d/pcm%dp/sub0/status", audio->card,
+                   audio_profile.playback_device);
     fd = open(status_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return 0;
@@ -3647,7 +3648,11 @@ int main(int argc, char **argv)
         le_log_warn("audiod: audio profile invalid; using MT8163 layout");
         le_audio_profile_defaults(&audio_profile);
     }
-    if (!card_set)
+    /* One card for every path: --card overrides the profile, and the control,
+     * PCM, amixer and /proc paths all read audio_profile.playback_card. */
+    if (card_set)
+        audio_profile.playback_card = card;
+    else
         card = audio_profile.playback_card;
     le_log_info("audiod: starting (socket=%s, card=%d)", socket_path, card);
 
