@@ -65,7 +65,7 @@ endif
 # Record the selection in a stamp that every object depends on; the recipe
 # rewrites it only when the content changes, so switching TARGET rebuilds the
 # affected common objects and an unchanged invocation stays incremental.
-TARGET_FLAGS = TARGET=$(TARGET) RADIO_API=$(if $(strip $(RADIO_API_SOURCE)),1,0) \
+TARGET_FLAGS = TARGET=$(TARGET) RADIO_API=0 \
 	AUDIOD=$(if $(strip $(AUDIOD_TARGET_SOURCE)),1,0) \
 	BTD=$(if $(strip $(BTD_TARGET_SOURCE)),1,0) \
 	LEDD=$(if $(strip $(LEDD_TARGET_SOURCE)),1,0) \
@@ -809,6 +809,7 @@ $(BUILD)/test-bt-pairing-events: tests/test_bt_pairing_events.c \
 	$(CC) $(CSTD) $(WARN) -Werror -Isrc $^ -o $@
 
 $(BUILD)/test-networkd-health: $(NETWORKD_SOURCES)
+	@mkdir -p $(BUILD)
 	$(CC) -D_POSIX_C_SOURCE=200809L -DLE_NETWORKD_TESTING $(CSTD) \
 		$(WARN) -Werror -Isrc -Isrc/adapter $^ -o $@
 
