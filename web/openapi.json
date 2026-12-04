@@ -479,7 +479,7 @@
      "Audio"
     ],
     "summary": "Read audio state",
-    "description": "Returns available audio state, including volume_leveling (experimental music automatic volume leveling, false by default) and the separate reply volume: reply_volume (0-100, the level spoken replies, announcements and chimes play at; equal to volume while following) and reply_volume_custom (false while replies follow the master volume, the default) and microphone_mix (how the microphone array is mixed for voice: beamformer, the default, average or single) and microphone_lane (the array microphone used by single: 0-6, or -1 for automatic), eq (the owner four-band equaliser: {preset, bass, low_mid, high_mid, treble}, bands in dB from -6 to 6 in 0.5 steps; preset is flat, bass_boost, treble_boost, vocal, loudness, late_night, warm or custom and names the values only while they match) and boost_db (speaker boost: 0, 3 or 6). On images without audiod, the 200 response contains data.available=false and data.unavailable=true; this is an expected capability result, not an HTTP error.",
+    "description": "Returns available audio state, including volume_leveling (experimental music automatic volume leveling, false by default) and the separate reply volume: reply_volume (0-100, the level spoken replies, announcements and chimes play at; equal to volume while following) and reply_volume_custom (false while replies follow the master volume, the default) and duck_percent (the residual media level while music is ducked under higher-priority audio such as voice turns and announcements, percent 0-100) and duck_percent_custom (false while the audio engine's compiled default applies) and microphone_mix (how the microphone array is mixed for voice: beamformer, the default, average or single) and microphone_lane (the array microphone used by single: 0-6, or -1 for automatic) and eq (the owner four-band equaliser: {preset, bass, low_mid, high_mid, treble}, bands in dB from -6 to 6 in 0.5 steps; preset is flat, bass_boost, treble_boost, vocal, loudness, late_night, warm or custom and names the values only while they match) and boost_db (speaker boost: 0, 3 or 6). On images without audiod, the 200 response contains data.available=false and data.unavailable=true; this is an expected capability result, not an HTTP error. tts_engine reports which engine speaks (sherpa = on-device, wyoming = Wyoming server, home-assistant = Assist pipeline) and tts_voice_settings where its voice is set (audio, voice-pipeline, home-assistant). tts_voice and tts_voices describe that engine's voice: the local picker list only for sherpa, the configured Wyoming voice for wyoming, and an empty list for home-assistant.",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
@@ -494,7 +494,7 @@
      "Audio"
     ],
     "summary": "Update volume, reply volume, equaliser, speaker boost, microphone state, announcement voice, or music volume leveling",
-  "description": "Accepts any of volume (0-100), microphone_gain (0-100), microphone_muted (boolean), microphone_mix (beamformer, average or single; persisted, and applied to the running voice stream at once), microphone_lane (-1 automatic or 0-6 for one array microphone, used by single; persisted; out of range is rejected with 400), tts_voice, and volume_leveling (boolean: experimental stock-style music automatic volume leveling, off by default; persisted). A non-boolean volume_leveling is rejected with 400. reply_volume (integer 0-100) gives assistant replies, announcements and chimes their own level, persisted; reply_volume_custom false returns them to the master volume. Alarms, music and other media always use volume. An out-of-range or non-integer reply_volume, a non-boolean reply_volume_custom, or reply_volume_custom true without reply_volume is rejected with 400 before any change. An unknown microphone_mix is rejected with 400. eq is an object with any subset of bass, low_mid, high_mid and treble (numbers -6 to 6 dB in steps of 0.5; bands left out keep their value) and preset (flat, bass_boost, treble_boost, vocal, loudness, late_night, warm or custom; a named preset sets its own four values, which bands sent with it override; the name is display only). boost_db (0, 3 or 6) sets the speaker boost ahead of the speaker protection. Both are persisted by audiod and published for the audio engine as tone.conf and boost.conf, absent while flat / 0 dB. An out-of-range, off-step or non-number band, an unknown band or preset, or a boost_db other than 0, 3 or 6 is rejected with 400 before any change.",
+  "description": "Accepts any of volume (0-100), microphone_gain (0-100), microphone_muted (boolean), microphone_mix (beamformer, average or single; persisted, and applied to the running voice stream at once), microphone_lane (-1 automatic or 0-6 for one array microphone, used by single; persisted; out of range is rejected with 400), tts_voice, and volume_leveling (boolean: experimental stock-style music automatic volume leveling, off by default; persisted). A non-boolean volume_leveling is rejected with 400. reply_volume (integer 0-100) gives assistant replies, announcements and chimes their own level, persisted; reply_volume_custom false returns them to the master volume. Alarms, music and other media always use volume. An out-of-range or non-integer reply_volume, a non-boolean reply_volume_custom, or reply_volume_custom true without reply_volume is rejected with 400 before any change. duck_percent (integer 0-100) sets the residual media level while ducked under higher-priority audio such as voice turns and announcements, persisted and published for the audio engine as duck.volume; while it is set, a Home Assistant voice turn also keeps media ducked from the wake word to the end of the reply. duck_percent_custom false (the default) returns it to the engine's compiled default with no voice-turn hold. An out-of-range or non-integer duck_percent, a non-boolean duck_percent_custom, or duck_percent_custom true without duck_percent is rejected with 400 before any change. An unknown microphone_mix is rejected with 400. eq is an object with any subset of bass, low_mid, high_mid and treble (numbers -6 to 6 dB in steps of 0.5; bands left out keep their value) and preset (flat, bass_boost, treble_boost, vocal, loudness, late_night, warm or custom; a named preset sets its own four values, which bands sent with it override; the name is display only). boost_db (0, 3 or 6) sets the speaker boost ahead of the speaker protection. Both are persisted by audiod and published for the audio engine as tone.conf and boost.conf, absent while flat / 0 dB. An out-of-range, off-step or non-number band, an unknown band or preset, or a boost_db other than 0, 3 or 6 is rejected with 400 before any change. tts_voice selects the on-device voice and is only accepted while tts_engine is sherpa. In custom (Wyoming) or Home Assistant mode a tts_voice returns 409 and nothing in the request is applied; set the Wyoming voice through PUT /voice-pipeline instead. An over-long or malformed tts_voice returns 400.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
@@ -508,6 +508,9 @@
       "$ref": "#/components/responses/Success"
      },
      "400": {
+      "$ref": "#/components/responses/Error"
+     },
+     "409": {
       "$ref": "#/components/responses/Error"
      }
     }
@@ -1140,7 +1143,7 @@
      "Bluetooth"
     ],
     "summary": "Read Bluetooth controller, discovery, pairing, bond and profile-service state",
-    "description": "The response separates controller protocol capabilities from registered userspace profile services. Kernel RFCOMM, BNEP, or HIDP support alone does not make a profile service available. profile_state is pairing-only until SDP/profile services are installed and supervised. When the controller adapter is absent, the 200 response contains data.available=false and data.unavailable=true. The response includes address (live HCI address), address_factory (board-recorded address when available), and address_configured (persisted override; empty means no override).",
+    "description": "The response separates controller protocol capabilities from registered userspace profile services. Kernel RFCOMM, BNEP, or HIDP support alone does not make a profile service available. profile_state is pairing-only until SDP/profile services are installed and supervised. When the controller adapter is absent, the 200 response contains data.available=false and data.unavailable=true. The response includes address (live HCI address), address_factory (board-recorded address when available), and address_configured (persisted override; empty means no override). It also includes wall_clock {enabled, connected}: the Echo Wall Clock switch (default false) and whether a clock is connected; profile_services.rfcomm is true only while the switch is on and never affects profile_state.",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
@@ -1154,7 +1157,8 @@
     "tags": [
      "Bluetooth"
     ],
-    "summary": "Enable Bluetooth or update discoverable/connectable settings",
+    "summary": "Enable Bluetooth or update discoverable/connectable/wall_clock settings",
+    "description": "Send one boolean setting: enabled, discoverable, connectable, or wall_clock. wall_clock turns Echo Wall Clock support on or off (default off); while off btd publishes no SPP record, opens no RFCOMM channel 4 listener, dials nothing and does not poll timerd. btd stores the choice on /data.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
@@ -1273,6 +1277,31 @@
       "$ref": "#/components/responses/Success"
      },
      "400": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/bluetooth/clock-resync": {
+   "post": {
+    "tags": [
+     "Bluetooth"
+    ],
+    "summary": "Force the wall clock to re-set its time",
+    "description": "Sends the current local time to a connected Echo Wall Clock now, or clears the stored timeinfo so the next connect sends it. 503 when Echo Wall Clock support is off or btd does not answer; 501 when the backend has no Bluetooth. The clock answers a timeinfo by driving its hands from 12:00 to the given time, which takes about 204 seconds (12 x 17 s, measured), so use this after a daylight-saving change, a battery swap or a long power loss rather than routinely.",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/Csrf"
+     }
+    ],
+    "responses": {
+     "200": {
+      "$ref": "#/components/responses/Success"
+     },
+     "501": {
+      "$ref": "#/components/responses/Error"
+     },
+     "503": {
       "$ref": "#/components/responses/Error"
      }
     }
@@ -3104,7 +3133,7 @@
      "LED and buttons"
     ],
     "summary": "Read LED state",
-    "description": "Returns available LED state. On images without ledd, the 200 response contains data.available=false and data.unavailable=true. The data object also carries idle_mode and the sleep_light, output (effective_brightness/frame_load/max_load/limited/slew_limited) and music (active/grammar/mood/effect/session) objects, matching ledd status exactly.",
+    "description": "Returns available LED state. On images without ledd, the 200 response contains data.available=false and data.unavailable=true. The data object also carries idle_mode, listening_direction (boolean, the opt-in directional listening ring; false by default) and the sleep_light, output (effective_brightness/frame_load/max_load/limited/slew_limited) and music (active/grammar/mood/effect/session) objects, matching ledd status exactly.",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
@@ -3118,18 +3147,60 @@
     "tags": [
      "LED and buttons"
     ],
-    "summary": "Update LED colour, brightness or music visualizer preference",
+    "summary": "Update LED colour, brightness, music visualizer or listening direction preference",
+    "description": "All fields are optional. r/g/b (0-255) set the colour together, brightness is 0-100, visualizer_enabled is a boolean, and listening_direction (boolean, off by default) makes the wake and listening cue point a brighter segment of the Listening theme colour at the talker instead of the red wake pulse; ledd persists it. A non-boolean visualizer_enabled or listening_direction is rejected with 400 and nothing is applied.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
      }
     ],
     "requestBody": {
-     "$ref": "#/components/requestBodies/JsonObject"
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "r": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+         },
+         "g": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+         },
+         "b": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+         },
+         "brightness": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+         },
+         "visualizer_enabled": {
+          "type": "boolean"
+         },
+         "listening_direction": {
+          "type": "boolean"
+         }
+        }
+       }
+      }
+     }
     },
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
+     },
+     "400": {
+      "$ref": "#/components/responses/Error"
+     },
+     "501": {
+      "$ref": "#/components/responses/Error"
      }
     }
    }
@@ -3201,7 +3272,7 @@
      "LED and buttons"
     ],
     "summary": "Set the idle LED mode and idle auto-off (set_idle_mode)",
-    "description": "mode is required and must be one of off, indicator or always; a missing or unknown mode is 400. The default is indicator (the two front-centre pixels, green, 20% brightness, while idle and listening for the wake word). Optional auto_off_minutes (0, 5, 10, 30 or 60; 0 disables) turns the idle light off after that much inactivity; any other value is 400 and omitting it keeps the stored value. Mute, setup, errors, voice, playback and the sleep light are never suppressed. GET /led reports idle_auto_off_minutes and idle_asleep. Returns the extended LED state.",
+    "description": "mode is required and must be one of off, indicator, always or aurora; a missing or unknown mode is 400. The default is indicator (the two front-centre pixels, green, 20% brightness, while idle and listening for the wake word). always lights the whole ring in the saved colour, and aurora slowly cycles the whole ring through green, gold and amber (clear of the state colours) at the saved brightness. Optional auto_off_minutes (0, 5, 10, 30 or 60; 0 disables) turns the idle light off after that much inactivity; any other value is 400 and omitting it keeps the stored value. Mute, setup, errors, voice, playback and the sleep light are never suppressed. GET /led reports idle_auto_off_minutes and idle_asleep. Returns the extended LED state.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
@@ -4683,7 +4754,7 @@
      "System"
     ],
     "summary": "Set the timezone",
-    "description": "A POSIX TZ string such as CST6CDT,M3.2.0,M11.1.0; there is no zoneinfo database on the device, so IANA names are not accepted as timezone. name optionally records the IANA name for the picker. Angle-bracket names (<+04>-4) are stored as letters (LST-4). source home_assistant makes esphomed store the zone Home Assistant reports over ESPHome; timezone is optional then. Daemons that render or schedule by local time (including timerd, which reschedules pending alarms and reminders to the same local time) follow the change within seconds (applies: now); others at the next boot.",
+    "description": "A POSIX TZ string such as CST6CDT,M3.2.0,M11.1.0; there is no zoneinfo database on the device, so IANA names such as America/Chicago are rejected with 400 as timezone (libc would silently run on UTC). name optionally records the IANA name for the picker. Angle-bracket names (<+04>-4) are stored as letters (LST-4). source home_assistant makes esphomed store the zone Home Assistant reports over ESPHome; timezone is optional then. Daemons that render or schedule by local time (including timerd, which reschedules pending alarms and reminders to the same local time) follow the change within seconds (applies: now); others at the next boot.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
@@ -6877,6 +6948,15 @@
        "ready",
        "pending",
        "failed"
+      ]
+     },
+     "phase": {
+      "type": "string",
+      "description": "Which half of a pending transition is running: starting the requested pipeline, or rolling back to the previous one.",
+      "enum": [
+       "",
+       "starting",
+       "rolling-back"
       ]
      },
      "error": {

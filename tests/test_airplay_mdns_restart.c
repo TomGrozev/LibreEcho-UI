@@ -128,6 +128,27 @@ int main(void)
         assert(ctx.shairport_backoff_ms == SHAIRPORT_BACKOFF_MIN_MS);
     }
 
+    /* A stream whose metadata never said "playing" (Music Assistant in
+     * compatibility mode) still holds the session hook's marker: that alone
+     * must defer the Shairport Sync restart (LibreEcho-UI#513). */
+    {
+        struct airplay_ctx ctx;
+        char marker[96];
+        FILE *f;
+        memset(&ctx, 0, sizeof(ctx));
+        snprintf(ctx.volume_root, sizeof(ctx.volume_root), "%s", root);
+        snprintf(marker, sizeof(marker), "%s/airplay.active", root);
+        assert(!airplay_session_active(&ctx));
+        f = fopen(marker, "w");
+        assert(f);
+        fclose(f);
+        assert(airplay_session_active(&ctx));
+        unlink(marker);
+        assert(!airplay_session_active(&ctx));
+        ctx.playing = 1;
+        assert(airplay_session_active(&ctx));
+    }
+
     close(second);
     unlink(pidfile);
     unlink(bus);

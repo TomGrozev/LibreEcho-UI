@@ -385,10 +385,6 @@ static void publish_wake_event(struct waked_ipc *ipc,
 
     ++ipc->detected_count;
     ipc->last_event = *event;
-    if (le_wake_led_trigger(
-            &ipc->led, monotonic_nanoseconds()) != LE_ADAPTER_OK)
-        fprintf(stderr,
-                "waked: warning: unable to start wake LED indicator\n");
     fprintf(stderr,
             "waked: wake_event sample=%llu score=%.6f "
             "vad_score=%.3f playback=%s model=%s\n",
@@ -404,13 +400,22 @@ static void publish_wake_event(struct waked_ipc *ipc,
             (unsigned long long)event->detection_sample,
             event->score, event->vad_score,
             event->playback_active ? "true" : "false",
-            event->model_name) >= (int)sizeof(data))
-        return;
-    length = le_adapter_format_event(
-        message, sizeof(message), "wake_detected", data);
-    if (length < 0)
-        return;
-    send_to_wake_subscribers(ipc, message, length);
+            event->model_name) < (int)sizeof(data)) {
+        length = le_adapter_format_event(
+            message, sizeof(message), "wake_detected", data);
+        if (length >= 0)
+            send_to_wake_subscribers(ipc, message, length);
+    }
+    /*
+     * The LED cue comes after the event is out.  With the direction ring
+     * enabled it asks micd for the talker beam, a bounded but blocking
+     * socket round trip; HA and agentd start capture on this event, so a
+     * slow micd must delay only the light, never the turn.
+     */
+    if (le_wake_led_trigger(
+            &ipc->led, monotonic_nanoseconds()) != LE_ADAPTER_OK)
+        fprintf(stderr,
+                "waked: warning: unable to start wake LED indicator\n");
 }
 
 static uint64_t monotonic_milliseconds(void)

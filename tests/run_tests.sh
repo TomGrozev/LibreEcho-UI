@@ -48,7 +48,7 @@ sh tests/test_timezone_setup.sh
 sh tests/test_pycache_untracked.sh
 python3 tests/test_pr244_review_contract.py
 python3 tests/test_pr245_review_contract.py
-make build/test-network-health build/test-adapter-client-events build/test-gateway-probe build/test-networkd-health build/test-networkd-scan-security build/test-networkd-ap-scan build/test-nl80211-scan-transport build/test-bt-mgmt-events build/test-bt-pairing-events build/test-factory-reset
+make build/test-network-health build/test-adapter-client-events build/test-gateway-probe build/test-networkd-health build/test-networkd-scan-security build/test-networkd-ap-scan build/test-nl80211-scan-transport build/test-bt-mgmt-events build/test-bt-agt build/test-bt-gadget build/test-bt-spp-liveness build/test-bt-wall-clock build/test-bt-pairing-events build/test-factory-reset
 ./build/test-networkd-scan-security
 ./build/test-networkd-ap-scan
 ./build/test-nl80211-scan-transport
@@ -86,6 +86,10 @@ make build/test-backend-linux-wifi-emission build/test-thermal-zone-selection bu
 ./build/test-thermal-zone-selection
 ./build/test-light-sensor
 ./build/test-bt-mgmt-events
+./build/test-bt-agt
+./build/test-bt-gadget
+./build/test-bt-spp-liveness
+./build/test-bt-wall-clock
 ./build/test-bt-pairing-events
 python3 tests/test_networkd_health_integration.py
 python3 tests/test_backend_linux_wifi_contract.py
@@ -108,14 +112,14 @@ sh tests/test_bluetooth_enable_persistence.sh
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic \
     -Isrc -Isrc/adapter tests/test_bluetooth_status_capacity.c \
     src/adapter/bt_mgmt_events.c src/adapter/bt_pairing_events.c \
-    src/adapter/bt_adv_proxy.c \
+    src/adapter/bt_adv_proxy.c src/adapter/bt_gadget.c src/adapter/bt_agt.c \
     src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c \
     -o build/test-bluetooth-status-capacity
 ./build/test-bluetooth-status-capacity
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic \
     -Isrc -Isrc/adapter tests/test_bluetooth_bond_persistence.c \
     src/adapter/bt_mgmt_events.c src/adapter/bt_pairing_events.c \
-    src/adapter/bt_adv_proxy.c \
+    src/adapter/bt_adv_proxy.c src/adapter/bt_gadget.c src/adapter/bt_agt.c \
     src/adapter/adapter_server.c src/log.c \
     -o build/test-bluetooth-bond-persistence
 ./build/test-bluetooth-bond-persistence
@@ -123,6 +127,13 @@ make build/test-bt-adv-proxy
 ./build/test-bt-adv-proxy
 make build/test-esphome-ble-proxy
 ./build/test-esphome-ble-proxy
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -Isrc -Isrc/adapter tests/test_bluetooth_discoverable_order.c \
+    src/adapter/bt_mgmt_events.c src/adapter/bt_pairing_events.c \
+    src/adapter/bt_adv_proxy.c src/adapter/bt_gadget.c src/adapter/bt_agt.c \
+    src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c \
+    -o build/test-bluetooth-discoverable-order
+./build/test-bluetooth-discoverable-order
 make build/test-sdp-wire-format
 ./build/test-sdp-wire-format
 make build/test-avdtp-wire-format
@@ -141,7 +152,7 @@ grep -q '"SAVE_CONFIG\\n"' src/adapter/networkd.c
 sh tests/test_led_pattern_ownership.sh
 make build/libreecho-ledd build/libreecho-buttond
 python3 tests/test_buttond_led_restart.py
-make build/test-action-sample build/test-dnd-audio build/test-cue-rate-limit build/test-audiod-review build/test-led-night-review build/test-button-settings build/test-buttond-privacy build/test-buttond-events build/test-buttond-actions build/test-buttond-timing build/test-buttond-gesture build/test-watchdog-policy
+make build/test-action-sample build/test-dnd-audio build/test-cue-rate-limit build/test-audiod-review build/test-led-night-review build/test-button-settings build/test-alarm-time-consistency build/test-buttond-privacy build/test-buttond-events build/test-buttond-actions build/test-buttond-timing build/test-buttond-gesture build/test-watchdog-policy
 ./build/test-action-sample
 # Owner event sounds (#410): WAV conversion/store and audiod playback.
 make build/test-sound-store build/test-event-sound
@@ -152,6 +163,7 @@ make build/test-sound-store build/test-event-sound
 ./build/test-audiod-review
 ./build/test-led-night-review
 ./build/test-button-settings
+./build/test-alarm-time-consistency
 ./build/test-buttond-privacy
 ./build/test-buttond-events
 ./build/test-buttond-actions
@@ -159,8 +171,11 @@ make build/test-sound-store build/test-event-sound
 ./build/test-buttond-gesture
 make build/test-wake-led-profile
 ./build/test-wake-led-profile
+make build/test-listening-ring
+./build/test-listening-ring
 sh tests/test_voice_listening_led_profile.sh
 sh tests/test_startup_animation.sh
+python3 tests/test_web_startup_readiness.py
 ./build/test-watchdog-policy
 make build/libreecho-watchdogd
 sh tests/test_watchdogd_recovery.sh
@@ -222,6 +237,7 @@ node tests/test_timers_ui.js
 node tests/test_own_sounds_ui.js
 node tests/test_frontend_state_ui.js
 node tests/test_update_identity_ui.js
+node tests/test_device_name_ui.js
 node tests/test_timezone_ui.js
 node tests/test_baby_monitor_ui.js
 node tests/test_peer_pairing_ui.js
@@ -480,6 +496,8 @@ make build/test-timer-json
 ./build/test-timer-json
 make build/test-backend-linux-timers
 ./build/test-backend-linux-timers
+make build/test-backend-linux-simulate
+./build/test-backend-linux-simulate
 make build/test-backend-mock-timers
 ./build/test-backend-mock-timers
 make build/test-timer-persistence build/libreecho-audiod build/libreecho-timerd

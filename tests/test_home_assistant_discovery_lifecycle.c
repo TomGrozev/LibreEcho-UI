@@ -20,6 +20,13 @@
 #define LE_INIT_AIRPLAYD  "build/libreecho-ha-airplayd.init"
 #define LE_INIT_MDNSD     "build/libreecho-ha-mdnsd.init"
 #include "../src/api.c"
+/* The worker now runs under the job's deadline; these calls exercise the
+ * restart itself, so give each one the normal full budget. */
+static int restart_with_budget(const char *mode)
+{
+    return voice_pipeline_restart(mode, le_service_monotonic_ms() + voice_pipeline_restart_timeout_ms);
+}
+#define voice_pipeline_restart(mode) restart_with_budget(mode)
 
 #include <stdio.h>
 #include <stdlib.h>

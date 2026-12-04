@@ -13,11 +13,13 @@
 
 #include "adapter.h"
 #include "log.h"
+#include "../timezone.h"
 
 #include "bt_adv_proxy.h"
 #include "bt_mgmt_events.h"
 #include "bt_pairing_events.h"
 #include "bt_profile.h"
+#include "bt_gadget.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -49,6 +51,12 @@
 #endif
 #ifndef KEY_DB
 #define KEY_DB "/data/libreecho/config/bluetooth.keys"
+#endif
+#ifndef WALL_CLOCK_SETTING
+#define WALL_CLOCK_SETTING "/data/libreecho/config/bluetooth.wall-clock"
+#endif
+#ifndef WALL_CLOCK_KNOWN
+#define WALL_CLOCK_KNOWN "/data/libreecho/config/bluetooth.gadgets"
 #endif
 #define MEDIA_BUS_PATH "/run/libreecho-audio/media.pcm"
 
@@ -269,6 +277,9 @@ struct bt_context {
     int pairing_saved_connectable;
     int pairing_saved_discoverable;
     int pairing_saved_bondable;
+    /* Standalone discoverable enables connectable implicitly so the kernel
+     * accepts the request; remember it to undo it on disable. */
+    int discoverable_auto_connectable;
     int audio_sink_uuid_published;
     uint8_t discovery_type;
     unsigned int supported_settings;
@@ -290,6 +301,11 @@ struct bt_context {
     struct bt_pairing pairing;
     struct le_profiles profiles;
     int profiles_opened;
+    /* Wall-clock state pushed to Alexa Gadgets on SPP (bt_gadget.c).  Off
+     * unless the owner turned it on; then only known gadgets are dialled. */
+    struct le_gadget gadget;
+    int wall_clock_enabled;
+    struct le_gadget_known known_gadgets;
     /* Passive LE advertisement relay for esphomed (bt_adv_proxy.c). */
     struct bt_adv_ring adv;
     int proxy_started;
@@ -1162,6 +1178,31 @@ static void refresh_connected_rssi(struct bt_context *context)
     }
 }
 
+/*
+ * The wall clock becomes connectable but never opens the data channel: it
+ * waits to be called on RFCOMM 4 and answers once Discover arrives, so the
+ * partner opens the channel.  Only while the owner turned the clock on, and
+ * only to a known gadget (bt_gadget.h); the dial does not block.
+ */
+static void maybe_dial_gadget(struct bt_context *context,
+                              const uint8_t *address, uint8_t type)
+{
+    struct bt_device *device;
+    char text[18];
+
+    if (!context->profiles_opened ||
+        !le_profile_spp_enabled(&context->profiles))
+        return;
+    device = find_device(context, address, type);
+    if (!le_gadget_should_dial(&context->known_gadgets, address,
+                               device && device->paired,
+                               device ? device->name : NULL))
+        return;
+    address_text(address, text, sizeof(text));
+    if (le_profile_spp_connect(&context->profiles, address, type) == 0)
+        le_log_info("btd: dialling wall clock %s", text);
+}
+
 static void process_event(struct bt_context *context, uint16_t event,
                            const uint8_t *payload, size_t size)
 {
@@ -1236,6 +1277,7 @@ static void process_event(struct bt_context *context, uint16_t event,
             address_text(payload, address, sizeof(address));
             le_log_info("btd: MGMT device connected: address=%s type=%u",
                         address, payload[6]);
+            maybe_dial_gadget(context, payload, payload[6]);
         }
         return;
     case MGMT_EV_DEVICE_DISCONNECTED: {
@@ -1370,6 +1412,11 @@ static void process_event(struct bt_context *context, uint16_t event,
             size_t i;
             if (saved)
                 saved->paired = 1;
+            /* Bonded over a link that is already up (a first pairing):
+             * there is no new connect event to dial on, so dial now. */
+            if (saved && saved->connected)
+                maybe_dial_gadget(context, key->address.address,
+                                  key->address.type);
             for (i = 0; i < context->link_key_count; ++i)
                 if (memcmp(&context->link_keys[i].key.address, &key->address,
                            sizeof(key->address)) == 0)
@@ -1680,7 +1727,7 @@ static int status_json(struct bt_context *context, char *data, size_t size)
     char local_name[BT_NAME_MAX * 2];
     const char *profile_state;
     const char *profile_error;
-    int sdp = 0, a2dp = 0, avrcp = 0;
+    int sdp = 0, a2dp = 0, avrcp = 0, spp = 0;
     bonded[0] = '\0';
 
     if (hci_present() && (time(NULL) - context->last_info > 2))
@@ -1693,7 +1740,9 @@ static int status_json(struct bt_context *context, char *data, size_t size)
         sdp = le_profile_registered_sdp(&context->profiles);
         a2dp = le_profile_registered_a2dp_sink(&context->profiles);
         avrcp = le_profile_registered_avrcp(&context->profiles);
+        spp = le_profile_registered_spp(&context->profiles);
     }
+    /* SPP is the opt-in wall clock; base Bluetooth health ignores it. */
     if (sdp && a2dp && avrcp) {
         profile_state = "ready";
         profile_error = "SDP, A2DP sink, and AVRCP profile services registered";
@@ -1718,6 +1767,7 @@ static int status_json(struct bt_context *context, char *data, size_t size)
                     "\"bondable\":%s,\"profile_state\":\"%s\",\"profile_error\":\"%s\","
                     "\"profile_services\":{\"sdp\":%s,\"a2dp_sink\":%s,\"avrcp\":%s,"
                     "\"rfcomm\":%s,\"bnep\":%s,\"hidp\":%s}},"
+                    "\"wall_clock_enabled\":%s,\"wall_clock_connected\":%s,"
                     "\"pending_pairing\":",
                     context->enabled ? "up" :
                     context->activation_attempted ? "activation-attempted" :
@@ -1741,7 +1791,11 @@ static int status_json(struct bt_context *context, char *data, size_t size)
                     profile_state, profile_error,
                     sdp ? "true" : "false", a2dp ? "true" : "false",
                     avrcp ? "true" : "false",
-                    "false", "false", "false") != 0)
+                    spp ? "true" : "false", "false", "false",
+                    context->wall_clock_enabled ? "true" : "false",
+                    context->profiles_opened &&
+                        le_profile_spp_connected(&context->profiles)
+                        ? "true" : "false") != 0)
         return -1;
     if (!context->pairing.active) {
         if (append_text(data, size, &used, "null,\"known_devices\":[") != 0)
@@ -1957,6 +2011,17 @@ static int set_controller_setting(struct bt_context *context, uint16_t opcode,
                 ~MGMT_SETTING_DISCOVERABLE : ~MGMT_SETTING_BONDABLE;
     }
     return result;
+}
+
+/* Power-on makes the controller connectable on its own account. From then on
+ * connectable is not a side effect of a standalone discoverable request, so a
+ * later discoverable-off must leave it on. */
+static int set_connectable_on_power(struct bt_context *context)
+{
+    if (set_controller_setting(context, MGMT_OP_SET_CONNECTABLE, 1) != 0)
+        return -1;
+    context->discoverable_auto_connectable = 0;
+    return 0;
 }
 
 static int set_pairing_identity(struct bt_context *context)
@@ -2232,7 +2297,7 @@ static int handle_request(struct bt_context *context, char *message,
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
-        if (set_controller_setting(context, MGMT_OP_SET_CONNECTABLE, 1) != 0) {
+        if (set_connectable_on_power(context) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "hci0 connectable mode could not be enabled");
             return le_adapter_respond_err(response, response_size, id,
@@ -2313,6 +2378,41 @@ static int handle_request(struct bt_context *context, char *message,
                                            "advertisement batch too large");
         return le_adapter_respond_ok(response, response_size, id, batch);
     }
+    if (!strcmp(command, "clock_resync")) {
+        /*
+         * Re-set the clock now if it is connected, else on its next connect.
+         * Exposed as a button in the control centre for a DST change or a
+         * battery swap, without waiting for the half hour.
+         */
+        if (!context->profiles_opened ||
+            le_profile_spp_resync(&context->profiles) != 0)
+            return le_adapter_respond_err(response, response_size, id,
+                                          "Wall clock is turned off");
+        return le_adapter_respond_ok(response, response_size, id,
+                                     "{\"resync\":true}");
+    }
+    if (!strcmp(command, "set_wall_clock")) {
+        const char *flag = args ? json_value(args, "enabled") : NULL;
+        int enabled;
+
+        if (!flag || (strncmp(flag, "true", 4) && strncmp(flag, "false", 5)))
+            return le_adapter_respond_err(response, response_size, id,
+                                          "enabled must be boolean");
+        enabled = !strncmp(flag, "true", 4);
+        if (le_gadget_setting_save(WALL_CLOCK_SETTING, enabled) != 0)
+            return le_adapter_respond_err(response, response_size, id,
+                                          "Wall clock setting could not be stored");
+        context->wall_clock_enabled = enabled;
+        if (context->profiles_opened)
+            (void)le_profile_spp_enable(&context->profiles,
+                                        enabled ? &context->gadget : NULL);
+        if (!enabled)
+            le_gadget_init(&context->gadget);
+        le_log_info("btd: wall clock %s", enabled ? "on" : "off");
+        return le_adapter_respond_ok(response, response_size, id,
+                                     enabled ? "{\"wall_clock\":true}"
+                                             : "{\"wall_clock\":false}");
+    }
     if (!strcmp(command, "scan") || !strcmp(command, "scan_stop")) {
         if (!strcmp(command, "scan") && context->proxy_started) {
             /* Hand the radio from the relay to the UI scan. */
@@ -2367,6 +2467,10 @@ static int handle_request(struct bt_context *context, char *message,
                 if (device)
                     device->paired = device->connected = 0;
             }
+            if (le_gadget_known_remove(&context->known_gadgets,
+                                       address_info.address))
+                (void)le_gadget_known_save(&context->known_gadgets,
+                                           WALL_CLOCK_KNOWN);
             (void)remove_keys(context, address_info.address, address_info.type);
             (void)save_devices(context);
             return le_adapter_respond_ok(response, response_size, id,
@@ -2431,9 +2535,6 @@ static int handle_request(struct bt_context *context, char *message,
     }
     if (!strcmp(command, "set_connectable") || !strcmp(command, "set_discoverable")) {
         int enabled;
-        uint8_t payload[3];
-        uint16_t opcode = !strcmp(command, "set_connectable") ?
-                          MGMT_OP_SET_CONNECTABLE : MGMT_OP_SET_DISCOVERABLE;
         if (json_integer(args, "enabled", &enabled) != 0) {
             const char *p = json_value(args, "enabled");
             if (!p || (strncmp(p, "true", 4) && strncmp(p, "false", 5)))
@@ -2444,13 +2545,48 @@ static int handle_request(struct bt_context *context, char *message,
         if (enabled != 0 && enabled != 1)
             return le_adapter_respond_err(response, response_size, id,
                                            "enabled must be 0 or 1");
-        memset(payload, 0, sizeof(payload));
-        payload[0] = enabled ? 1 : 0;
-        if (controller_command(context, opcode, payload,
-                               opcode == MGMT_OP_SET_DISCOVERABLE ?
-                               sizeof(payload) : 1) != 0)
+        if (!strcmp(command, "set_discoverable")) {
+            int connectable =
+                (context->current_settings & MGMT_SETTING_CONNECTABLE) != 0;
+            /* The kernel clears discoverable whenever connectable is off, so
+             * a non-connectable controller is already not discoverable and
+             * the disable request needs no controller command. */
+            if (!enabled && !connectable)
+                return le_adapter_respond_ok(response, response_size, id,
+                                             "{\"changed\":false}");
+            /* The kernel rejects discoverable while the controller is not
+             * connectable, including the disable request.  Enable connectable
+             * first and restore the previous state afterwards, in the order
+             * pairing mode already uses. */
+            if (!connectable &&
+                set_controller_setting(context, MGMT_OP_SET_CONNECTABLE, 1) != 0)
+                return le_adapter_respond_err(response, response_size, id,
+                                               "Bluetooth controller setting failed");
+            if (set_controller_setting(context, MGMT_OP_SET_DISCOVERABLE, enabled) != 0) {
+                if (!connectable)
+                    (void)set_controller_setting(context, MGMT_OP_SET_CONNECTABLE, 0);
+                return le_adapter_respond_err(response, response_size, id,
+                                               "Bluetooth controller setting failed");
+            }
+            if (!enabled) {
+                if (context->discoverable_auto_connectable) {
+                    context->discoverable_auto_connectable = 0;
+                    if (set_controller_setting(context, MGMT_OP_SET_CONNECTABLE, 0) != 0)
+                        return le_adapter_respond_err(response, response_size, id,
+                                                       "Bluetooth controller setting failed");
+                }
+            } else if (!connectable) {
+                context->discoverable_auto_connectable = 1;
+            }
+            return le_adapter_respond_ok(response, response_size, id,
+                                         "{\"changed\":true}");
+        }
+        if (set_controller_setting(context, MGMT_OP_SET_CONNECTABLE, enabled) != 0)
             return le_adapter_respond_err(response, response_size, id,
                                            "Bluetooth controller setting failed");
+        context->discoverable_auto_connectable = 0;
+        if (!enabled)
+            context->current_settings &= ~MGMT_SETTING_DISCOVERABLE;
         return le_adapter_respond_ok(response, response_size, id,
                                      "{\"changed\":true}");
     }
@@ -2484,6 +2620,56 @@ static void drain_mgmt(struct bt_context *context)
             (void)process_packet(context, packet, (size_t)count, 0xffff, NULL,
                                  NULL);
     } while (count > 0);
+}
+
+/*
+ * Pull timerd's timer list and mirror it onto the clock.  timerd is the
+ * source of truth, so a timer set by voice, the web UI or Home Assistant all
+ * arrive here.  Only while a gadget session is open, and with a short I/O
+ * timeout: btd's loop also carries A2DP and must not wait on timerd.
+ */
+#define GADGET_TIMERD_TIMEOUT_MS 200
+
+static void sync_gadget_alerts(struct bt_context *context)
+{
+    struct le_adapter *timer;
+    char response[4096];
+
+    if (!context->profiles_opened ||
+        !le_profile_spp_session_open(&context->profiles))
+        return;
+    timer = le_adapter_connect(LE_ADAPTER_TIMER_SOCK, 100);
+    if (!timer)
+        return;
+    le_adapter_set_io_timeout(timer, GADGET_TIMERD_TIMEOUT_MS);
+    response[0] = '\0';
+    {
+        static int last_rc = -99;
+        int rc = le_adapter_call(timer, "list", "{}", response,
+                                 sizeof(response));
+
+        if (rc != last_rc) {
+            le_log_info("btd: timerd list rc=%d %s", rc,
+                        rc ? response : "");
+            last_rc = rc;
+        }
+        /* le_adapter_call() copies only the value of `data` into the
+         * buffer, without the key, so `response` already is timerd's JSON. */
+        if (rc == LE_ADAPTER_OK)
+            le_profile_spp_sync_alerts(&context->profiles, response);
+    }
+    le_adapter_close(timer);
+}
+
+/* A gadget answered Discover: from now on it is dialled when it connects. */
+static void remember_gadget(void *opaque, const uint8_t *address)
+{
+    struct bt_context *context = opaque;
+
+    if (le_gadget_known_add(&context->known_gadgets, address) &&
+        le_gadget_known_save(&context->known_gadgets, WALL_CLOCK_KNOWN) != 0)
+        le_log_warn("btd: known wall clocks could not be saved: %s",
+                    strerror(errno));
 }
 
 int main(int argc, char **argv)
@@ -2555,8 +2741,15 @@ int main(int argc, char **argv)
         set_controller_ready(1);
     }
     (void)load_keys_into_controller(&context);
+    le_gadget_init(&context.gadget);
+    context.wall_clock_enabled = le_gadget_setting_load(WALL_CLOCK_SETTING);
+    le_gadget_known_load(&context.known_gadgets, WALL_CLOCK_KNOWN);
     if (le_profile_open(&context.profiles, LIBREECHO_BT_NAME) == 0) {
         context.profiles_opened = 1;
+        context.profiles.gadget_answered = remember_gadget;
+        context.profiles.gadget_context = &context;
+        if (context.wall_clock_enabled)
+            (void)le_profile_spp_enable(&context.profiles, &context.gadget);
         le_profile_set_volume_handler(&context.profiles, apply_phone_volume,
                                       NULL);
         le_profile_set_local_volume(&context.profiles, read_master_volume());
@@ -2576,7 +2769,6 @@ int main(int argc, char **argv)
         int profile_count = 0;
         int profile_base = 2;
         int total;
-        int i;
 
         pollfds[0].fd = listener;
         pollfds[0].events = POLLIN;
@@ -2603,6 +2795,21 @@ int main(int argc, char **argv)
         if (profile_count)
             le_profile_poll_events(&context.profiles, pollfds + profile_base,
                                    fd_map, profile_count);
+        if (context.profiles_opened &&
+            le_profile_spp_enabled(&context.profiles)) {
+            (void)le_timezone_follow(NULL);
+            le_profile_spp_tick(&context.profiles, time(NULL));
+        }
+        {
+            /* One timer refresh per second; the clock's ring lags the
+             * countdown by at most that, which the reference accepts. */
+            static time_t next_alert_sync;
+
+            if (time(NULL) >= next_alert_sync) {
+                next_alert_sync = time(NULL) + 1;
+                sync_gadget_alerts(&context);
+            }
+        }
         if (context.profiles_opened) {
             /* Buttons, web UI and AirPlay move the master; the loop wakes per
              * media packet, so sample the file at most every 250 ms. */

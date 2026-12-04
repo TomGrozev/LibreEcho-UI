@@ -243,6 +243,24 @@ code=$(curl -sS -o /tmp/le-invalid-visualizer.out -w '%{http_code}' \
     -H 'Content-Type: application/json' \
     --data '{"visualizer_enabled":"yes"}')
 [ "$code" = 400 ]
+# Directional listening ring (PR #531): opt-in, so off until the owner sets it.
+curl -fsS "$URL/api/v1/led" | jq -e '.ok and .data.listening_direction == false' >/dev/null
+curl -fsS -X PUT "$URL/api/v1/led" -H "$CSRF" \
+    -H 'Content-Type: application/json' \
+    --data '{"listening_direction":true}' |
+    jq -e '.ok and .data.listening_direction == true and
+           .data.visualizer_enabled == true' >/dev/null
+curl -fsS "$URL/api/v1/led" | jq -e '.data.listening_direction == true' >/dev/null
+code=$(curl -sS -o /tmp/le-invalid-direction.out -w '%{http_code}' \
+    -X PUT "$URL/api/v1/led" -H "$CSRF" \
+    -H 'Content-Type: application/json' \
+    --data '{"listening_direction":"yes"}')
+[ "$code" = 400 ]
+curl -fsS "$URL/api/v1/led" | jq -e '.data.listening_direction == true' >/dev/null
+curl -fsS -X PUT "$URL/api/v1/led" -H "$CSRF" \
+    -H 'Content-Type: application/json' \
+    --data '{"listening_direction":false}' |
+    jq -e '.ok and .data.listening_direction == false' >/dev/null
 curl -fsS -X PUT "$URL/api/v1/led/profile" -H "$CSRF" \
     -H 'Content-Type: application/json' \
     --data '{"name":"listening","r":72,"g":216,"b":118,"brightness":80}' | \
@@ -285,6 +303,19 @@ curl -fsS "$URL/api/v1/bluetooth" | jq -e \
 curl -fsS -X PUT "$URL/api/v1/bluetooth" -H "$CSRF" -H 'Content-Type: application/json' --data '{"enabled":true}' | jq -e '.ok and .data.enabled == true' >/dev/null
 curl -fsS -X PUT "$URL/api/v1/bluetooth" -H "$CSRF" -H 'Content-Type: application/json' --data '{"connectable":false}' | jq -e '.ok and .data.capabilities.connectable == false' >/dev/null
 curl -fsS -X PUT "$URL/api/v1/bluetooth" -H "$CSRF" -H 'Content-Type: application/json' --data '{"discoverable":true}' | jq -e '.ok and .data.capabilities.discoverable == true' >/dev/null
+# Echo Wall Clock: off by default (no SPP), resync refused while off, the
+# switch round-trips, and resync is accepted (and CSRF-protected) while on.
+curl -fsS "$URL/api/v1/bluetooth" | jq -e '.data.wall_clock.enabled == false and .data.wall_clock.connected == false and .data.profile_services.rfcomm == false' >/dev/null
+code=$(curl -sS -o /tmp/le-clock-resync-off.out -w '%{http_code}' -X POST "$URL/api/v1/bluetooth/clock-resync" -H "$CSRF" -H 'Content-Type: application/json' --data '{}')
+[ "$code" = 503 ]
+jq -e '.ok == false and .data == null and (.error.code | type) == "string"' /tmp/le-clock-resync-off.out >/dev/null
+curl -fsS -X PUT "$URL/api/v1/bluetooth" -H "$CSRF" -H 'Content-Type: application/json' --data '{"wall_clock":true}' | jq -e '.ok and .data.wall_clock.enabled == true and .data.profile_state == "pairing-only"' >/dev/null
+code=$(curl -sS -o /tmp/le-clock-resync-csrf.out -w '%{http_code}' -X POST "$URL/api/v1/bluetooth/clock-resync" -H 'Content-Type: application/json' --data '{}')
+[ "$code" = 403 ]
+curl -fsS -X POST "$URL/api/v1/bluetooth/clock-resync" -H "$CSRF" -H 'Content-Type: application/json' --data '{}' | jq -e '.ok and .data.resynced == true' >/dev/null
+code=$(curl -sS -o /tmp/le-clock-resync-get.out -w '%{http_code}' "$URL/api/v1/bluetooth/clock-resync")
+[ "$code" != 200 ]
+curl -fsS -X PUT "$URL/api/v1/bluetooth" -H "$CSRF" -H 'Content-Type: application/json' --data '{"wall_clock":false}' | jq -e '.ok and .data.wall_clock.enabled == false and .data.profile_services.rfcomm == false' >/dev/null
 curl -fsS -X POST "$URL/api/v1/bluetooth/scan" -H "$CSRF" -H 'Content-Type: application/json' --data '{}' | jq -e '.ok and .data.scanning == true' >/dev/null
 # Starting a scan clears the previous results; the device is only discovered,
 # and so only pairable, once the scan has ended on its own.
@@ -554,8 +585,39 @@ done
 curl -fsS "$URL/api/v1/audio" | grep -q '"reply_volume":35,"reply_volume_custom":true'
 curl -fsS "$URL/api/v1/audio" | grep -q "\"data\":{\"volume\":$master,"
 curl -fsS -X PUT "$URL/api/v1/audio" -H "$CSRF" -H 'Content-Type: application/json' --data '{"reply_volume_custom":false}' | grep -q "\"reply_volume\":$master,\"reply_volume_custom\":false"
+# Media duck level: engine default until set, own percent, back to default, validated.
+curl -fsS "$URL/api/v1/audio" | grep -q '"duck_percent_custom":false'
+curl -fsS -X PUT "$URL/api/v1/audio" -H "$CSRF" -H 'Content-Type: application/json' --data '{"duck_percent":5}' | grep -q '"duck_percent":5,"duck_percent_custom":true'
+# A bad duck level is rejected before any other field in the same request is applied.
+for bad in '{"duck_percent":101}' '{"duck_percent":-1}' '{"duck_percent":"low"}' '{"duck_percent":5.5}' '{"duck_percent_custom":true}' '{"duck_percent_custom":"no"}' '{"volume":7,"duck_percent":101}'; do
+  code=$(curl -sS -o /tmp/le-duck-invalid.out -w '%{http_code}' -X PUT "$URL/api/v1/audio" -H "$CSRF" -H 'Content-Type: application/json' --data "$bad")
+  [ "$code" = 400 ] || { echo "duck percent accepted $bad ($code)" >&2; exit 1; }
+done
+curl -fsS "$URL/api/v1/audio" | grep -q '"duck_percent":5,"duck_percent_custom":true'
+curl -fsS -X PUT "$URL/api/v1/audio" -H "$CSRF" -H 'Content-Type: application/json' --data '{"duck_percent_custom":false}' | grep -q '"duck_percent_custom":false'
 code=$(curl -sS -o /tmp/le-voice-invalid.out -w '%{http_code}' -X PUT "$URL/api/v1/audio" -H "$CSRF" -H 'Content-Type: application/json' --data '{"tts_voice":"not-a-voice"}')
 [ "$code" = 400 ]
+# #63: /audio reports the engine that actually speaks. The local picker only
+# applies to the on-device engine; over Wyoming or Home Assistant a voice change
+# there would be a silent no-op, so it is refused and nothing is written.
+curl -fsS "$URL/api/v1/audio" | jq -e '.data.tts_engine == "sherpa" and .data.tts_voice_settings == "audio" and .data.tts_voice == "northern-male" and (.data.tts_voices | length == 2)' >/dev/null
+code=$(curl -sS -o /tmp/le-voice-long.out -w '%{http_code}' -X PUT "$URL/api/v1/audio" -H "$CSRF" -H 'Content-Type: application/json' --data '{"tts_voice":"a-voice-id-that-is-far-longer-than-the-limit"}')
+[ "$code" = 400 ]
+voice_local_only=$(curl -fsS "$URL/api/v1/privacy" | jq -r '.data.local_only')
+curl -fsS -X PUT "$URL/api/v1/privacy" -H "$CSRF" -H 'Content-Type: application/json' --data '{"local_only":false}' >/dev/null
+curl -fsS -X PUT "$URL/api/v1/voice-pipeline" -H "$CSRF" -H 'Content-Type: application/json' \
+    --data '{"mode":"custom","stt_wyoming_uri":"tcp://127.0.0.1:10300","stt_model":"whisper-small","tts_wyoming_uri":"tcp://127.0.0.1:10200","tts_voice":"en_US-hfc_female-medium"}' >/dev/null
+curl -fsS "$URL/api/v1/audio" | jq -e '.data.tts_engine == "wyoming" and .data.tts_voice_settings == "voice-pipeline" and .data.tts_voice == "en_US-hfc_female-medium" and .data.tts_voices == [{"id":"en_US-hfc_female-medium","name":"en_US-hfc_female-medium"}]' >/dev/null
+code=$(curl -sS -o /tmp/le-voice-wyoming.out -w '%{http_code}' -X PUT "$URL/api/v1/audio" -H "$CSRF" -H 'Content-Type: application/json' --data '{"tts_voice":"southern-female"}')
+[ "$code" = 409 ]
+jq -e '.ok == false and (.error.message | test("Integrations"))' /tmp/le-voice-wyoming.out >/dev/null
+# Other /audio fields in the same body are not applied either when the voice is refused.
+code=$(curl -sS -o /tmp/le-voice-wyoming2.out -w '%{http_code}' -X PUT "$URL/api/v1/audio" -H "$CSRF" -H 'Content-Type: application/json' --data '{"volume":11,"tts_voice":"southern-female"}')
+[ "$code" = 409 ]
+curl -fsS "$URL/api/v1/audio" | jq -e '.data.volume != 11' >/dev/null
+curl -fsS -X PUT "$URL/api/v1/voice-pipeline" -H "$CSRF" -H 'Content-Type: application/json' --data '{"mode":"local"}' >/dev/null
+curl -fsS "$URL/api/v1/audio" | jq -e '.data.tts_engine == "sherpa" and .data.tts_voice == "northern-male"' >/dev/null
+curl -fsS -X PUT "$URL/api/v1/privacy" -H "$CSRF" -H 'Content-Type: application/json' --data "{\"local_only\":$voice_local_only}" >/dev/null
 # Microphone mixing: beamformer by default, persisted choice, unknown mode rejected.
 curl -fsS "$URL/api/v1/audio" | grep -q '"microphone_mix":"beamformer"'
 curl -fsS -X PUT "$URL/api/v1/audio" -H "$CSRF" -H 'Content-Type: application/json' --data '{"microphone_mix":"average"}' | grep -q '"microphone_mix":"average"'
