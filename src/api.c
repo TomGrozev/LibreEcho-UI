@@ -305,6 +305,55 @@ static int run_init_command(const char *path, const char *arg)
     argv[2] = NULL;
     return le_service_command(path, argv) ? LE_IO : LE_OK;
 }
+/* One init script under the voice restart's overall deadline. There is no
+ * per-command bound: agentd's `start` waits for its dependency sockets, and a
+ * fixed cap would kill a start that is merely slow. The script's own group is
+ * stopped by le_service_command_timeout when the deadline passes, before this
+ * tracked child can exit and let a rollback race it. */
+/* In the restart worker: the write end of the pipe on which it reports the
+   process group of the init script it is running (0 once that is reaped), so
+   the web daemon can stop the script too if it has to kill the worker. */
+static int voice_pipeline_report_fd = -1;
+/* In the restart worker: set once a step ran into the job's deadline, so the
+   worker can report the timeout itself through its exit status. */
+static int voice_pipeline_deadline_hit;
+static void voice_pipeline_report_script(pid_t pgid, void *arg)
+{
+    ssize_t n;
+
+    (void)arg;
+    if (voice_pipeline_report_fd < 0)
+        return;
+    do
+        n = write(voice_pipeline_report_fd, &pgid, sizeof(pgid));
+    while (n < 0 && errno == EINTR);
+}
+static int run_init_command_within(const char *path, const char *arg,
+                                   long long deadline, int *timed_out)
+{
+    const char *argv[3];
+    long long remaining = deadline - le_service_monotonic_ms();
+    int rc;
+
+    if (remaining <= 0) {
+        *timed_out = 1;
+        return LE_IO;
+    }
+    argv[0] = path;
+    argv[1] = arg;
+    argv[2] = NULL;
+    rc = le_service_command_watch(path, argv, (unsigned int)remaining,
+                                  voice_pipeline_report_script, NULL);
+    if (rc == LE_SERVICE_TIMED_OUT)
+        *timed_out = 1;
+    return rc ? LE_IO : LE_OK;
+}
+static int run_init_command_until(const char *path, const char *arg,
+                                  long long deadline)
+{
+    return run_init_command_within(path, arg, deadline,
+                                   &voice_pipeline_deadline_hit);
+}
 static int setup_startup_ready_valid(const char *path)
 {
     FILE *f;
@@ -410,17 +459,22 @@ static int setup_activate_installed_features(struct api_context *c)
  * every time the pipeline mode changed. The supervisor renders its records from
  * the persisted pipeline mode and integration bit, so one restart is the whole
  * refresh. The refresh stays best-effort: its failure must never fail or roll
- * back the caller's configuration transition. */
-static int refresh_home_assistant_discovery(void)
+ * back the caller's configuration transition. It runs inside the restart job,
+ * so it is bounded by what is left of the job's deadline, and running out of
+ * time here does not make the transition a timeout. */
+static int refresh_home_assistant_discovery(long long deadline)
 {
+    int ignored = 0;
+
     if (access(LE_INIT_MDNSD, X_OK) < 0)
         return LE_IO;
     /* Probe before acting. The supervisor is the only responder on the image,
      * so a healthy one already advertises the new state and a restart would
      * only drop every record while it comes back. */
-    if (run_init_command(LE_INIT_MDNSD, "status") == LE_OK)
+    if (run_init_command_within(LE_INIT_MDNSD, "status", deadline,
+                                &ignored) == LE_OK)
         return LE_OK;
-    return run_init_command(LE_INIT_MDNSD, "start");
+    return run_init_command_within(LE_INIT_MDNSD, "start", deadline, &ignored);
 }
 static int valid_pipeline_token(const char *value)
 {
@@ -454,6 +508,28 @@ static int valid_pipeline_token(const char *value)
 /* Only one pipeline restart may be outstanding. The child is deliberately
  * retained as a direct child so the parent can reap it and report failures;
  * detached workers cannot be bounded or observed by the API process. */
+#ifndef LE_VOICE_PIPELINE_RESTART_TIMEOUT_MS
+/* agentd's `start` may wait AGENT_DEPENDENCY_TIMEOUT_SECONDS (90 s) for its
+   dependency sockets (init/libreecho-agentd.init), so the job deadline sits
+   above it. */
+#define LE_VOICE_PIPELINE_RESTART_TIMEOUT_MS 120000
+#endif
+/* How long the tracked child gets to stop its own script group after the
+   deadline before the tick kills the child itself. le_service_command_timeout
+   spends up to two seconds there (SIGTERM grace, then SIGKILL); the tick must
+   not get there first or a rollback could start while a script is alive. */
+#define LE_VOICE_PIPELINE_RESTART_ESCALATE_MS 3000
+/* Grace between the tick's SIGTERM and its SIGKILL. The tick never waits for
+   the group: it signals, returns, and checks again on a later tick, so the web
+   daemon's event loop is not held while a wedged worker dies. */
+#define LE_VOICE_PIPELINE_RESTART_KILL_GRACE_MS 1000
+/* Worker exit status for a job that ran into its deadline. The worker decides
+   this itself: the parent only reaps on a tick, up to a second late, so the
+   reap time cannot tell a late success from a timeout. */
+#define LE_VOICE_PIPELINE_EXIT_TIMED_OUT 3
+/* The job's overall budget; a variable so a host test can shorten it. */
+static long long voice_pipeline_restart_timeout_ms =
+    LE_VOICE_PIPELINE_RESTART_TIMEOUT_MS;
 static pid_t voice_pipeline_restart_pid = -1;
 static int voice_pipeline_restart_result = LE_OK;
 /* Snapshot only voice-owned state. Restoring a whole api_context would lose
@@ -465,8 +541,109 @@ struct voice_transition_snapshot {
 };
 static struct voice_transition_snapshot voice_transition;
 static int voice_pipeline_rolling_back;
+static int voice_pipeline_rollback_needed;   /* forward failed; rollback not launched yet */
 static int voice_pipeline_rollback_failed;
-static int voice_pipeline_restart(const char *mode);
+static int voice_pipeline_restart_timed_out;
+static long long voice_pipeline_restart_deadline_ms;
+static long long voice_pipeline_restart_escalate_ms;
+/* 0 until the tick escalates, 1 once SIGTERM was sent, 2 once SIGKILL was. */
+static int voice_pipeline_restart_kill_stage;
+/* In the web daemon: the read end of the worker's report pipe, and the init
+   script process group it last reported (0 when none is running). */
+static int voice_pipeline_script_fd = -1;
+static pid_t voice_pipeline_script_pgid;
+static int voice_pipeline_restart(const char *mode, long long deadline);
+
+static void voice_pipeline_script_poll(void)
+{
+    pid_t pgid;
+
+    if (voice_pipeline_script_fd < 0)
+        return;
+    while (read(voice_pipeline_script_fd, &pgid, sizeof(pgid)) ==
+           (ssize_t)sizeof(pgid))
+        voice_pipeline_script_pgid = pgid;
+}
+
+/* The worker is gone. If it died while an init script it started was still
+   running, that script leads its own process group, which killing the worker
+   did not reach: kill it too, before a rollback can start another script. The
+   group is not reused while it has a member, and this runs as soon as the
+   worker is reaped. */
+static void voice_pipeline_script_release(void)
+{
+    voice_pipeline_script_poll();
+    if (voice_pipeline_script_pgid > 0)
+        (void)kill(-voice_pipeline_script_pgid, SIGKILL);
+    voice_pipeline_script_pgid = 0;
+    if (voice_pipeline_script_fd >= 0)
+        close(voice_pipeline_script_fd);
+    voice_pipeline_script_fd = -1;
+}
+
+/*
+ * Fork a restart worker (forward or rollback). The worker is forked from the
+ * web daemon and would otherwise keep its handlers: main.c's SIGTERM/SIGINT
+ * handler only clears a flag, so the tick's SIGTERM would do nothing, and the
+ * server's SIGCHLD reaper must not run inside the worker. Both are reset to
+ * the default straight after fork, before the worker does anything else.
+ */
+static pid_t voice_pipeline_worker_fork(void)
+{
+    int report[2] = { -1, -1 };
+    pid_t child;
+
+    if (pipe(report) == 0) {
+        (void)fcntl(report[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(report[1], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(report[0], F_SETFL, O_NONBLOCK);
+    } else {
+        report[0] = report[1] = -1;
+    }
+    child = fork();
+    if (child == 0) {
+        sigset_t unblock;
+
+        (void)signal(SIGTERM, SIG_DFL);
+        (void)signal(SIGINT, SIG_DFL);
+        (void)signal(SIGCHLD, SIG_DFL);
+        sigemptyset(&unblock);
+        sigaddset(&unblock, SIGTERM);
+        sigaddset(&unblock, SIGINT);
+        sigaddset(&unblock, SIGCHLD);
+        (void)sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+        (void)setpgid(0, 0);
+        if (report[0] >= 0)
+            close(report[0]);
+        if (voice_pipeline_script_fd >= 0)
+            close(voice_pipeline_script_fd);
+        voice_pipeline_script_fd = -1;
+        voice_pipeline_report_fd = report[1];
+        voice_pipeline_deadline_hit = 0;
+        return 0;
+    }
+    if (report[1] >= 0)
+        close(report[1]);
+    if (child < 0) {
+        if (report[0] >= 0)
+            close(report[0]);
+        return child;
+    }
+    voice_pipeline_script_release();
+    voice_pipeline_script_fd = report[0];
+    voice_pipeline_script_pgid = 0;
+    return child;
+}
+
+/* Start tracking a worker forked for a job that ends at `deadline`. */
+static void voice_pipeline_track(pid_t child, long long deadline)
+{
+    voice_pipeline_restart_pid = child;
+    voice_pipeline_restart_deadline_ms = deadline;
+    voice_pipeline_restart_escalate_ms = deadline +
+        LE_VOICE_PIPELINE_RESTART_ESCALATE_MS;
+    voice_pipeline_restart_kill_stage = 0;
+}
 static int esphome_satellite_ready(void);
 static void voice_transition_capture(struct api_context *c)
 {
@@ -504,72 +681,155 @@ static void voice_transition_restore(void)
 }
 
 
-static int voice_pipeline_restart_reap(void)
+/*
+ * Move the tracked restart job forward without blocking.
+ *
+ * Collecting a finished child is safe from any request. Starting the rollback
+ * is not: it restores persisted intent and forks a second restart, so a request
+ * path must never do it. `allow_rollback` is 1 only in the once-a-second server
+ * tick, the single driver of a rollback.
+ */
+static int voice_pipeline_restart_advance(int allow_rollback)
 {
     int status;
     pid_t result;
+    long long now;
 
-    if (voice_pipeline_restart_pid <= 0)
-        return voice_pipeline_restart_result;
-    result = waitpid(voice_pipeline_restart_pid, &status, WNOHANG);
-    if (result == 0)
-        return LE_BUSY;
-    voice_pipeline_restart_pid = -1;
-    if (voice_pipeline_rolling_back) {
-        if(result<0||!WIFEXITED(status)||WEXITSTATUS(status)!=0)
-            voice_pipeline_rollback_failed=1;
-        voice_pipeline_rolling_back=0;
-        voice_transition.context=NULL;
-        return voice_pipeline_restart_result;
-    }
-    if (result < 0 || !WIFEXITED(status)) {
-        voice_pipeline_restart_result = LE_IO;
-    } else if (WEXITSTATUS(status) == 0) {
-        voice_pipeline_restart_result = LE_OK;
-    } else if (WEXITSTATUS(status) == 2) {
-        voice_pipeline_restart_result = LE_NOT_SUPPORTED;
-    } else {
-        voice_pipeline_restart_result = LE_IO;
-    }
-    if(voice_transition.context && voice_pipeline_restart_result!=LE_OK){
-        pid_t child;
-        voice_transition_restore();
-        if(persist_configuration(voice_transition.context)!=LE_OK){
-            voice_pipeline_rollback_failed=1;voice_transition.context=NULL;
+    if (voice_pipeline_restart_pid > 0) {
+        int escalated = voice_pipeline_restart_kill_stage;
+
+        result = waitpid(voice_pipeline_restart_pid, &status, WNOHANG);
+        now = le_service_monotonic_ms();
+        if (result == 0) {
+            /* The child enforces the same deadline on its own script group,
+               so it normally exits just after it. Escalating is the backstop
+               for a child wedged outside a service command; give it the grace
+               it needs to stop that script group first. One step per tick:
+               SIGTERM, then SIGKILL a grace later if it is still there, each
+               to the worker's group and to the init script group it reported.
+               The waitpid above reaps it on a later tick or request. */
+            if (allow_rollback && voice_pipeline_restart_escalate_ms &&
+                now >= voice_pipeline_restart_escalate_ms) {
+                int sig = voice_pipeline_restart_kill_stage ? SIGKILL : SIGTERM;
+
+                voice_pipeline_script_poll();
+                le_service_group_signal(voice_pipeline_restart_pid, sig);
+                if (voice_pipeline_script_pgid > 0)
+                    (void)kill(-voice_pipeline_script_pgid, sig);
+                if (sig == SIGTERM) {
+                    voice_pipeline_restart_kill_stage = 1;
+                    voice_pipeline_restart_escalate_ms =
+                        now + LE_VOICE_PIPELINE_RESTART_KILL_GRACE_MS;
+                } else {
+                    voice_pipeline_restart_kill_stage = 2;
+                    voice_pipeline_restart_escalate_ms = 0;
+                }
+            }
+            return LE_BUSY;
+        }
+        voice_pipeline_script_release();
+        voice_pipeline_restart_pid = -1;
+        voice_pipeline_restart_deadline_ms = 0;
+        voice_pipeline_restart_escalate_ms = 0;
+        voice_pipeline_restart_kill_stage = 0;
+        if (voice_pipeline_rolling_back) {
+            if (result < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                voice_pipeline_rollback_failed = 1;
+            voice_pipeline_rolling_back = 0;
+            voice_transition.context = NULL;
             return voice_pipeline_restart_result;
         }
-        child=fork();
-        if(child==0){
-            if(voice_transition.context->config_path[0]&&setenv("LE_CONFIG_PATH",voice_transition.context->config_path,1))_exit(1);
-            _exit(voice_pipeline_restart(voice_transition.mode)==LE_OK?0:1);
+        /* The worker's own exit status says whether it timed out; a worker
+           that the tick had to kill timed out too. When the tick reaps it is
+           irrelevant: a success reaped a second late is still a success. */
+        if (result < 0) {
+            voice_pipeline_restart_result = LE_IO;
+        } else if (!WIFEXITED(status)) {
+            voice_pipeline_restart_result = LE_IO;
+            if (escalated)
+                voice_pipeline_restart_timed_out = 1;
+        } else if (WEXITSTATUS(status) == 0) {
+            voice_pipeline_restart_result = LE_OK;
+        } else if (WEXITSTATUS(status) == 2) {
+            voice_pipeline_restart_result = LE_NOT_SUPPORTED;
+        } else {
+            voice_pipeline_restart_result = LE_IO;
+            if (WEXITSTATUS(status) == LE_VOICE_PIPELINE_EXIT_TIMED_OUT)
+                voice_pipeline_restart_timed_out = 1;
         }
-        if(child<0){voice_pipeline_rollback_failed=1;voice_transition.context=NULL;}
-        else{voice_pipeline_restart_pid=child;voice_pipeline_rolling_back=1;}
-    }else voice_transition.context=NULL;
+        if (voice_transition.context && voice_pipeline_restart_result != LE_OK)
+            voice_pipeline_rollback_needed = 1;
+        else
+            voice_transition.context = NULL;
+    }
+    if (!voice_pipeline_rollback_needed || !allow_rollback)
+        return voice_pipeline_restart_result;
+    {
+        pid_t child;
+        long long deadline;
+
+        /* Forward transition failed: restore the saved snapshot and run it
+           again. The restore and persist happen here, never from a GET. */
+        voice_pipeline_rollback_needed = 0;
+        voice_transition_restore();
+        if (persist_configuration(voice_transition.context) != LE_OK) {
+            voice_pipeline_rollback_failed = 1;
+            voice_transition.context = NULL;
+            return voice_pipeline_restart_result;
+        }
+        deadline = le_service_monotonic_ms() + voice_pipeline_restart_timeout_ms;
+        child = voice_pipeline_worker_fork();
+        if (child == 0) {
+            if (voice_transition.context->config_path[0] &&
+                setenv("LE_CONFIG_PATH", voice_transition.context->config_path, 1))
+                _exit(1);
+            _exit(voice_pipeline_restart(voice_transition.mode, deadline) == LE_OK
+                  ? 0 : 1);
+        }
+        if (child < 0) {
+            voice_pipeline_rollback_failed = 1;
+            voice_transition.context = NULL;
+        } else {
+            voice_pipeline_track(child, deadline);
+            voice_pipeline_rolling_back = 1;
+        }
+    }
     return voice_pipeline_restart_result;
 }
 
 static int voice_pipeline_restart_pending(void)
 {
-    (void)voice_pipeline_restart_reap();
-    return voice_pipeline_restart_pid > 0;
+    (void)voice_pipeline_restart_advance(0);
+    return voice_pipeline_restart_pid > 0 || voice_pipeline_rollback_needed;
 }
 
 static const char *voice_pipeline_restart_state(void)
 {
-    int result = voice_pipeline_restart_reap();
-
-    if (voice_pipeline_restart_pid > 0 || result == LE_BUSY)
+    /* A read must not fork or persist. The server tick (api_tick) and the
+       request-path reap advance the job; this only reports what they left. */
+    if (voice_pipeline_restart_pid > 0 || voice_pipeline_rollback_needed)
         return "pending";
-    return result == LE_OK ? "ready" : "failed";
+    return voice_pipeline_restart_result == LE_OK ? "ready" : "failed";
+}
+
+static const char *voice_pipeline_restart_phase(void)
+{
+    if (voice_pipeline_rollback_needed || voice_pipeline_rolling_back)
+        return "rolling-back";
+    if (voice_pipeline_restart_pid > 0)
+        return "starting";
+    return "";
 }
 
 static const char *voice_pipeline_restart_error(void)
 {
-    if (voice_pipeline_restart_pid > 0 || voice_pipeline_restart_result == LE_OK)
+    if (voice_pipeline_restart_pid > 0 || voice_pipeline_rollback_needed ||
+        voice_pipeline_restart_result == LE_OK)
         return "";
-    if(voice_pipeline_rollback_failed)
+    if (voice_pipeline_rollback_failed)
         return "Voice pipeline transition failed; previous pipeline could not be restored";
+    if (voice_pipeline_restart_timed_out)
+        return "Voice pipeline transition timed out";
     return voice_pipeline_restart_result == LE_NOT_SUPPORTED
         ? "Home Assistant voice pipeline is not installed"
         : "Voice pipeline daemon restart failed";
@@ -587,23 +847,23 @@ static const char *voice_pipeline_restart_error(void)
  * until the device was rebooted. A failure to stop is a reason to report an
  * error, never a reason to skip the restart.
  */
-static int voice_pipeline_restart(const char *mode)
+static int voice_pipeline_restart(const char *mode, long long deadline)
 {
     int failed = 0, satellite_stop_failed = 0;
     const int ha = !strcmp(mode, "home-assistant");
 
-    if (access(LE_INIT_AGENTD,X_OK)==0 && run_init_command(LE_INIT_AGENTD, "stop"))
+    if (access(LE_INIT_AGENTD,X_OK)==0 && run_init_command_until(LE_INIT_AGENTD, "stop", deadline))
         failed = 1;
-    if (access(LE_INIT_STTD,X_OK)==0 && run_init_command(LE_INIT_STTD, "stop"))
+    if (access(LE_INIT_STTD,X_OK)==0 && run_init_command_until(LE_INIT_STTD, "stop", deadline))
         failed = 1;
     /* Restarted in every mode: its engine follows the saved mode (a Custom
        Wyoming client versus the local model), and in Home Assistant mode it
        still speaks reminders and the announce action. In that mode a ttsd
        that will not stop or start never blocks the satellite. */
-    if (access(LE_INIT_TTSD,X_OK)==0 && run_init_command(LE_INIT_TTSD, "stop") && !ha)
+    if (access(LE_INIT_TTSD,X_OK)==0 && run_init_command_until(LE_INIT_TTSD, "stop", deadline) && !ha)
         failed = 1;
     if (access(LE_INIT_ESPHOMED, X_OK) == 0 &&
-        run_init_command(LE_INIT_ESPHOMED, "stop"))
+        run_init_command_until(LE_INIT_ESPHOMED, "stop", deadline))
         failed = satellite_stop_failed = 1;
 
     if (ha) {
@@ -611,28 +871,33 @@ static int voice_pipeline_restart(const char *mode)
         if (access(LE_INIT_ESPHOMED, X_OK) < 0)
             return LE_NOT_SUPPORTED;
         if(failed)return LE_IO;
-        if (run_init_command(LE_INIT_ESPHOMED, "start"))
+        if (run_init_command_until(LE_INIT_ESPHOMED, "start", deadline))
             return LE_IO;
         /* Best effort: the tts feature may be absent or disabled by policy. */
         if (access(LE_INIT_TTSD, X_OK) == 0)
-            (void)run_init_command(LE_INIT_TTSD, "start");
+            (void)run_init_command_until(LE_INIT_TTSD, "start", deadline);
+        /* Up to five seconds for the satellite to report ready, never past
+           the job's deadline. */
         for(tick=0;tick<50;tick++){
+            long long left;
             if(esphome_satellite_ready()){
-                (void)refresh_home_assistant_discovery();return LE_OK;
+                (void)refresh_home_assistant_discovery(deadline);return LE_OK;
             }
-            {struct timespec delay={0,100000000L};nanosleep(&delay,NULL);}
+            left=deadline-le_service_monotonic_ms();
+            if(left<=0){voice_pipeline_deadline_hit=1;break;}
+            {struct timespec delay={0,(long)(left<100?left:100)*1000000L};nanosleep(&delay,NULL);}
         }
         return LE_IO;
     }
     /* Never activate the local owner while HA may still own the audio path. */
     if(satellite_stop_failed)return LE_IO;
-    if (run_init_command(LE_INIT_STTD, "start"))
+    if (run_init_command_until(LE_INIT_STTD, "start", deadline))
         failed = 1;
-    if (run_init_command(LE_INIT_TTSD, "start"))
+    if (run_init_command_until(LE_INIT_TTSD, "start", deadline))
         failed = 1;
-    if (run_init_command(LE_INIT_AGENTD, "start"))
+    if (run_init_command_until(LE_INIT_AGENTD, "start", deadline))
         failed = 1;
-    (void)refresh_home_assistant_discovery();
+    (void)refresh_home_assistant_discovery(deadline);
     return failed ? LE_IO : LE_OK;
 }
 
@@ -649,9 +914,10 @@ static int apply_voice_pipeline_mode(const char *mode)
 {
     int result;
     pid_t child;
+    long long deadline;
 
-    result = voice_pipeline_restart_reap();
-    if (voice_pipeline_restart_pid > 0)
+    result = voice_pipeline_restart_advance(0);
+    if (voice_pipeline_restart_pid > 0 || voice_pipeline_rollback_needed)
         return LE_BUSY;
     if (result != LE_OK) {
         voice_pipeline_restart_result = LE_OK;
@@ -665,18 +931,21 @@ static int apply_voice_pipeline_mode(const char *mode)
          access(LE_INIT_AGENTD, X_OK) < 0))
         return LE_NOT_SUPPORTED;
 
-    child = fork();
+    deadline = le_service_monotonic_ms() + voice_pipeline_restart_timeout_ms;
+    child = voice_pipeline_worker_fork();
     if (child < 0)
         return LE_IO;
     if (child == 0) {
         if(voice_transition.context && voice_transition.context->config_path[0] &&
            setenv("LE_CONFIG_PATH",voice_transition.context->config_path,1))_exit(1);
-        result = voice_pipeline_restart(mode);
+        result = voice_pipeline_restart(mode, deadline);
         _exit(result == LE_OK ? 0 :
+              voice_pipeline_deadline_hit ? LE_VOICE_PIPELINE_EXIT_TIMED_OUT :
               result == LE_NOT_SUPPORTED ? 2 : 1);
     }
-    voice_pipeline_restart_pid = child;
+    voice_pipeline_track(child, deadline);
     voice_pipeline_restart_result = LE_OK;
+    voice_pipeline_restart_timed_out = 0;
     return LE_BUSY;
 }
 static int pipeline_endpoint_reachable(const struct api_context *c,
@@ -941,8 +1210,10 @@ static void voice_pipeline_json(struct api_context *c,
     int tts_reachable;
     int satellite_ready;
     const char *restart_state;
+    const char *restart_phase;
 
     restart_state = voice_pipeline_restart_state();
+    restart_phase = voice_pipeline_restart_phase();
     ensure_voice_pipeline_config(c);
     custom = !strcmp(c->voice_pipeline_mode, "custom");
     home_assistant = !strcmp(c->voice_pipeline_mode, "home-assistant");
@@ -979,7 +1250,7 @@ static void voice_pipeline_json(struct api_context *c,
         "\"listening\":{\"max_utterance_ms\":%d,"
         "\"end_silence_ms\":%d,\"vad_floor_rms\":%d,"
         "\"noise_suppression\":%s},"
-        "\"restart\":{\"state\":\"%s\",\"error\":\"%s\"}},\"error\":null}",
+        "\"restart\":{\"state\":\"%s\",\"phase\":\"%s\",\"error\":\"%s\"}},\"error\":null}",
         c->voice_pipeline_mode, satellite_ready ? "true" : "false",
         home_assistant && esphome_satellite_connected() ? "true" : "false",
         custom ? "wyoming" : "sherpa",
@@ -990,7 +1261,7 @@ static void voice_pipeline_json(struct api_context *c,
         tts_reachable ? "true" : "false",
         c->stt_max_utterance_ms, c->stt_end_silence_ms,
         c->stt_vad_floor_rms, c->voice_noise_suppression ? "true" : "false",
-        restart_state, voice_pipeline_restart_error());
+        restart_state, restart_phase, voice_pipeline_restart_error());
 }
 static int voice_pipeline_update(struct api_context *c, const char *json)
 {
@@ -1568,7 +1839,11 @@ static int eq_flat_member(const char*name,size_t name_len,const char*v,size_t vl
 static int eq_request_apply(struct api_context*c,const struct eq_request*e){int rc=LE_OK,i,halves[LE_EQ_BANDS],any_band=0;char requested[LE_EQ_PRESET_MAX];for(i=0;i<LE_EQ_BANDS;i++)any_band|=e->has_band[i];if(any_band||e->has_preset){struct le_audio_state a;int index;if((rc=le_get_audio_state(c->backend,&a)))return rc;memcpy(halves,a.eq_halves,sizeof(halves));snprintf(requested,sizeof(requested),"%s",e->has_preset?e->preset:any_band?"custom":(a.eq_preset[0]?a.eq_preset:"flat"));index=le_eq_preset_index(requested);if(e->has_preset&&index>=0&&index<LE_EQ_PRESET_COUNT)(void)le_eq_preset(index,halves);for(i=0;i<LE_EQ_BANDS;i++)if(e->has_band[i])halves[i]=e->halves[i];if((rc=le_set_owner_eq(c->backend,requested,halves)))return rc;}if(e->has_boost)rc=le_set_speaker_boost(c->backend,e->boost_db);return rc;}
 /* The "eq" object of an audio state; an out-of-range state reads as flat. */
 static int eq_state_json(const struct le_audio_state*a,char*out,size_t size){static const int flat[LE_EQ_BANDS]={0,0,0,0};const int*h=le_eq_valid_halves(a->eq_halves)?a->eq_halves:flat;const char*preset=le_eq_canonical_preset(a->eq_preset[0]?a->eq_preset:"flat",h);if(!preset)preset=le_eq_is_flat(h)?"flat":"custom";return le_eq_json(out,size,preset,h);}
-static void audio_json(struct api_context*c,struct api_response*r){struct le_audio_state a;char nsrc[40],nbed[24],eq[160];int rc=le_get_audio_state(c->backend,&a);if(rc==LE_NOT_SUPPORTED){out(r,200,"{\"ok\":true,\"data\":{\"available\":false,\"unavailable\":true,\"message\":\"Audio hardware backend is not available\"},\"error\":null}");return;}if(rc){err(r,503,rc,"Audio hardware backend status is unavailable");return;}json_escape(nsrc,sizeof(nsrc),a.noise_source[0]?a.noise_source:noise_colour_name(&a));json_escape(nbed,sizeof(nbed),a.noise_bed[0]?a.noise_bed:"none");if(eq_state_json(&a,eq,sizeof(eq))<0){err(r,503,LE_IO,"Audio hardware backend status is unavailable");return;}out(r,200,"{\"ok\":true,\"data\":{\"volume\":%d,\"microphone_gain\":%d,\"notification_volume\":%d,\"microphone_muted\":%s,\"startup_sound\":%s,\"amplifier_on\":%s,\"output_available\":%s,\"noise\":{\"active\":%s,\"colour\":\"%s\",\"source\":\"%s\",\"bed\":\"%s\",\"level\":%d,\"tempo\":%d,\"fade_seconds\":%d,\"remaining_seconds\":%ld},\"volume_leveling\":%s,\"reply_volume\":%d,\"reply_volume_custom\":%s,\"eq\":%s,\"boost_db\":%d,\"microphone_mix\":\"%s\",\"microphone_lane\":%d,\"tts_voice\":\"%s\",\"tts_voices\":[{\"id\":\"southern-female\",\"name\":\"Southern English — female\"},{\"id\":\"northern-male\",\"name\":\"Northern English — male\"}]},\"error\":null}",a.volume,a.microphone_gain,a.notification_volume,a.muted?"true":"false",a.startup_sound?"true":"false",a.amplifier_on?"true":"false",a.output_available?"true":"false",a.noise_active?"true":"false",noise_colour_name(&a),nsrc,nbed,a.noise_level,a.noise_tempo,a.noise_fade_seconds,a.noise_remaining_seconds,a.volume_leveling?"true":"false",a.reply_volume_custom?a.reply_volume:a.volume,a.reply_volume_custom?"true":"false",eq,le_boost_valid(a.boost_db)?a.boost_db:0,a.microphone_mix[0]?a.microphone_mix:"beamformer",a.microphone_lane,a.tts_voice[0]?a.tts_voice:"southern-female");}
+/* Which engine speaks decides which voice setting is real: the local sherpa voice (Audio page), the Wyoming server's voice
+   (Integrations page, tts_wyoming_voice) or Home Assistant's Assist pipeline. Reporting the local picker in the other two modes
+   made saving it a silent no-op that still restarted ttsd (#63). */
+static const char*audio_tts_engine(struct api_context*c){ensure_voice_pipeline_config(c);return !strcmp(c->voice_pipeline_mode,"custom")?"wyoming":!strcmp(c->voice_pipeline_mode,"home-assistant")?"home-assistant":"sherpa";}
+static void audio_json(struct api_context*c,struct api_response*r){struct le_audio_state a;char nsrc[40],nbed[24],eq[160],wv[2*sizeof(c->tts_wyoming_voice)+8],voice[sizeof(wv)],voices[sizeof(wv)*2+96];const char*engine,*settings;int rc=le_get_audio_state(c->backend,&a);if(rc==LE_NOT_SUPPORTED){out(r,200,"{\"ok\":true,\"data\":{\"available\":false,\"unavailable\":true,\"message\":\"Audio hardware backend is not available\"},\"error\":null}");return;}if(rc){err(r,503,rc,"Audio hardware backend status is unavailable");return;}json_escape(nsrc,sizeof(nsrc),a.noise_source[0]?a.noise_source:noise_colour_name(&a));json_escape(nbed,sizeof(nbed),a.noise_bed[0]?a.noise_bed:"none");if(eq_state_json(&a,eq,sizeof(eq))<0){err(r,503,LE_IO,"Audio hardware backend status is unavailable");return;}engine=audio_tts_engine(c);if(!strcmp(engine,"wyoming")){json_escape(wv,sizeof(wv),c->tts_wyoming_voice);snprintf(voice,sizeof(voice),"%s",wv);snprintf(voices,sizeof(voices),"[{\"id\":\"%s\",\"name\":\"%s\"}]",wv,wv);settings="voice-pipeline";}else if(!strcmp(engine,"home-assistant")){voice[0]=0;snprintf(voices,sizeof(voices),"[]");settings="home-assistant";}else{snprintf(voice,sizeof(voice),"%s",a.tts_voice[0]?a.tts_voice:"southern-female");snprintf(voices,sizeof(voices),"[{\"id\":\"southern-female\",\"name\":\"Southern English — female\"},{\"id\":\"northern-male\",\"name\":\"Northern English — male\"}]");settings="audio";}out(r,200,"{\"ok\":true,\"data\":{\"volume\":%d,\"microphone_gain\":%d,\"notification_volume\":%d,\"microphone_muted\":%s,\"startup_sound\":%s,\"amplifier_on\":%s,\"output_available\":%s,\"noise\":{\"active\":%s,\"colour\":\"%s\",\"source\":\"%s\",\"bed\":\"%s\",\"level\":%d,\"tempo\":%d,\"fade_seconds\":%d,\"remaining_seconds\":%ld},\"volume_leveling\":%s,\"reply_volume\":%d,\"reply_volume_custom\":%s,\"duck_percent\":%d,\"duck_percent_custom\":%s,\"eq\":%s,\"boost_db\":%d,\"microphone_mix\":\"%s\",\"microphone_lane\":%d,\"tts_engine\":\"%s\",\"tts_voice_settings\":\"%s\",\"tts_voice\":\"%s\",\"tts_voices\":%s},\"error\":null}",a.volume,a.microphone_gain,a.notification_volume,a.muted?"true":"false",a.startup_sound?"true":"false",a.amplifier_on?"true":"false",a.output_available?"true":"false",a.noise_active?"true":"false",noise_colour_name(&a),nsrc,nbed,a.noise_level,a.noise_tempo,a.noise_fade_seconds,a.noise_remaining_seconds,a.volume_leveling?"true":"false",a.reply_volume_custom?a.reply_volume:a.volume,a.reply_volume_custom?"true":"false",a.duck_percent,a.duck_percent_custom?"true":"false",eq,le_boost_valid(a.boost_db)?a.boost_db:0,a.microphone_mix[0]?a.microphone_mix:"beamformer",a.microphone_lane,engine,settings,voice,voices);}
 /*
  * Internet radio is folded into the playback answer here rather than in the
  * backend, because the station's display name comes from the configured list
@@ -1614,7 +1889,7 @@ static void baby_monitor_local_json(struct api_context*c,struct api_response*r){
 static void microphone_beams_mock(struct api_response*r){struct timespec t;char beams[1600];size_t used=0;int b;long doa10;double best=-1e9;clock_gettime(CLOCK_MONOTONIC,&t);/* tenths of a degree, 18 deg/s; no libm in this binary */doa10=(long)((t.tv_sec%20)*180+t.tv_nsec/5555556L)%3600;beams[0]=0;for(b=0;b<12;b++){long d=labs((b*300L-doa10+5400L)%3600L-1800L);double db=-30.0-9.0*(double)d/1800.0;int n;if(db>best)best=db;n=snprintf(beams+used,sizeof(beams)-used,"%s{\"deg\":%d,\"power_db\":%.1f,\"snr_db\":%.1f}",b?",":"",b*30,db,db+40.0);if(n<0||(size_t)n>=sizeof(beams)-used)break;used+=(size_t)n;}out(r,200,"{\"ok\":true,\"data\":{\"running\":true,\"simulated\":true,\"age_ms\":0,\"hops\":0,\"hop_ms\":8,\"switches\":0,\"reference\":\"0 deg front (volume down), clockwise viewed from above\",\"selected_deg\":%ld,\"locked\":false,\"doa_deg\":%.1f,\"peak_db\":%.1f,\"contrast_db\":4.5,\"beams\":[%s]},\"error\":null}",((doa10+150)/300)%12*30,(double)doa10/10.0,best,beams);}
 static void microphone_beams_json(struct api_context*c,struct api_response*r){struct le_adapter*a;char data[4096];int rc;if(!strcmp(le_backend_mode(c->backend),"mock")){microphone_beams_mock(r);return;}a=le_adapter_connect(LE_ADAPTER_MIC_SOCK,500);if(!a){err(r,503,LE_NOT_SUPPORTED,"Microphone service is unavailable");return;}rc=le_adapter_call(a,"beams","{}",data,sizeof(data));le_adapter_close(a);if(rc!=LE_ADAPTER_OK){err(r,503,LE_IO,"Beam state is unavailable");return;}out(r,200,"{\"ok\":true,\"data\":%s,\"error\":null}",data);}
 static void baby_monitor_json(struct api_context*c,struct api_response*r){struct le_adapter*a;char data[30000];int rc;if(!strcmp(le_backend_mode(c->backend),"mock")){baby_monitor_local_json(c,r);return;}a=le_adapter_connect(LE_ADAPTER_MIC_SOCK,1000);if(!a){err(r,503,LE_NOT_SUPPORTED,"Microphone service is unavailable");return;}rc=le_adapter_call(a,"status","{}",data,sizeof(data));le_adapter_close(a);if(rc!=LE_ADAPTER_OK){err(r,503,LE_IO,"Microphone service status is unavailable");return;}out(r,200,"{\"ok\":true,\"data\":%s,\"error\":null}",data);}
-static void led_json(struct api_context*c,struct api_response*r){struct le_led_state l;char owner[64],mood[32],mg[32],me[32],sm[16];size_t n=0,i;int rc=le_get_led_state(c->backend,&l);if(rc==LE_NOT_SUPPORTED){out(r,200,"{\"ok\":true,\"data\":{\"available\":false,\"unavailable\":true,\"message\":\"LED hardware backend is not available\"},\"error\":null}");return;}if(rc){err(r,503,rc,"LED hardware backend status is unavailable");return;}json_escape(owner,sizeof(owner),l.visualizer_owner);json_escape(mood,sizeof(mood),l.visualizer_mood[0]?l.visualizer_mood:"idle");json_escape(sm,sizeof(sm),l.sleep_light.mode[0]?l.sleep_light.mode:"off");json_escape(mg,sizeof(mg),l.music.grammar[0]?l.music.grammar:"none");json_escape(me,sizeof(me),l.music.effect[0]?l.music.effect:"none");n+=(size_t)snprintf(r->body+n,sizeof(r->body)-n,"{\"ok\":true,\"data\":{\"colour\":{\"r\":%u,\"g\":%u,\"b\":%u},\"brightness\":%d,\"animation_active\":%s,\"animation_profile\":\"%s\",\"pattern_active\":%s,\"pattern\":\"%s\",\"visualizer_enabled\":%s,\"visualizer_active\":%s,\"visualizer_owner\":\"%s\",\"visualizer_mood\":\"%s\",\"visualizer_levels\":[",l.current.r,l.current.g,l.current.b,l.current.brightness,l.animation_active?"true":"false",l.animation_profile==0?"listening":l.animation_profile==1?"thinking":l.animation_profile==2?"error":l.animation_profile==3?"dnd":"none",l.pattern_active?"true":"false",l.pattern[0]?l.pattern:"none",l.visualizer_enabled?"true":"false",l.visualizer_active?"true":"false",owner,mood);for(i=0;i<LE_LED_PIXELS&&n<sizeof(r->body);i++)n+=(size_t)snprintf(r->body+n,sizeof(r->body)-n,"%s%u",i?",":"",l.visualizer_levels[i]);n+=(size_t)snprintf(r->body+n,sizeof(r->body)-n,"],\"pixels\":[");for(i=0;i<LE_LED_PIXELS&&n<sizeof(r->body);i++)n+=(size_t)snprintf(r->body+n,sizeof(r->body)-n,"%s{\"r\":%u,\"g\":%u,\"b\":%u}",i?",":"",l.pixels[i].r,l.pixels[i].g,l.pixels[i].b);n+=(size_t)snprintf(r->body+n,sizeof(r->body)-n,"],\"boot_profile\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d},\"profiles\":{\"listening\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d},\"thinking\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d},\"error\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d},\"dnd\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d},\"night\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d}},\"night\":{\"enabled\":%s,\"active\":%s,\"start_minute\":%d,\"end_minute\":%d},\"idle_mode\":\"%s\",\"idle_auto_off_minutes\":%d,\"idle_asleep\":%s,\"sleep_light\":{\"mode\":\"%s\",\"active\":%s,\"brightness\":%d,\"period_ms\":%d,\"timer_minutes\":%d,\"remaining_ms\":%d,\"restore_on_boot\":%s},\"output\":{\"effective_brightness\":%d,\"frame_load\":%d,\"max_load\":%d,\"limited\":%s,\"slew_limited\":%s},\"music\":{\"active\":%s,\"grammar\":\"%s\",\"effect\":\"%s\",\"session\":%u}},\"error\":null}",l.boot.r,l.boot.g,l.boot.b,l.boot.brightness,l.listening.r,l.listening.g,l.listening.b,l.listening.brightness,l.thinking.r,l.thinking.g,l.thinking.b,l.thinking.brightness,l.error.r,l.error.g,l.error.b,l.error.brightness,l.dnd.r,l.dnd.g,l.dnd.b,l.dnd.brightness,l.night.r,l.night.g,l.night.b,l.night.brightness,l.night_enabled?"true":"false",l.night_active?"true":"false",l.night_start_minute,l.night_end_minute,l.idle_mode==2?"always":l.idle_mode==1?"indicator":"off",l.idle_auto_off_minutes,l.idle_asleep?"true":"false",sm,l.sleep_light.active?"true":"false",l.sleep_light.brightness,l.sleep_light.period_ms,l.sleep_light.timer_minutes,l.sleep_light.remaining_ms,l.sleep_light.restore_on_boot?"true":"false",l.output.effective_brightness,l.output.frame_load,l.output.max_load,l.output.limited?"true":"false",l.output.slew_limited?"true":"false",l.music.active?"true":"false",mg,me,l.music.session);if(n>=sizeof(r->body)){err(r,503,LE_IO,"LED status response is too large");return;}r->status=200;strcpy(r->type,"application/json; charset=utf-8");r->length=n;}/*
+static void led_json(struct api_context*c,struct api_response*r){struct le_led_state l;char owner[64],mood[32],mg[32],me[32],sm[16];size_t n=0,i;int rc=le_get_led_state(c->backend,&l);if(rc==LE_NOT_SUPPORTED){out(r,200,"{\"ok\":true,\"data\":{\"available\":false,\"unavailable\":true,\"message\":\"LED hardware backend is not available\"},\"error\":null}");return;}if(rc){err(r,503,rc,"LED hardware backend status is unavailable");return;}json_escape(owner,sizeof(owner),l.visualizer_owner);json_escape(mood,sizeof(mood),l.visualizer_mood[0]?l.visualizer_mood:"idle");json_escape(sm,sizeof(sm),l.sleep_light.mode[0]?l.sleep_light.mode:"off");json_escape(mg,sizeof(mg),l.music.grammar[0]?l.music.grammar:"none");json_escape(me,sizeof(me),l.music.effect[0]?l.music.effect:"none");n+=(size_t)snprintf(r->body+n,sizeof(r->body)-n,"{\"ok\":true,\"data\":{\"colour\":{\"r\":%u,\"g\":%u,\"b\":%u},\"brightness\":%d,\"animation_active\":%s,\"animation_profile\":\"%s\",\"pattern_active\":%s,\"pattern\":\"%s\",\"visualizer_enabled\":%s,\"listening_direction\":%s,\"visualizer_active\":%s,\"visualizer_owner\":\"%s\",\"visualizer_mood\":\"%s\",\"visualizer_levels\":[",l.current.r,l.current.g,l.current.b,l.current.brightness,l.animation_active?"true":"false",l.animation_profile==0?"listening":l.animation_profile==1?"thinking":l.animation_profile==2?"error":l.animation_profile==3?"dnd":"none",l.pattern_active?"true":"false",l.pattern[0]?l.pattern:"none",l.visualizer_enabled?"true":"false",l.listening_direction?"true":"false",l.visualizer_active?"true":"false",owner,mood);for(i=0;i<LE_LED_PIXELS&&n<sizeof(r->body);i++)n+=(size_t)snprintf(r->body+n,sizeof(r->body)-n,"%s%u",i?",":"",l.visualizer_levels[i]);n+=(size_t)snprintf(r->body+n,sizeof(r->body)-n,"],\"pixels\":[");for(i=0;i<LE_LED_PIXELS&&n<sizeof(r->body);i++)n+=(size_t)snprintf(r->body+n,sizeof(r->body)-n,"%s{\"r\":%u,\"g\":%u,\"b\":%u}",i?",":"",l.pixels[i].r,l.pixels[i].g,l.pixels[i].b);n+=(size_t)snprintf(r->body+n,sizeof(r->body)-n,"],\"boot_profile\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d},\"profiles\":{\"listening\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d},\"thinking\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d},\"error\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d},\"dnd\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d},\"night\":{\"r\":%u,\"g\":%u,\"b\":%u,\"brightness\":%d}},\"night\":{\"enabled\":%s,\"active\":%s,\"start_minute\":%d,\"end_minute\":%d},\"idle_mode\":\"%s\",\"idle_auto_off_minutes\":%d,\"idle_asleep\":%s,\"sleep_light\":{\"mode\":\"%s\",\"active\":%s,\"brightness\":%d,\"period_ms\":%d,\"timer_minutes\":%d,\"remaining_ms\":%d,\"restore_on_boot\":%s},\"output\":{\"effective_brightness\":%d,\"frame_load\":%d,\"max_load\":%d,\"limited\":%s,\"slew_limited\":%s},\"music\":{\"active\":%s,\"grammar\":\"%s\",\"effect\":\"%s\",\"session\":%u}},\"error\":null}",l.boot.r,l.boot.g,l.boot.b,l.boot.brightness,l.listening.r,l.listening.g,l.listening.b,l.listening.brightness,l.thinking.r,l.thinking.g,l.thinking.b,l.thinking.brightness,l.error.r,l.error.g,l.error.b,l.error.brightness,l.dnd.r,l.dnd.g,l.dnd.b,l.dnd.brightness,l.night.r,l.night.g,l.night.b,l.night.brightness,l.night_enabled?"true":"false",l.night_active?"true":"false",l.night_start_minute,l.night_end_minute,l.idle_mode==3?"aurora":l.idle_mode==2?"always":l.idle_mode==1?"indicator":"off",l.idle_auto_off_minutes,l.idle_asleep?"true":"false",sm,l.sleep_light.active?"true":"false",l.sleep_light.brightness,l.sleep_light.period_ms,l.sleep_light.timer_minutes,l.sleep_light.remaining_ms,l.sleep_light.restore_on_boot?"true":"false",l.output.effective_brightness,l.output.frame_load,l.output.max_load,l.output.limited?"true":"false",l.output.slew_limited?"true":"false",l.music.active?"true":"false",mg,me,l.music.session);if(n>=sizeof(r->body)){err(r,503,LE_IO,"LED status response is too large");return;}r->status=200;strcpy(r->type,"application/json; charset=utf-8");r->length=n;}/*
  * SSH runtime state (#24), from the Platform supervisor's status file. The
  * switch in web-config only says what the owner asked for; this says whether the
  * image carries SSH at all and what the supervisor is actually doing. Only the
@@ -2734,7 +3009,7 @@ static void features_json(struct api_context*c,struct api_response*r){char role[
    "switched on" from "switched on and serving". */
 if(c->https_cert[0])le_tls_cert_info(c->https_cert,na,sizeof(na),fp,sizeof(fp));
 out(r,200,"{\"ok\":true,\"data\":{\"simulation\":%s,\"usb_host\":%s,\"usb_role\":\"%s\",\"usb_role_supported\":%s,\"https\":%s,\"https_active\":%s,\"https_port\":%d,\"https_expires\":\"%s\",\"https_fingerprint\":\"%s\",\"acoustic_events\":%s,\"acoustic_events_available\":false},\"error\":null}",c->feature_simulation?"true":"false",(have&&!strcmp(role,"host"))?"true":"false",esc,have?"true":"false",c->feature_https?"true":"false",c->https_active?"true":"false",c->https_port,na,fp,c->feature_acoustic_events?"true":"false");}
-static void bluetooth_json(struct api_context*c,struct api_response*r){struct le_bluetooth_state b;size_t i,n=0;int rc;char btaddr[48],btfac[48],btcfg[48];char state[64],transport[64],hci[64],local_name[LE_TEXT*2],error[192],disconnect_reason[96],connect_failed_status[96],profile_state[32],profile_error[192],name[LE_TEXT*2];json_escape(btcfg,sizeof(btcfg),c->mac_bt);if((rc=le_get_bluetooth_state(c->backend,&b))==LE_NOT_SUPPORTED){out(r,200,"{\"ok\":true,\"data\":{\"available\":false,\"unavailable\":true,\"address_configured\":\"%s\",\"message\":\"Bluetooth status is unavailable\"},\"error\":null}",btcfg);return;}else if(rc){err(r,503,rc,"Bluetooth status is unavailable");return;}json_escape(state,sizeof(state),b.state);json_escape(transport,sizeof(transport),b.transport);json_escape(hci,sizeof(hci),b.hci);json_escape(btaddr,sizeof(btaddr),b.address);json_escape(btfac,sizeof(btfac),b.address_factory);json_escape(btcfg,sizeof(btcfg),c->mac_bt);json_escape(local_name,sizeof(local_name),b.local_name);json_escape(error,sizeof(error),b.last_error);json_escape(disconnect_reason,sizeof(disconnect_reason),b.last_disconnect_reason);json_escape(connect_failed_status,sizeof(connect_failed_status),b.last_connect_failed_status);json_escape(profile_state,sizeof(profile_state),b.profile_state);json_escape(profile_error,sizeof(profile_error),b.profile_error);if(bluetooth_append(r->body,sizeof(r->body),&n,"{\"ok\":true,\"data\":{\"state\":\"%s\",\"available\":%s,\"enabled\":%s,\"activation_attempted\":%s,\"transport\":\"%s\",\"hci\":\"%s\",\"address\":\"%s\",\"address_factory\":\"%s\",\"address_configured\":\"%s\",\"local_name\":\"%s\",\"last_error\":\"%s\",\"last_disconnect_reason\":\"%s\",\"last_connect_failed_status\":\"%s\",\"profile_state\":\"%s\",\"profile_error\":\"%s\",\"profile_services\":{\"sdp\":%s,\"a2dp_sink\":%s,\"avrcp\":%s,\"rfcomm\":%s,\"bnep\":%s,\"hidp\":%s},\"scanning\":%s,\"pairing\":%s,\"pairing_mode\":%s,\"capabilities\":{\"classic\":%s,\"le\":%s,\"ssp\":%s,\"secure_connection\":%s,\"connectable\":%s,\"discoverable\":%s,\"bondable\":%s},\"pending_pairing\":",state,b.available?"true":"false",b.enabled?"true":"false",b.activation_attempted?"true":"false",transport,hci,btaddr,btfac,btcfg,local_name,error,disconnect_reason,connect_failed_status,profile_state,profile_error,b.profile_sdp?"true":"false",b.profile_a2dp_sink?"true":"false",b.profile_avrcp?"true":"false",b.profile_rfcomm?"true":"false",b.profile_bnep?"true":"false",b.profile_hidp?"true":"false",b.scanning?"true":"false",b.pairing?"true":"false",b.pairing_mode?"true":"false",b.classic?"true":"false",b.le?"true":"false",b.ssp?"true":"false",b.secure_connection?"true":"false",b.connectable?"true":"false",b.discoverable?"true":"false",b.bondable?"true":"false")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}if(b.pairing){json_escape(name,sizeof(name),b.pending_pairing.address);{char method[48];json_escape(method,sizeof(method),b.pending_pairing.method);if(bluetooth_append(r->body,sizeof(r->body),&n,"{\"address\":\"%s\",\"type\":%d,\"method\":\"%s\",\"value\":%u}",name,b.pending_pairing.type,method,b.pending_pairing.value)){err(r,503,LE_IO,"Bluetooth status response is too large");return;}}}else if(bluetooth_append(r->body,sizeof(r->body),&n,"null")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}if(bluetooth_append(r->body,sizeof(r->body),&n,",\"discovered\":[")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}for(i=0;i<b.discovered_count&&i<LE_MAX_BLUETOOTH_DEVICES;i++){char address[32];json_escape(address,sizeof(address),b.discovered[i].address);json_escape(name,sizeof(name),b.discovered[i].name);if(bluetooth_append(r->body,sizeof(r->body),&n,"%s{\"address\":\"%s\",\"name\":\"%s\",\"type\":%d,\"rssi\":%d,\"rssi_valid\":%s,\"paired\":%s,\"connected\":%s}",i?",":"",address,name,b.discovered[i].type,b.discovered[i].rssi,b.discovered[i].rssi_valid?"true":"false",b.discovered[i].paired?"true":"false",b.discovered[i].connected?"true":"false")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}}if(bluetooth_append(r->body,sizeof(r->body),&n,"],\"known_devices\":[")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}for(i=0;i<b.known_count&&i<LE_MAX_BLUETOOTH_DEVICES;i++){char address[32];json_escape(address,sizeof(address),b.known[i].address);json_escape(name,sizeof(name),b.known[i].name);if(bluetooth_append(r->body,sizeof(r->body),&n,"%s{\"address\":\"%s\",\"name\":\"%s\",\"type\":%d,\"rssi\":%d,\"rssi_valid\":%s,\"connected\":%s}",i?",":"",address,name,b.known[i].type,b.known[i].rssi,b.known[i].rssi_valid?"true":"false",b.known[i].connected?"true":"false")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}}if(bluetooth_append(r->body,sizeof(r->body),&n,"]},\"error\":null}")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}r->status=200;strcpy(r->type,"application/json; charset=utf-8");r->length=n;}
+static void bluetooth_json(struct api_context*c,struct api_response*r){struct le_bluetooth_state b;size_t i,n=0;int rc;char btaddr[48],btfac[48],btcfg[48];char state[64],transport[64],hci[64],local_name[LE_TEXT*2],error[192],disconnect_reason[96],connect_failed_status[96],profile_state[32],profile_error[192],name[LE_TEXT*2];json_escape(btcfg,sizeof(btcfg),c->mac_bt);if((rc=le_get_bluetooth_state(c->backend,&b))==LE_NOT_SUPPORTED){out(r,200,"{\"ok\":true,\"data\":{\"available\":false,\"unavailable\":true,\"address_configured\":\"%s\",\"message\":\"Bluetooth status is unavailable\"},\"error\":null}",btcfg);return;}else if(rc){err(r,503,rc,"Bluetooth status is unavailable");return;}json_escape(state,sizeof(state),b.state);json_escape(transport,sizeof(transport),b.transport);json_escape(hci,sizeof(hci),b.hci);json_escape(btaddr,sizeof(btaddr),b.address);json_escape(btfac,sizeof(btfac),b.address_factory);json_escape(btcfg,sizeof(btcfg),c->mac_bt);json_escape(local_name,sizeof(local_name),b.local_name);json_escape(error,sizeof(error),b.last_error);json_escape(disconnect_reason,sizeof(disconnect_reason),b.last_disconnect_reason);json_escape(connect_failed_status,sizeof(connect_failed_status),b.last_connect_failed_status);json_escape(profile_state,sizeof(profile_state),b.profile_state);json_escape(profile_error,sizeof(profile_error),b.profile_error);if(bluetooth_append(r->body,sizeof(r->body),&n,"{\"ok\":true,\"data\":{\"state\":\"%s\",\"available\":%s,\"enabled\":%s,\"activation_attempted\":%s,\"transport\":\"%s\",\"hci\":\"%s\",\"address\":\"%s\",\"address_factory\":\"%s\",\"address_configured\":\"%s\",\"local_name\":\"%s\",\"last_error\":\"%s\",\"last_disconnect_reason\":\"%s\",\"last_connect_failed_status\":\"%s\",\"profile_state\":\"%s\",\"profile_error\":\"%s\",\"profile_services\":{\"sdp\":%s,\"a2dp_sink\":%s,\"avrcp\":%s,\"rfcomm\":%s,\"bnep\":%s,\"hidp\":%s},\"wall_clock\":{\"enabled\":%s,\"connected\":%s},\"scanning\":%s,\"pairing\":%s,\"pairing_mode\":%s,\"capabilities\":{\"classic\":%s,\"le\":%s,\"ssp\":%s,\"secure_connection\":%s,\"connectable\":%s,\"discoverable\":%s,\"bondable\":%s},\"pending_pairing\":",state,b.available?"true":"false",b.enabled?"true":"false",b.activation_attempted?"true":"false",transport,hci,btaddr,btfac,btcfg,local_name,error,disconnect_reason,connect_failed_status,profile_state,profile_error,b.profile_sdp?"true":"false",b.profile_a2dp_sink?"true":"false",b.profile_avrcp?"true":"false",b.profile_rfcomm?"true":"false",b.profile_bnep?"true":"false",b.profile_hidp?"true":"false",b.wall_clock_enabled?"true":"false",b.wall_clock_connected?"true":"false",b.scanning?"true":"false",b.pairing?"true":"false",b.pairing_mode?"true":"false",b.classic?"true":"false",b.le?"true":"false",b.ssp?"true":"false",b.secure_connection?"true":"false",b.connectable?"true":"false",b.discoverable?"true":"false",b.bondable?"true":"false")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}if(b.pairing){json_escape(name,sizeof(name),b.pending_pairing.address);{char method[48];json_escape(method,sizeof(method),b.pending_pairing.method);if(bluetooth_append(r->body,sizeof(r->body),&n,"{\"address\":\"%s\",\"type\":%d,\"method\":\"%s\",\"value\":%u}",name,b.pending_pairing.type,method,b.pending_pairing.value)){err(r,503,LE_IO,"Bluetooth status response is too large");return;}}}else if(bluetooth_append(r->body,sizeof(r->body),&n,"null")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}if(bluetooth_append(r->body,sizeof(r->body),&n,",\"discovered\":[")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}for(i=0;i<b.discovered_count&&i<LE_MAX_BLUETOOTH_DEVICES;i++){char address[32];json_escape(address,sizeof(address),b.discovered[i].address);json_escape(name,sizeof(name),b.discovered[i].name);if(bluetooth_append(r->body,sizeof(r->body),&n,"%s{\"address\":\"%s\",\"name\":\"%s\",\"type\":%d,\"rssi\":%d,\"rssi_valid\":%s,\"paired\":%s,\"connected\":%s}",i?",":"",address,name,b.discovered[i].type,b.discovered[i].rssi,b.discovered[i].rssi_valid?"true":"false",b.discovered[i].paired?"true":"false",b.discovered[i].connected?"true":"false")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}}if(bluetooth_append(r->body,sizeof(r->body),&n,"],\"known_devices\":[")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}for(i=0;i<b.known_count&&i<LE_MAX_BLUETOOTH_DEVICES;i++){char address[32];json_escape(address,sizeof(address),b.known[i].address);json_escape(name,sizeof(name),b.known[i].name);if(bluetooth_append(r->body,sizeof(r->body),&n,"%s{\"address\":\"%s\",\"name\":\"%s\",\"type\":%d,\"rssi\":%d,\"rssi_valid\":%s,\"connected\":%s}",i?",":"",address,name,b.known[i].type,b.known[i].rssi,b.known[i].rssi_valid?"true":"false",b.known[i].connected?"true":"false")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}}if(bluetooth_append(r->body,sizeof(r->body),&n,"]},\"error\":null}")){err(r,503,LE_IO,"Bluetooth status response is too large");return;}r->status=200;strcpy(r->type,"application/json; charset=utf-8");r->length=n;}
 static int auth_rate_limited(struct api_context*c){time_t now=time(0);if(!c->auth.enabled)return 0;if(c->auth_blocked_until>now)return 1;if(c->auth_blocked_until)c->auth_blocked_until=0;if(!c->auth_window_started||now-c->auth_window_started>=LE_AUTH_FAILURE_WINDOW){c->auth_window_started=now;c->auth_failures=0;}return c->auth_failures>=LE_AUTH_FAILURE_LIMIT;}
 static void auth_record_failure(struct api_context*c){time_t now=time(0);if(!c->auth_window_started||now-c->auth_window_started>=LE_AUTH_FAILURE_WINDOW){c->auth_window_started=now;c->auth_failures=0;}if(c->auth_failures<LE_AUTH_FAILURE_LIMIT)c->auth_failures++;if(c->auth_failures>=LE_AUTH_FAILURE_LIMIT)c->auth_blocked_until=now+LE_AUTH_BLOCK_SECONDS;}
 static void auth_users_json(struct api_context*c,struct api_response*r)
@@ -3082,7 +3357,8 @@ static void timers_json(struct api_context*c,struct api_response*r){
   json_escape(escaped,sizeof(escaped),list.items[i].label);
   /* An alarm also carries its local HH:MM, from the device zone, so the page never has to guess. */
   timefield[0]='\0';
-  if(!strcmp(list.items[i].kind,"alarm")){time_t due=(time_t)((long long)time(NULL)+list.items[i].seconds_remaining);struct tm*lt=localtime(&due);if(lt)snprintf(timefield,sizeof(timefield),",\"time\":\"%02d:%02d\"",lt->tm_hour,lt->tm_min);}
+  /* A repeating alarm reports the time it is set for, as /alarms does; the due instant of a snooze would show the snooze time instead (#516). */
+  if(!strcmp(list.items[i].kind,"alarm")){time_t due=(time_t)((long long)time(NULL)+list.items[i].seconds_remaining);struct tm*lt=localtime(&due);if(list.items[i].repeat_days&&list.items[i].hour>=0&&list.items[i].minute>=0)snprintf(timefield,sizeof(timefield),",\"time\":\"%02d:%02d\"",list.items[i].hour,list.items[i].minute);else if(lt)snprintf(timefield,sizeof(timefield),",\"time\":\"%02d:%02d\"",lt->tm_hour,lt->tm_min);}
   /* A reminder reports the time and days it was set for; it is not an alarm, so it never rings. */
   if(!strcmp(list.items[i].kind,"reminder")&&list.items[i].hour>=0&&list.items[i].minute>=0){char days_text[48];alarm_days_text(list.items[i].repeat_days,days_text,sizeof(days_text));snprintf(timefield,sizeof(timefield),",\"time\":\"%02d:%02d\",\"days\":\"%s\"",list.items[i].hour,list.items[i].minute,days_text);}
   written=snprintf(body+used,sizeof(body)-used,"%s{\"id\":%u,\"kind\":\"%s\",\"state\":\"%s\",\"seconds_remaining\":%ld,\"label\":\"%s\"%s}",i?",":"",list.items[i].id,list.items[i].kind,list.items[i].state,list.items[i].seconds_remaining,escaped,timefield);
@@ -3234,11 +3510,12 @@ void api_handle(struct api_context*c,const struct api_request*q,struct api_respo
  if(!strcmp(p,"/api/v1/assistant/logout")&&!strcmp(q->method,"POST")){agent_result(r,"logout",NULL);return;}
  if(!strcmp(p,"/api/v1/assistant/respond")&&!strcmp(q->method,"POST")){agent_result(r,"respond",q->body);return;}
  if((!strcmp(p,"/api/v1")||!strcmp(p,"/api/v1/"))&&!strcmp(q->method,"GET")){ok(r,"{\"name\":\"LibreEcho API\",\"version\":\"v1\",\"status\":\"/api/v1/status\",\"playback\":\"/api/v1/playback\",\"openapi\":\"/openapi.json\",\"swagger\":\"/swagger.html\"}");return;}if(!strcmp(p,"/api/v1/status")&&!strcmp(q->method,"GET")){status_json(c,r);return;}if(!strcmp(p,"/api/v1/playback")){if(!strcmp(q->method,"GET")){playback_json(c,r);return;}method_not_allowed(r);return;}if(!strcmp(p,"/api/v1/playback/transport")){if(!strcmp(q->method,"POST")){playback_transport(c,q,r);return;}method_not_allowed(r);return;}if(sounds_handle(c,q,r))return;if(!strcmp(p,"/api/v1/timers")&&!strcmp(q->method,"GET")){timers_json(c,r);return;}if(!strcmp(p,"/api/v1/timers")&&!strcmp(q->method,"POST")){int seconds_result,label_result;long long seconds=0;char label[48]="";unsigned id=0;if(json_duplicate_key(q->body,q->body_len,"seconds")||json_duplicate_key(q->body,q->body_len,"label")){err(r,400,LE_INVALID,"Timer fields must not be duplicated");return;}if((seconds_result=json_get_int64_top_level(q->body,"seconds",&seconds))!=1||seconds<LE_TIMER_MIN_SECONDS||seconds>LE_TIMER_MAX_SECONDS){err(r,400,LE_INVALID,"Seconds is required or out of range");return;}label_result=json_get_string_top_level(q->body,"label",label,sizeof(label));if(label_result<0||!valid_utf8(label,strlen(label))){err(r,400,LE_INVALID,"Timer label is invalid or too long");return;}rc=le_add_timer(c->backend,seconds,label,&id);if(rc==LE_INVALID){err(r,400,LE_INVALID,"Timer length is out of range");return;}if(rc==LE_BUSY){err(r,409,LE_BUSY,"Timer capacity is full");return;}if(rc!=LE_OK){err(r,503,rc,"Timer service is unavailable");return;}out(r,201,"{\"ok\":true,\"data\":{\"id\":%u},\"error\":null}",id);return;}if(!strcmp(p,"/api/v1/timers/dismiss")&&!strcmp(q->method,"POST")){int stopped=0;rc=le_dismiss_timers(c->backend,&stopped);if(rc!=LE_OK){err(r,503,rc,"Timer service is unavailable");return;}out(r,200,"{\"ok\":true,\"data\":{\"dismissed\":%d},\"error\":null}",stopped);return;}if(!strncmp(p,"/api/v1/timers/",15)&&!strcmp(q->method,"DELETE")){unsigned id;if(!timer_id_from_path(p,&id)){err(r,404,LE_INVALID,"Timer was not found");return;}rc=le_cancel_timer(c->backend,id);if(rc==LE_INVALID){err(r,404,LE_INVALID,"Timer was not found");return;}if(rc!=LE_OK){err(r,503,rc,"Timer service is unavailable");return;}ok(r,"{\"cancelled\":true}");return;}if(!strcmp(p,"/api/v1/reminders")&&!strcmp(q->method,"POST")){reminder_create_json(c,q,r);return;}if(!strcmp(p,"/api/v1/reminders")){method_not_allowed(r);return;}if(!strcmp(p,"/api/v1/alarms")&&!strcmp(q->method,"GET")){alarms_json(c,r);return;}if(!strcmp(p,"/api/v1/alarms")&&!strcmp(q->method,"POST")){alarm_create_json(c,q,r);return;}if(!strcmp(p,"/api/v1/alarms/sunrise")&&!strcmp(q->method,"GET")){int lead=0;rc=le_get_alarm_sunrise(c->backend,&lead);if(rc!=LE_OK){err(r,503,rc,"Alarm service is unavailable");return;}out(r,200,"{\"ok\":true,\"data\":{\"lead_minutes\":%d},\"error\":null}",lead);return;}if(!strcmp(p,"/api/v1/alarms/sunrise")&&!strcmp(q->method,"PUT")){long long lead=0;if(json_duplicate_key(q->body,q->body_len,"lead_minutes")||json_get_int64_top_level(q->body,"lead_minutes",&lead)!=1||(lead!=0&&(lead<5||lead>30))){err(r,400,LE_INVALID,"lead_minutes must be 0 (off) or from 5 to 30");return;}rc=le_set_alarm_sunrise(c->backend,(int)lead);if(rc==LE_INVALID){err(r,400,LE_INVALID,"lead_minutes must be 0 (off) or from 5 to 30");return;}if(rc!=LE_OK){err(r,503,rc,"Alarm service is unavailable");return;}out(r,200,"{\"ok\":true,\"data\":{\"lead_minutes\":%d},\"error\":null}",(int)lead);return;}if(!strcmp(p,"/api/v1/alarms/snooze")&&!strcmp(q->method,"POST")){int snoozed=0;rc=le_snooze_timers(c->backend,&snoozed);if(rc!=LE_OK){err(r,503,rc,"Timer service is unavailable");return;}out(r,200,"{\"ok\":true,\"data\":{\"snoozed\":%d},\"error\":null}",snoozed);return;}if(!strncmp(p,"/api/v1/alarms/",15)&&!strcmp(q->method,"DELETE")){alarm_cancel_json(c,p,r);return;}if(!strcmp(p,"/api/v1/device")&&!strcmp(q->method,"GET")){device_json(c,r);return;}if(!strcmp(p,"/api/v1/ui/preferences")){if(!strcmp(q->method,"GET")){out(r,200,"{\"ok\":true,\"data\":{\"ui_theme\":\"%s\",\"color_mode\":\"%s\"},\"error\":null}",c->ui_theme,c->color_mode);return;}if(!strcmp(q->method,"PUT")){struct json_member m[4];size_t count=0,k;char theme[16],mode[16],old_theme[sizeof(c->ui_theme)],old_mode[sizeof(c->color_mode)];int tf,mf;if(json_object_members(q->body,q->body_len,m,4,&count)||!count){err(r,400,LE_INVALID,"Send ui_theme and/or color_mode");return;}for(k=0;k<count;k++)if(!member_is(&m[k],"ui_theme")&&!member_is(&m[k],"color_mode")){err(r,400,LE_INVALID,"Only ui_theme and color_mode can be set");return;}if(json_duplicate_key(q->body,q->body_len,"ui_theme")||json_duplicate_key(q->body,q->body_len,"color_mode")){err(r,400,LE_INVALID,"Duplicate preference");return;}tf=json_get_string_top_level(q->body,"ui_theme",theme,sizeof(theme));mf=json_get_string_top_level(q->body,"color_mode",mode,sizeof(mode));if(tf<0||mf<0||(tf>0&&!ui_theme_valid(theme))||(mf>0&&mode[0]&&!color_mode_valid(mode))){err(r,400,LE_INVALID,"ui_theme must be classic or setup and color_mode dark, light or empty");return;}strcpy(old_theme,c->ui_theme);strcpy(old_mode,c->color_mode);if(tf>0)strcpy(c->ui_theme,theme);if(mf>0)strcpy(c->color_mode,mode);if(persist_configuration(c)){strcpy(c->ui_theme,old_theme);strcpy(c->color_mode,old_mode);err(r,500,LE_IO,"Appearance could not be saved");return;}out(r,200,"{\"ok\":true,\"data\":{\"ui_theme\":\"%s\",\"color_mode\":\"%s\"},\"error\":null}",c->ui_theme,c->color_mode);return;}method_not_allowed(r);return;}if(!strcmp(p,"/api/v1/local-services")){if(!strcmp(q->method,"GET")){local_services_json(r);return;}if(!strcmp(q->method,"PUT")){int on;if(json_duplicate_key(q->body,q->body_len,"enabled")||json_get_top_level_bool(q->body,q->body_len,"enabled",&on)!=1){err(r,400,LE_INVALID,"enabled must be a single top-level boolean");return;}rc=local_services_set(on);if(rc==LE_BUSY){err(r,409,LE_BUSY,"/data/libreecho/local is not a plain directory; fix it over USB ADB first");return;}if(rc){err(r,500,LE_IO,"Local services could not be switched");return;}api_log(c,"info",on?"Local services enabled":"Local services disabled");local_services_json(r);return;}method_not_allowed(r);return;}if(!strcmp(p,"/api/v1/device")&&!strcmp(q->method,"PUT")){char room[64],previous[sizeof(c->room)];int rf=json_get_string(q->body,"room",room,sizeof(room));if(rf==0){err(r,400,LE_INVALID,"room is required");return;}if(rf<0||!room_valid(room)){err(r,400,LE_INVALID,"room must be at most 48 bytes on one line, without quotes or backslashes");return;}snprintf(previous,sizeof(previous),"%s",c->room);snprintf(c->room,sizeof(c->room),"%s",room);if(persist_configuration(c)){snprintf(c->room,sizeof(c->room),"%s",previous);err(r,500,LE_IO,"Room could not be saved");return;}api_log(c,"info",room[0]?"Device room updated":"Device room cleared");event_bus_publish(&c->events,"device","{\"changed\":true}");device_json(c,r);return;}if(!strcmp(p,"/api/v1/news")){if(!strcmp(q->method,"GET")){news_json(c,r);return;}if(!strcmp(q->method,"PUT")){int on,old=c->news_enabled;if(json_duplicate_key(q->body,q->body_len,"enabled")||json_get_top_level_bool(q->body,q->body_len,"enabled",&on)!=1){err(r,400,LE_INVALID,"enabled must be a single top-level boolean");return;}c->news_enabled=on;if(persist_configuration(c)){c->news_enabled=old;err(r,500,LE_IO,"News setting could not be saved");return;}if(!on)news_clear();api_log(c,"info",on?"LibreEcho News turned on":"LibreEcho News turned off");news_json(c,r);return;}method_not_allowed(r);return;}if(!strcmp(p,"/api/v1/news/refresh")){struct news_status st;long long now=(long long)time(NULL);if(strcmp(q->method,"POST")){method_not_allowed(r);return;}if(!c->news_enabled){err(r,409,LE_BUSY,"LibreEcho News is turned off");return;}if(!news_supported()){err(r,501,LE_NOT_SUPPORTED,"This image cannot fetch news");return;}news_status_read(&st);if(news_refreshing(&st,now)||(st.attempt&&now-st.attempt<LE_NEWS_MANUAL)){err(r,429,LE_BUSY,"News was refreshed recently; try again in a few minutes");return;}if(news_start_refresh()){err(r,503,LE_IO,"News refresh could not start");return;}out(r,202,"{\"ok\":true,\"data\":{\"refreshing\":true},\"error\":null}");return;}if(!strcmp(p,"/api/v1/config")&&!strcmp(q->method,"GET")){out(r,200,"{\"ok\":true,\"data\":{\"api_version\":1,\"csrf_token\":\"%s\",\"authentication\":\"%s\",\"bootstrap_required\":%s,\"user_count\":%zu,\"bind_policy\":\"%s\",\"max_request_body\":16384,\"ui_theme\":\"%s\",\"color_mode\":\"%s\"},\"error\":null}",c->csrf_token,api_bootstrap_required_internal(c)?"bootstrap-required":c->auth.enabled?"users":c->auth_token[0]?"bearer-token":"development-disabled",api_bootstrap_required_internal(c)?"true":"false",c->auth.user_count,c->allow_insecure_lan?"lan-development":"loopback-default",c->ui_theme,c->color_mode);return;}
- if(!strcmp(p,"/api/v1/audio")){if(!strcmp(q->method,"GET")){audio_json(c,r);return;}if(!strcmp(q->method,"PUT")){char voice[32],mix[16];/* Separate reply volume (#409): reply_volume sets the level; reply_volume_custom:false follows the master again. Validated strictly (integer 0-100, no fraction) before any setting is applied. */long long reply_level=0;int reply_custom=1,rv=json_get_int64_top_level(q->body,"reply_volume",&reply_level),rc2=json_get_bool(q->body,"reply_volume_custom",&reply_custom);if(rc2<0||(rc2>0&&reply_custom&&rv<=0)){err(r,400,LE_INVALID,"reply_volume_custom must be false, or true with reply_volume");return;}if(rv<0||(rv>0&&(reply_level<0||reply_level>100))){err(r,400,LE_INVALID,"reply_volume must be an integer 0-100");return;}/* Owner equaliser and speaker boost: validated whole before any setting is applied. */struct eq_request eq;memset(&eq,0,sizeof(eq));if(q->body&&(strstr(q->body,"\"eq\"")||strstr(q->body,"\"boost_db\""))){struct json_member m[64];size_t count=0,i;int seen_eq=0;if(json_object_members(q->body,q->body_len,m,sizeof(m)/sizeof(m[0]),&count)<0){err(r,400,LE_INVALID,"eq and boost_db need a JSON object body");return;}for(i=0;i<count;i++){if(m[i].name_len==2&&!memcmp(m[i].name,"eq",2)){if(seen_eq++||eq_object_parse(m[i].value,m[i].value_len,&eq)){err(r,400,LE_INVALID,"eq: bass, low_mid, high_mid and treble must be numbers -6 to 6 in steps of 0.5; preset must be flat, bass_boost, treble_boost, vocal, loudness, late_night, warm or custom");return;}}else if(m[i].name_len==8&&!memcmp(m[i].name,"boost_db",8)&&eq_boost_span(m[i].value,m[i].value_len,&eq)){err(r,400,LE_INVALID,"boost_db must be 0, 3 or 6");return;}}}if(json_get_int(q->body,"volume",&v)>0)rc=le_set_volume(c->backend,v);if(!rc&&json_get_int(q->body,"microphone_gain",&v)>0)rc=le_set_microphone_gain(c->backend,v);if(!rc&&json_get_bool(q->body,"microphone_muted",&v)>0)rc=le_set_microphone_muted(c->backend,v);if(!rc&&json_get_string(q->body,"tts_voice",voice,sizeof(voice))>0)rc=le_set_tts_voice(c->backend,voice);if(!rc&&json_get_string(q->body,"microphone_mix",mix,sizeof(mix))>0)rc=le_set_microphone_mix(c->backend,mix);if(!rc&&json_get_int(q->body,"microphone_lane",&v)>0)rc=le_set_microphone_lane(c->backend,v);if(!rc){int lv=json_get_bool(q->body,"volume_leveling",&v);if(lv<0){err(r,400,LE_INVALID,"volume_leveling must be boolean");return;}if(lv>0)rc=le_set_volume_leveling(c->backend,v);}if(!rc){if(rc2>0&&!reply_custom)rc=le_set_reply_volume(c->backend,0,0);else if(rv>0)rc=le_set_reply_volume(c->backend,1,(int)reply_level);}if(!rc&&eq_request_any(&eq))rc=eq_request_apply(c,&eq);if(rc){err(r,rc==LE_INVALID?400:501,rc,"Audio setting could not be applied");return;}api_log(c,"info","Audio settings updated");event_bus_publish(&c->events,"audio","{\"changed\":true}");audio_json(c,r);return;}}
+ if(!strcmp(p,"/api/v1/audio")){if(!strcmp(q->method,"GET")){audio_json(c,r);return;}if(!strcmp(q->method,"PUT")){char voice[32],mix[16];/* Name the valid microphone_mix values instead of failing generically after other fields were applied (#516). */{int mr=json_get_string(q->body,"microphone_mix",mix,sizeof(mix));if(mr<0||(mr>0&&strcmp(mix,"beamformer")&&strcmp(mix,"average")&&strcmp(mix,"single"))){err(r,400,LE_INVALID,"microphone_mix must be beamformer, average or single");return;}}/* The voice picker only exists for the local engine (#63): validated before anything is applied. */{int vs=json_get_string(q->body,"tts_voice",voice,sizeof(voice));if(vs<0){err(r,400,LE_INVALID,"tts_voice is too long or malformed");return;}if(vs>0&&strcmp(audio_tts_engine(c),"sherpa")){err(r,409,LE_BUSY,!strcmp(audio_tts_engine(c),"wyoming")?"The voice comes from the Wyoming server: change it on the Integrations page":"The voice is chosen in Home Assistant's Assist pipeline");return;}}/* Separate reply volume (#409): reply_volume sets the level; reply_volume_custom:false follows the master again. Validated strictly (integer 0-100, no fraction) before any setting is applied. */long long reply_level=0;int reply_custom=1,rv=json_get_int64_top_level(q->body,"reply_volume",&reply_level),rc2=json_get_bool(q->body,"reply_volume_custom",&reply_custom);if(rc2<0||(rc2>0&&reply_custom&&rv<=0)){err(r,400,LE_INVALID,"reply_volume_custom must be false, or true with reply_volume");return;}if(rv<0||(rv>0&&(reply_level<0||reply_level>100))){err(r,400,LE_INVALID,"reply_volume must be an integer 0-100");return;}/* Residual media level while ducked: duck_percent sets it (integer 0-100); duck_percent_custom:false returns to the engine default. Same strict validation as reply_volume. */long long duck_level=0;int duck_custom=1,dv=json_get_int64_top_level(q->body,"duck_percent",&duck_level),rc3=json_get_bool(q->body,"duck_percent_custom",&duck_custom);if(rc3<0||(rc3>0&&duck_custom&&dv<=0)){err(r,400,LE_INVALID,"duck_percent_custom must be false, or true with duck_percent");return;}if(dv<0||(dv>0&&(duck_level<0||duck_level>100))){err(r,400,LE_INVALID,"duck_percent must be an integer 0-100");return;}/* Owner equaliser and speaker boost: validated whole before any setting is applied. */struct eq_request eq;memset(&eq,0,sizeof(eq));if(q->body&&(strstr(q->body,"\"eq\"")||strstr(q->body,"\"boost_db\""))){struct json_member m[64];size_t count=0,i;int seen_eq=0;if(json_object_members(q->body,q->body_len,m,sizeof(m)/sizeof(m[0]),&count)<0){err(r,400,LE_INVALID,"eq and boost_db need a JSON object body");return;}for(i=0;i<count;i++){if(m[i].name_len==2&&!memcmp(m[i].name,"eq",2)){if(seen_eq++||eq_object_parse(m[i].value,m[i].value_len,&eq)){err(r,400,LE_INVALID,"eq: bass, low_mid, high_mid and treble must be numbers -6 to 6 in steps of 0.5; preset must be flat, bass_boost, treble_boost, vocal, loudness, late_night, warm or custom");return;}}else if(m[i].name_len==8&&!memcmp(m[i].name,"boost_db",8)&&eq_boost_span(m[i].value,m[i].value_len,&eq)){err(r,400,LE_INVALID,"boost_db must be 0, 3 or 6");return;}}}if(json_get_int(q->body,"volume",&v)>0)rc=le_set_volume(c->backend,v);if(!rc&&json_get_int(q->body,"microphone_gain",&v)>0)rc=le_set_microphone_gain(c->backend,v);if(!rc&&json_get_bool(q->body,"microphone_muted",&v)>0)rc=le_set_microphone_muted(c->backend,v);if(!rc&&json_get_string(q->body,"tts_voice",voice,sizeof(voice))>0)rc=le_set_tts_voice(c->backend,voice);if(!rc&&json_get_string(q->body,"microphone_mix",mix,sizeof(mix))>0)rc=le_set_microphone_mix(c->backend,mix);if(!rc&&json_get_int(q->body,"microphone_lane",&v)>0)rc=le_set_microphone_lane(c->backend,v);if(!rc){int lv=json_get_bool(q->body,"volume_leveling",&v);if(lv<0){err(r,400,LE_INVALID,"volume_leveling must be boolean");return;}if(lv>0)rc=le_set_volume_leveling(c->backend,v);}if(!rc){if(rc2>0&&!reply_custom)rc=le_set_reply_volume(c->backend,0,0);else if(rv>0)rc=le_set_reply_volume(c->backend,1,(int)reply_level);}if(!rc){if(rc3>0&&!duck_custom)rc=le_set_duck_percent(c->backend,0,0);else if(dv>0)rc=le_set_duck_percent(c->backend,1,(int)duck_level);}if(!rc&&eq_request_any(&eq))rc=eq_request_apply(c,&eq);if(rc){err(r,rc==LE_INVALID?400:501,rc,"Audio setting could not be applied");return;}api_log(c,"info","Audio settings updated");event_bus_publish(&c->events,"audio","{\"changed\":true}");audio_json(c,r);return;}}
  if(!strcmp(p,"/api/v1/baby-monitor")&&!strcmp(q->method,"GET")){baby_monitor_json(c,r);return;}
  if(!strcmp(p,"/api/v1/microphones/beams")&&!strcmp(q->method,"GET")){microphone_beams_json(c,r);return;}
  if(!strcmp(p,"/api/v1/bluetooth/pairing-mode")&&!strcmp(q->method,"POST")){int enabled=1;if(json_get_bool(q->body,"enabled",&enabled)<1)enabled=1;rc=le_bluetooth_set_pairing_mode(c->backend,enabled);if(rc){err(r,rc==LE_INVALID?400:501,rc,"Bluetooth pairing mode could not be changed");return;}api_log(c,"info",enabled?"Bluetooth pairing mode enabled":"Bluetooth pairing mode disabled");bluetooth_json(c,r);return;}
- if(!strcmp(p,"/api/v1/bluetooth")){if(!strcmp(q->method,"GET")){bluetooth_json(c,r);return;}if(!strcmp(q->method,"PUT")){int changed=0;if(json_get_bool(q->body,"enabled",&v)>0){rc=le_set_bluetooth_enabled(c->backend,v);changed=1;/* The adapter page powers the radio here; record it in the same integration bit the Integrations card uses, so http_server saves it and main.c restores it at boot. */if(!rc){if(v)c->integrations|=8u;else c->integrations&=~8u;}}else if(json_get_bool(q->body,"discoverable",&v)>0){rc=le_bluetooth_set_discoverable(c->backend,v);changed=1;}else if(json_get_bool(q->body,"connectable",&v)>0){rc=le_bluetooth_set_connectable(c->backend,v);changed=1;}if(!changed){err(r,400,LE_INVALID,"A Bluetooth setting is required");return;}if(rc){err(r,rc==LE_INVALID?400:501,rc,"Bluetooth setting could not be applied");return;}bluetooth_json(c,r);return;}method_not_allowed(r);return;}
+ if(!strcmp(p,"/api/v1/bluetooth")){if(!strcmp(q->method,"GET")){bluetooth_json(c,r);return;}if(!strcmp(q->method,"PUT")){int changed=0;if(json_get_bool(q->body,"enabled",&v)>0){rc=le_set_bluetooth_enabled(c->backend,v);changed=1;/* The adapter page powers the radio here; record it in the same integration bit the Integrations card uses, so http_server saves it and main.c restores it at boot. */if(!rc){if(v)c->integrations|=8u;else c->integrations&=~8u;}}else if(json_get_bool(q->body,"discoverable",&v)>0){rc=le_bluetooth_set_discoverable(c->backend,v);changed=1;}else if(json_get_bool(q->body,"connectable",&v)>0){rc=le_bluetooth_set_connectable(c->backend,v);changed=1;}else if(json_get_bool(q->body,"wall_clock",&v)>0){/* Echo Wall Clock hosting, off by default; btd stores the choice. */rc=le_bluetooth_set_wall_clock(c->backend,v);changed=1;if(!rc)api_log(c,"info",v?"Echo Wall Clock support turned on":"Echo Wall Clock support turned off");}if(!changed){err(r,400,LE_INVALID,"A Bluetooth setting is required");return;}if(rc){err(r,rc==LE_INVALID?400:501,rc,"Bluetooth setting could not be applied");return;}bluetooth_json(c,r);return;}method_not_allowed(r);return;}
+ if(!strcmp(p,"/api/v1/bluetooth/clock-resync")&&!strcmp(q->method,"POST")){rc=le_bluetooth_clock_resync(c->backend);if(rc){err(r,rc==LE_NOT_SUPPORTED?501:503,rc,"The wall clock could not be resynced");return;}api_log(c,"info","Wall clock resync requested");ok(r,"{\"resynced\":true}");return;}
  if(!strcmp(p,"/api/v1/bluetooth/scan")&&!strcmp(q->method,"POST")){rc=le_bluetooth_scan(c->backend,1);if(rc){err(r,rc==LE_BUSY?409:501,rc,"Bluetooth discovery could not start");return;}bluetooth_json(c,r);return;}
  if(!strcmp(p,"/api/v1/bluetooth/scan/stop")&&!strcmp(q->method,"POST")){rc=le_bluetooth_scan(c->backend,0);if(rc){err(r,501,rc,"Bluetooth discovery could not stop");return;}bluetooth_json(c,r);return;}
  if((!strcmp(p,"/api/v1/bluetooth/pair")||!strcmp(p,"/api/v1/bluetooth/unpair")||!strcmp(p,"/api/v1/bluetooth/disconnect"))&&!strcmp(q->method,"POST")){char address[24];int type=0,io_capability=3;if(json_get_string(q->body,"address",address,sizeof(address))<1){err(r,400,LE_INVALID,"Bluetooth address is required");return;}json_get_int(q->body,"type",&type);if(!strcmp(p,"/api/v1/bluetooth/pair")){json_get_int(q->body,"io_capability",&io_capability);rc=le_bluetooth_pair(c->backend,address,type,io_capability);}else if(!strcmp(p,"/api/v1/bluetooth/unpair"))rc=le_bluetooth_unpair(c->backend,address,type);else rc=le_bluetooth_disconnect(c->backend,address,type);if(rc){err(r,rc==LE_INVALID?400:501,rc,"Bluetooth device operation failed");return;}bluetooth_json(c,r);return;}
@@ -3359,13 +3636,13 @@ if(!strcmp(p,"/api/v1/audio/test")&&!strcmp(q->method,"POST")){rc=le_play_test_t
    if(rc){err(r,501,rc,"Sleep noise could not be stopped");return;}
    api_log(c,"info","Sleep noise stopped");audio_json(c,r);return;}
   method_not_allowed(r);return;}
- if(!strcmp(p,"/api/v1/led")){if(!strcmp(q->method,"GET")){led_json(c,r);return;}if(!strcmp(q->method,"PUT")){int rr,gg,bb,visualizer_enabled,visualizer_field=json_get_bool(q->body,"visualizer_enabled",&visualizer_enabled);if(visualizer_field<0)rc=LE_INVALID;if(!rc&&json_get_int(q->body,"r",&rr)>0&&json_get_int(q->body,"g",&gg)>0&&json_get_int(q->body,"b",&bb)>0){if(rr<0||rr>255||gg<0||gg>255||bb<0||bb>255)rc=LE_INVALID;else rc=le_set_led_colour(c->backend,(uint8_t)rr,(uint8_t)gg,(uint8_t)bb);}if(!rc&&json_get_int(q->body,"brightness",&v)>0)rc=le_set_led_brightness(c->backend,v);if(!rc&&visualizer_field>0)rc=le_set_led_visualizer_enabled(c->backend,visualizer_enabled);if(rc){err(r,rc==LE_INVALID?400:501,rc,"LED setting could not be applied");return;}event_bus_publish(&c->events,"led","{\"changed\":true}");led_json(c,r);return;}}
+ if(!strcmp(p,"/api/v1/led")){if(!strcmp(q->method,"GET")){led_json(c,r);return;}if(!strcmp(q->method,"PUT")){int rr,gg,bb,visualizer_enabled,visualizer_field=json_get_bool(q->body,"visualizer_enabled",&visualizer_enabled),listening_direction,direction_field=json_get_bool(q->body,"listening_direction",&listening_direction);if(visualizer_field<0||direction_field<0)rc=LE_INVALID;if(!rc&&json_get_int(q->body,"r",&rr)>0&&json_get_int(q->body,"g",&gg)>0&&json_get_int(q->body,"b",&bb)>0){if(rr<0||rr>255||gg<0||gg>255||bb<0||bb>255)rc=LE_INVALID;else rc=le_set_led_colour(c->backend,(uint8_t)rr,(uint8_t)gg,(uint8_t)bb);}if(!rc&&json_get_int(q->body,"brightness",&v)>0)rc=le_set_led_brightness(c->backend,v);if(!rc&&visualizer_field>0)rc=le_set_led_visualizer_enabled(c->backend,visualizer_enabled);/* Opt-in directional listening ring (PR #531): ledd persists it. */if(!rc&&direction_field>0)rc=le_set_led_listening_direction(c->backend,listening_direction);if(rc){err(r,rc==LE_INVALID?400:501,rc,"LED setting could not be applied");return;}event_bus_publish(&c->events,"led","{\"changed\":true}");led_json(c,r);return;}}
  if(!strcmp(p,"/api/v1/led/test")&&!strcmp(q->method,"POST")){rc=le_run_led_test(c->backend);if(rc)err(r,501,rc,"LED test is not available");else ok(r,"{\"testing\":true}");return;}
  if(!strcmp(p,"/api/v1/led/idle")){
   char mode[16];
   if(strcmp(q->method,"PUT")){method_not_allowed(r);return;}
   int auto_off=-1,auto_off_field;long long auto_off_value=0;
-  if(json_duplicate_key(q->body,q->body_len,"mode")||json_get_string(q->body,"mode",mode,sizeof(mode))<1||(strcmp(mode,"off")&&strcmp(mode,"indicator")&&strcmp(mode,"always"))){err(r,400,LE_INVALID,"mode must be off, indicator or always");return;}
+  if(json_duplicate_key(q->body,q->body_len,"mode")||json_get_string(q->body,"mode",mode,sizeof(mode))<1||(strcmp(mode,"off")&&strcmp(mode,"indicator")&&strcmp(mode,"always")&&strcmp(mode,"aurora"))){err(r,400,LE_INVALID,"mode must be off, indicator, always or aurora");return;}
   /* Optional idle auto-off (#323): one of the offered times, never clamped. */
   auto_off_field=json_get_int64(q->body,"auto_off_minutes",&auto_off_value);
   if(json_duplicate_key(q->body,q->body_len,"auto_off_minutes")||auto_off_field<0||(auto_off_field>0&&auto_off_value!=0&&auto_off_value!=5&&auto_off_value!=10&&auto_off_value!=30&&auto_off_value!=60)){err(r,400,LE_INVALID,"auto_off_minutes must be 0, 5, 10, 30 or 60");return;}
@@ -4099,8 +4376,9 @@ static void https_route(struct api_context*c,const struct api_request*q,struct a
     }
     https_private_ca(c,q,r);
 }
-void api_handle(struct api_context*c,const struct api_request*q,struct api_response*r){int rc;(void)voice_pipeline_restart_reap();if(!api_request_authorize(c,q,r))return;if(wake_model_route(c,q,r))return;if(!strcmp(q->path,"/api/v1/https/certificate")||!strcmp(q->path,"/api/v1/https/private-ca")){https_route(c,q,r);return;}if(!strcmp(q->path,"/api/v1/setup")){if(!strcmp(q->method,"GET")){setup_json(c,r);return;}if(!strcmp(q->method,"POST")){rc=setup_apply(c,q->body);if(rc){err(r,rc==LE_BUSY?409:rc==LE_INVALID?400:rc==LE_NOT_SUPPORTED?501:503,rc,rc==LE_BUSY?"Initial setup has already been completed":rc==LE_INVALID?"Setup details are invalid or incomplete":rc==LE_NOT_SUPPORTED?"A required hardware adapter is not available":setup_failure_message(c));return;}api_log(c,"info","Initial setup completed; access-point handoff requested");event_bus_publish(&c->events,"device_state","{\"setup_completed\":true}");ok(r,"{\"completed\":true,\"network_state\":\"connecting\",\"ap_mode_exit_required\":true,\"password_stored\":false}");return;}method_not_allowed(r);return;}if((!strcmp(q->path,"/api/v1")||!strcmp(q->path,"/api/v1/"))&&!strcmp(q->method,"GET")){ok(r,"{\"name\":\"LibreEcho API\",\"version\":\"v1\",\"status\":\"/api/v1/status\",\"playback\":\"/api/v1/playback\",\"setup\":\"/api/v1/setup\",\"openapi\":\"/openapi.json\",\"swagger\":\"/swagger.html\"}");return;}if(!strcmp(q->path,"/api/v1/config")&&!strcmp(q->method,"GET")){out(r,200,"{\"ok\":true,\"data\":{\"api_version\":1,\"os_version\":\"%s\",\"csrf_token\":\"%s\",\"authentication\":\"%s\",\"bootstrap_required\":%s,\"user_count\":%zu,\"bind_policy\":\"%s\",\"max_request_body\":16384,\"setup_completed\":%s,\"setup_url\":\"/setup.html\",\"ui_theme\":\"%s\",\"color_mode\":\"%s\"},\"error\":null}",LE_OS_VERSION_STRING,c->csrf_token,api_bootstrap_required_internal(c)?"bootstrap-required":c->auth.enabled?"users":c->auth_token[0]?"bearer-token":"development-disabled",api_bootstrap_required_internal(c)?"true":"false",c->auth.user_count,c->allow_insecure_lan?"lan-development":"loopback-default",c->setup_completed?"true":"false",c->ui_theme,c->color_mode);return;}api_handle_inner(c,q,r);}
+void api_handle(struct api_context*c,const struct api_request*q,struct api_response*r){int rc;(void)voice_pipeline_restart_advance(0);if(!api_request_authorize(c,q,r))return;if(wake_model_route(c,q,r))return;if(!strcmp(q->path,"/api/v1/https/certificate")||!strcmp(q->path,"/api/v1/https/private-ca")){https_route(c,q,r);return;}if(!strcmp(q->path,"/api/v1/setup")){if(!strcmp(q->method,"GET")){setup_json(c,r);return;}if(!strcmp(q->method,"POST")){rc=setup_apply(c,q->body);if(rc){err(r,rc==LE_BUSY?409:rc==LE_INVALID?400:rc==LE_NOT_SUPPORTED?501:503,rc,rc==LE_BUSY?"Initial setup has already been completed":rc==LE_INVALID?"Setup details are invalid or incomplete":rc==LE_NOT_SUPPORTED?"A required hardware adapter is not available":setup_failure_message(c));return;}api_log(c,"info","Initial setup completed; access-point handoff requested");event_bus_publish(&c->events,"device_state","{\"setup_completed\":true}");ok(r,"{\"completed\":true,\"network_state\":\"connecting\",\"ap_mode_exit_required\":true,\"password_stored\":false}");return;}method_not_allowed(r);return;}if((!strcmp(q->path,"/api/v1")||!strcmp(q->path,"/api/v1/"))&&!strcmp(q->method,"GET")){ok(r,"{\"name\":\"LibreEcho API\",\"version\":\"v1\",\"status\":\"/api/v1/status\",\"playback\":\"/api/v1/playback\",\"setup\":\"/api/v1/setup\",\"openapi\":\"/openapi.json\",\"swagger\":\"/swagger.html\"}");return;}if(!strcmp(q->path,"/api/v1/config")&&!strcmp(q->method,"GET")){out(r,200,"{\"ok\":true,\"data\":{\"api_version\":1,\"os_version\":\"%s\",\"csrf_token\":\"%s\",\"authentication\":\"%s\",\"bootstrap_required\":%s,\"user_count\":%zu,\"bind_policy\":\"%s\",\"max_request_body\":16384,\"setup_completed\":%s,\"setup_url\":\"/setup.html\",\"ui_theme\":\"%s\",\"color_mode\":\"%s\"},\"error\":null}",LE_OS_VERSION_STRING,c->csrf_token,api_bootstrap_required_internal(c)?"bootstrap-required":c->auth.enabled?"users":c->auth_token[0]?"bearer-token":"development-disabled",api_bootstrap_required_internal(c)?"true":"false",c->auth.user_count,c->allow_insecure_lan?"lan-development":"loopback-default",c->setup_completed?"true":"false",c->ui_theme,c->color_mode);return;}api_handle_inner(c,q,r);}
 
-int api_persist_configuration(struct api_context*c){(void)voice_pipeline_restart_reap();return persist_configuration(c);}
+void api_tick(struct api_context*c){(void)c;(void)voice_pipeline_restart_advance(1);}
+int api_persist_configuration(struct api_context*c){(void)voice_pipeline_restart_advance(0);return persist_configuration(c);}
 int api_diagnostics_kernel_authorize(struct api_context*c,const struct api_request*q,struct api_response*r){if(strcmp(q->method,"GET")){method_not_allowed(r);return 0;}if(!security(c,q,r))return 0;return 1;}
 int api_baby_monitor_stream_authorize(struct api_context*c,const struct api_request*q,struct api_response*r,int*card,int*device,int*channels,int*bits,int*channel){const char*prefix="/api/v1/baby-monitor/stream?source=";const char*value;char source[32],pcm[64],extra;size_t n;unsigned parsed_card,parsed_device,parsed_channel=0;if(!c||!q||!r||!card||!device||!channels||!bits||!channel)return 0;if(!security(c,q,r))return 0;if(strcmp(q->method,"GET")){method_not_allowed(r);return 0;}if(strncmp(q->path,prefix,strlen(prefix))){err(r,404,LE_INVALID,"Baby-monitor stream was not found");return 0;}value=q->path+strlen(prefix);n=strcspn(value,"&");if(n==0||query_component_decode(source,sizeof(source),value,n)){err(r,400,LE_INVALID,"A valid microphone source is required");return 0;}if(sscanf(source,"%u:%u%c",&parsed_card,&parsed_device,&extra)!=2||parsed_card>31||parsed_device>31){err(r,400,LE_INVALID,"A valid microphone source is required");return 0;}if(n&&value[n]){const char*ch=strstr(value+n,"&channel=");if(ch&&sscanf(ch+9,"%u%c",&parsed_channel,&extra)!=1){err(r,400,LE_INVALID,"A valid microphone channel is required");return 0;}}if(!strcmp(le_backend_mode(c->backend),"mock")){err(r,501,LE_NOT_SUPPORTED,"Microphone streaming is unavailable in the mock backend");return 0;}if(parsed_card!=0||parsed_device!=24||parsed_channel>6){err(r,400,LE_INVALID,"The selected Echo microphone channel is invalid");return 0;}snprintf(pcm,sizeof(pcm),"/dev/snd/pcmC%uD%uc",parsed_card,parsed_device);if(access(pcm,R_OK)){err(r,503,LE_NOT_SUPPORTED,"Selected microphone source is unavailable");return 0;}*card=(int)parsed_card;*device=(int)parsed_device;*channels=9;*bits=24;*channel=(int)parsed_channel;return 1;}

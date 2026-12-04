@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <sys/socket.h>
 
 #define main airplayd_program_main
@@ -868,6 +869,35 @@ static void test_oversized_item_recovers(void)
     assert(!strcmp(ctx.album, "OK"));
 }
 
+/* The parser runs once per byte read from the metadata pipe: it must not
+ * rescan the whole pending item each time (LibreEcho#398, airplayd in state R
+ * for seconds while a large item streams in). */
+static void test_parser_cost_is_linear(void)
+{
+    static const char valid[] =
+        "<item><type>core</type><code>asal</code>"
+        "<length>2</length><data encoding=\"base64\">"
+        "T0s=</data></item>";
+    struct airplay_ctx ctx;
+    char chunk[1024];
+    clock_t started;
+    int i;
+
+    init_ctx(&ctx);
+    memset(chunk, 'x', sizeof(chunk));
+    started = clock();
+    for (i = 0; i < 100; ++i) {
+        int j;
+        metadata_parser_feed(&ctx, "<item>", 6);
+        for (j = 0; j < 7; ++j)
+            metadata_parser_feed(&ctx, chunk, sizeof(chunk));
+        metadata_parser_feed(&ctx, "</item>", 7);
+    }
+    assert((clock() - started) / (CLOCKS_PER_SEC / 1000) < 500);
+    feed_fragmented(&ctx, valid, 7);
+    assert(!strcmp(ctx.album, "OK"));
+}
+
 static void test_oversized_field_is_ignored(void)
 {
     static const char oversized[] =
@@ -1050,6 +1080,7 @@ int main(void)
     test_ap2_now_playing_plist();
     test_malformed_input_recovers();
     test_oversized_item_recovers();
+    test_parser_cost_is_linear();
     test_oversized_field_is_ignored();
     test_fifo_is_nonblocking();
     test_hostname_refresh_is_noop_while_disabled();

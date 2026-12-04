@@ -45,7 +45,9 @@
 #define LE_BUTTOND_CONFIG "/data/libreecho/config/web-config.json"
 #endif
 #define CONNECT_TIMEOUT_MS 400
+#ifndef TIMER_SOCK_PATH
 #define TIMER_SOCK_PATH "/run/libreecho/timer.sock"
+#endif
 #define PRIVACY_POLL_MS 100
 #define METER_OWNER "buttons"
 
@@ -460,9 +462,32 @@ static int alarm_snooze_press(void)
     return snoozed > 0;
 }
 
+/*
+ * While a Home Assistant timer rings (#428) the action button dismisses the
+ * ring instead of starting a listening turn. HA's timer is already finished,
+ * so nothing is reported back. Returns 1 when a ring was dismissed; nothing
+ * ringing or an unreachable timer daemon falls through to the normal action.
+ */
+static int remote_timer_dismiss_press(void)
+{
+    struct le_adapter *adapter;
+    char data[128];
+    int dismissed = 0;
+    int result;
+
+    adapter = le_adapter_connect(TIMER_SOCK_PATH, CONNECT_TIMEOUT_MS);
+    if (!adapter)
+        return 0;
+    result = le_adapter_call(adapter, "dismiss_remote", "{}", data, sizeof(data));
+    le_adapter_close(adapter);
+    if (result != LE_ADAPTER_OK || json_get_int(data, "dismissed", &dismissed) < 1)
+        return 0;
+    return dismissed > 0;
+}
+
 static int refresh_audio(struct context *ctx)
 {
-    char data[512];
+    char data[2048];
     int volume, muted;
 
     if (audio_call(ctx, "status", NULL, data, sizeof(data)) != LE_ADAPTER_OK ||
@@ -698,7 +723,7 @@ static int voice_request_cancel(const struct context *ctx)
 
 static int action_noise_toggle(struct context *ctx)
 {
-    char data[1024];
+    char data[2048];
     int active;
 
     if (audio_call(ctx, "status", NULL, data, sizeof(data)) != LE_ADAPTER_OK ||
@@ -906,6 +931,11 @@ static void run_action(struct context *ctx, const char *action,
        every other behaviour (a long press keeps its own action). */
     if (strcmp(which, "long press") && alarm_snooze_press()) {
         le_log_info("buttond: action button snoozed a ringing alarm");
+        action_flourish(ctx);
+        return;
+    }
+    if (strcmp(which, "long press") && remote_timer_dismiss_press()) {
+        le_log_info("buttond: action button dismissed a ringing Home Assistant timer");
         action_flourish(ctx);
         return;
     }

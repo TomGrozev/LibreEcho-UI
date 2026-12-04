@@ -19,9 +19,58 @@ void le_service_env_isolate(void);
  * Run `path` with `argv` (argv[0] is the process name, the array is
  * NULL-terminated) under that boundary, and wait for it. Returns 0 when the
  * child exited 0, and -1 when it could not be started, could not be waited
- * for, or exited non-zero.
+ * for, or exited non-zero. There is no bound: the caller decides how long a
+ * service operation may take. Use le_service_command_timeout where a value has
+ * to be bounded.
  */
 int le_service_command(const char *path, const char *const *argv);
+
+/*
+ * The same command with an overall deadline. The child leads its own process
+ * group, and when the deadline passes the group is SIGTERMed, then SIGKILLed,
+ * and reaped before this returns, so the work the init script started cannot
+ * outlive the call. Returns 0 on success, LE_SERVICE_TIMED_OUT when the
+ * deadline passed, and -1 for any other failure.
+ */
+#define LE_SERVICE_TIMED_OUT (-2)
+int le_service_command_timeout(const char *path, const char *const *argv,
+                               unsigned int timeout_ms);
+
+/*
+ * le_service_command_timeout, telling `watch` (when not NULL) which process
+ * group the command runs in: watch(pgid, arg) once the group exists, and
+ * watch(0, arg) once it has been reaped. A caller that may itself be killed
+ * while the command runs records the group so whoever kills it can stop the
+ * script too: the script leads its own group, so killing the caller's group
+ * does not reach it.
+ */
+int le_service_command_watch(const char *path, const char *const *argv,
+                             unsigned int timeout_ms,
+                             void (*watch)(pid_t pgid, void *arg), void *arg);
+
+/*
+ * A monotonic millisecond clock shared with callers that track their own
+ * deadlines, so a timeout is not measured with a second, differently-drifted
+ * clock. Returns 0 when the clock is unavailable.
+ */
+long long le_service_monotonic_ms(void);
+
+/*
+ * Terminate the process group led by `pgid` the way a cancelled command is
+ * terminated: SIGTERM, a grace period for the group to have no runnable member,
+ * then SIGKILL what is left. The leader is not reaped here because the caller
+ * owns that waitpid; a leader that has finished reads as dead already (see
+ * le_service_group_is_live). This waits up to about two seconds, so it is for
+ * a worker process (le_service_command_timeout); an event loop such as the web
+ * daemon's must step through le_service_group_signal instead.
+ */
+void le_service_group_terminate(pid_t pgid);
+
+/*
+ * Send `sig` to the process group led by `pgid`, and to `pgid` itself in case
+ * the group was never created. Never waits.
+ */
+void le_service_group_signal(pid_t pgid, int sig);
 
 /*
  * The same command, for a caller that can be asked to stop while the child is

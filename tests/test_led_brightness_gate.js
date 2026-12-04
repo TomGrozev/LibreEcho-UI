@@ -194,6 +194,22 @@ async function main() {
   }, 'Save sends the positive brightness to the device');
   assert.equal(testButton.disabled, false, 'saving positive brightness re-enables the LED test');
 
+  /* Directional listening ring (PR #531): opt-in, shown only when the API
+     reports the setting, off as reported, and sent with Save. */
+  assert.equal(document.querySelector('#led-direction'), null,
+               'no direction toggle when the device does not report the setting');
+  led = { ...led, listening_direction: false };
+  await globalThis.ledPage();
+  const direction = document.querySelector('#led-direction');
+  assert.ok(direction, 'the direction toggle renders when the setting is reported');
+  assert.equal(direction.checked, false, 'the direction ring is off as reported');
+  direction.checked = true;
+  direction.dispatchEvent({ type: 'input' });
+  assert.equal(document.querySelector('#save-led').disabled, false,
+               'toggling the direction ring marks LED settings dirty');
+  await document.querySelector('#save-led').onclick();
+  assert.equal(lastPut.listening_direction, true, 'Save sends the direction ring setting');
+
   console.log('led brightness gate: ok');
 }
 

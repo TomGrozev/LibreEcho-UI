@@ -71,6 +71,28 @@
 #define RING_PIXELS 12
 #define METER_DEFAULT_HOLD_MS 1500U
 #define METER_MAX_HOLD_MS 10000U
+/* Listening direction cue.  Twelve pixels at 30 degrees each, the measured
+   front-centre pair is 10/11 (#110).  The base ring stays dim so the pointer
+   is the bright part of the cue. */
+#define DIRECTION_DEFAULT_WIDTH_DEG 100U
+#define DIRECTION_BASE_PERCENT 40U
+#define RING_PIXEL_STEP_DEG 30U
+/*
+ * UNVERIFIED: the way the LED chain runs round the ring.  1 means pixel
+ * index increases clockwise viewed from above (10 -> 11 -> 0 going from the
+ * volume-down button towards the mute button), -1 the mirror image.
+ *
+ * Nothing in source fixes this.  ledd writes pixel i to IS31FL3236 channels
+ * 3i..3i+2 of the kernel's 36-byte frame; the driver only rotates that by
+ * the DTS "channel-offset" (3 on libreecho-radar-puffin.dts, the DTB the
+ * Dot boots too) and the DTS has no per-LED position.  The only hardware
+ * measurement is #110's: pixels 10 and 11 straddle the front, which holds
+ * either way.  micd's azimuths are measured (Radar, clockwise from the
+ * volume-down button, docs/MICROPHONE_ARCHITECTURE.md), so a talker at the
+ * mute button (90 degrees) must light pixels 1/2 when this is right.  Check
+ * that on Radar and on Dot and flip the sign here if the pointer mirrors.
+ */
+#define RING_CHAIN_DIRECTION 1
 /* Unlit gauge pixels keep a faint trace of the colour so the ring reads as a
    dial with an empty section rather than as a few disconnected pixels. */
 #define METER_TRACK_PERCENT 6U
@@ -102,6 +124,18 @@
 #define IDLE_MODE_OFF       0
 #define IDLE_MODE_INDICATOR 1
 #define IDLE_MODE_ALWAYS    2
+#define IDLE_MODE_AURORA    3
+/* Slow ambient colour cycle across the whole ring when idle_mode is
+   IDLE_MODE_AURORA.  It stays within green -> gold -> amber: no state uses
+   those as a whole-ring colour, while reds, pinks and violets mean mute,
+   error, do-not-disturb or thinking and light blue / cyan means listening.
+   Eight stops 20 s apart form a symmetric 160 s pendulum loop.  At this speed
+   a channel moves at most 4 of 255 per second (emerald <-> moss green), so a
+   400 ms frame steps at most 1.6 input units (about 1% of the light after
+   gamma-2): too small to see as a step, at half the wakeups of 200 ms. */
+#define IDLE_AURORA_FRAME_MS 400
+#define IDLE_AURORA_STEP_SECONDS 20.0
+#define IDLE_AURORA_STOPS 8U
 /* The two pixels either side of the ring's front centre, green at 20%
    brightness.  Pixel 0 sits one step off centre; pixels 10 and 11 were
    identified on hardware as the front-centre pair. */
@@ -193,6 +227,11 @@ struct led_state {
     unsigned int sleep_period_ms;
     int sleep_timer_minutes;
     int sleep_restore_on_boot;
+    /* Opt-in directional listening cue (PR #531): when set, the wake and
+       listening indicators point a brighter segment at micd's talker beam
+       instead of the default red wake pulse.  Off unless the owner turns it
+       on; callers read it from "status" before they ask micd. */
+    int listening_direction;
 };
 
 
@@ -257,6 +296,8 @@ struct daemon_context {
     /* Idle auto-off (UI #323), runtime only. */
     double idle_last_activity;
     int idle_base_asleep;
+    /* Continuous phase anchor for IDLE_MODE_AURORA, runtime only. */
+    double idle_aurora_started;
     char startup_ready_path[MAX_PATH];
     double startup_animation_started;
     double startup_animation_next_frame;
@@ -265,11 +306,17 @@ struct daemon_context {
     struct colour pattern_colour;
     unsigned int pattern_repeats;
     double pattern_started;
+    int pattern_has_azimuth;
+    unsigned int pattern_azimuth;
+    unsigned int pattern_width;
     int mute_pattern_active;
     struct colour mute_pattern_colour;
     int pattern_previous_kind;
     struct colour pattern_previous_colour;
     unsigned int pattern_previous_repeats;
+    int pattern_previous_has_azimuth;
+    unsigned int pattern_previous_azimuth;
+    unsigned int pattern_previous_width;
     char pattern_owner[32];
     char pattern_previous_owner[32];
     struct colour pattern_saved;
@@ -356,9 +403,10 @@ struct daemon_context {
 
 /* PATTERN_SOLID holds a steady colour until its owner stops it. The mute
    indicator needs a state you can read at a glance, which neither the pulse
-   nor the 1.5s meter can express. */
+   nor the 1.5s meter can express. PATTERN_DIRECTION is the listening cue:
+   a dim coloured ring with a brighter segment at pattern_azimuth. */
 enum pattern_kind { PATTERN_NONE = 0, PATTERN_PULSE, PATTERN_FLASH,
-                    PATTERN_SOLID };
+                    PATTERN_SOLID, PATTERN_DIRECTION };
 enum visualizer_mood {
     VISUALIZER_MOOD_CALM = 0,
     VISUALIZER_MOOD_BALANCED,
@@ -1808,6 +1856,13 @@ static void load_state(struct led_state *state)
         json_span_is_object(object)) {
         read_colour(object, &state->current, 1);
     }
+    {
+        struct request r = { .args = root, .have_args = 1 };
+        unsigned int v;
+
+        if (get_arg_unsigned(&r, "listening_direction", &v, 1) == 0)
+            state->listening_direction = (int)v;
+    }
     if (json_object_find(root, "night", &object) == 1 &&
         json_span_is_object(object)) {
         struct request r = { .args = object, .have_args = 1 };
@@ -1837,7 +1892,7 @@ static void load_state(struct led_state *state)
             json_span_is_object(object)) {
             struct request r = { .args = object, .have_args = 1 };
             unsigned int v;
-            if (get_arg_unsigned(&r, "mode", &v, IDLE_MODE_ALWAYS) == 0)
+            if (get_arg_unsigned(&r, "mode", &v, IDLE_MODE_AURORA) == 0)
                 mode = v;
             if (get_arg_unsigned(&r, "policy", &v, 0xffffU) == 0)
                 policy = v;
@@ -1909,6 +1964,7 @@ static int persist_state(const struct led_state *state)
         "\"idle\":{\"mode\":%d,\"policy\":%u,\"auto_off_minutes\":%d},"
         "\"sleep\":{\"mode\":%d,\"brightness\":%u,\"period_ms\":%u,"
         "\"timer_minutes\":%d,\"restore_on_boot\":%d},"
+        "\"listening_direction\":%d,"
         "\"profiles\":{",
         state->current.r, state->current.g, state->current.b,
         state->current.brightness, state->boot.r, state->boot.g, state->boot.b,
@@ -1917,7 +1973,8 @@ static int persist_state(const struct led_state *state)
         state->idle_mode, IDLE_POLICY_VERSION, state->idle_auto_off_minutes,
         state->sleep_mode,
         state->sleep_brightness, state->sleep_period_ms,
-        state->sleep_timer_minutes, state->sleep_restore_on_boot);
+        state->sleep_timer_minutes, state->sleep_restore_on_boot,
+        state->listening_direction);
     if (n < 0 || (size_t)n >= sizeof(text))
         return -1;
     for (i = 0; i < PROFILE_COUNT; i++) {
@@ -2670,6 +2727,54 @@ static void apply_sunrise_light(struct daemon_context *ctx, double now)
     hardware_apply(ctx, &c);
 }
 
+static unsigned int aurora_mix(unsigned int from, unsigned int to, double p)
+{
+    double v = (double)from + ((double)to - (double)from) * p;
+
+    return v <= 0.0 ? 0U : v >= 255.0 ? 255U : (unsigned int)(v + 0.5);
+}
+
+/* Calm ambient colour cycle across the whole ring: emerald, moss green,
+   chartreuse, warm gold and amber, then back the same way.  Reds, pinks,
+   violets and light blue / cyan are deliberately left out so mute, error,
+   do-not-disturb, thinking and listening stay unmistakable. Drawn through
+   hardware_apply(), so master brightness, night mode, calibration, gamma-2
+   and IS31 fine smoothing all apply. */
+static void apply_idle_aurora(struct daemon_context *ctx, double now)
+{
+    static const struct led_rgb palette[IDLE_AURORA_STOPS] = {
+        { 32U, 255U, 112U}, /* emerald */
+        {112U, 255U,  48U}, /* moss green */
+        {184U, 255U,  32U}, /* chartreuse */
+        {255U, 204U,  26U}, /* warm gold */
+        {255U, 140U,  16U}, /* amber */
+        {255U, 204U,  26U}, /* warm gold (return) */
+        {184U, 255U,  32U}, /* chartreuse (return) */
+        {112U, 255U,  48U}  /* moss green (return) */
+    };
+    double elapsed = now - ctx->idle_aurora_started;
+    double period = IDLE_AURORA_STEP_SECONDS * (double)IDLE_AURORA_STOPS;
+    double cycles, phase, pos, frac;
+    size_t idx, next;
+    struct colour c;
+
+    if (elapsed < 0.0)
+        elapsed = 0.0;
+    cycles = elapsed / period;
+    phase = cycles - (double)(unsigned long long)cycles;
+    pos = phase * (double)IDLE_AURORA_STOPS;
+    idx = (size_t)pos;
+    if (idx >= IDLE_AURORA_STOPS)
+        idx = IDLE_AURORA_STOPS - 1U;
+    next = (idx + 1U) % IDLE_AURORA_STOPS;
+    frac = pos - (double)idx;
+    c.r = aurora_mix(palette[idx].r, palette[next].r, frac);
+    c.g = aurora_mix(palette[idx].g, palette[next].g, frac);
+    c.b = aurora_mix(palette[idx].b, palette[next].b, frac);
+    c.brightness = ctx->state.current.brightness;
+    hardware_apply(ctx, &c);
+}
+
 static void apply_base_state(struct daemon_context *ctx, double now)
 {
     struct pixel pixels[RING_PIXELS];
@@ -2690,6 +2795,10 @@ static void apply_base_state(struct daemon_context *ctx, double now)
         for (i = 0; i < RING_PIXELS; i++)
             pixels[i] = (struct pixel){0, 0, 0};
         output_pixels(ctx, pixels, 0U);
+        return;
+    }
+    if (ctx->state.idle_mode == IDLE_MODE_AURORA) {
+        apply_idle_aurora(ctx, now);
         return;
     }
     if (ctx->state.idle_mode == IDLE_MODE_ALWAYS) {
@@ -2722,6 +2831,20 @@ static int base_layer_visible(const struct daemon_context *ctx)
     return !ctx->visualizer_active && !ctx->animation_active &&
            !ctx->pattern_active && !ctx->test_active && !ctx->meter_active &&
            !ctx->startup_animation_active;
+}
+
+static int idle_aurora_active(const struct daemon_context *ctx)
+{
+    return ctx->state.idle_mode == IDLE_MODE_AURORA &&
+           base_layer_visible(ctx) && !ctx->sunrise_active &&
+           !ctx->sleep_active && !ctx->idle_base_asleep &&
+           ctx->state.current.brightness > 0U;
+}
+
+/* Milliseconds until the next Aurora idle frame, or -1 when inactive. */
+static int idle_aurora_timeout(const struct daemon_context *ctx)
+{
+    return idle_aurora_active(ctx) ? IDLE_AURORA_FRAME_MS : -1;
 }
 
 static double idle_auto_off_deadline(const struct daemon_context *ctx)
@@ -2822,7 +2945,8 @@ static const char *pattern_name(int kind)
 {
     return kind == PATTERN_PULSE ? "pulse" :
            kind == PATTERN_FLASH ? "flash" :
-           kind == PATTERN_SOLID ? "solid" : "none";
+           kind == PATTERN_SOLID ? "solid" :
+           kind == PATTERN_DIRECTION ? "direction" : "none";
 }
 
 static void copy_pattern_owner(char *destination, const char *source)
@@ -2860,9 +2984,13 @@ static void stop_pattern(struct daemon_context *ctx, const char *owner,
             ctx->pattern_kind = ctx->pattern_previous_kind;
             ctx->pattern_colour = ctx->pattern_previous_colour;
             ctx->pattern_repeats = ctx->pattern_previous_repeats;
+            ctx->pattern_has_azimuth = ctx->pattern_previous_has_azimuth;
+            ctx->pattern_azimuth = ctx->pattern_previous_azimuth;
+            ctx->pattern_width = ctx->pattern_previous_width;
             copy_pattern_owner(ctx->pattern_owner,
                                ctx->pattern_previous_owner);
             ctx->pattern_previous_kind = PATTERN_NONE;
+            ctx->pattern_previous_has_azimuth = 0;
             ctx->pattern_previous_owner[0] = '\0';
             ctx->pattern_started = now;
             return;
@@ -2879,6 +3007,8 @@ static void stop_pattern(struct daemon_context *ctx, const char *owner,
     ctx->pattern_active = 0;
     ctx->pattern_kind = PATTERN_NONE;
     ctx->pattern_previous_kind = PATTERN_NONE;
+    ctx->pattern_has_azimuth = 0;
+    ctx->pattern_previous_has_azimuth = 0;
     ctx->pattern_owner[0] = '\0';
     ctx->pattern_previous_owner[0] = '\0';
     ctx->state.current = ctx->pattern_saved;
@@ -2908,18 +3038,25 @@ static void start_pattern(struct daemon_context *ctx, int kind,
             ctx->pattern_previous_kind = ctx->pattern_kind;
             ctx->pattern_previous_colour = ctx->pattern_colour;
             ctx->pattern_previous_repeats = ctx->pattern_repeats;
+            ctx->pattern_previous_has_azimuth = ctx->pattern_has_azimuth;
+            ctx->pattern_previous_azimuth = ctx->pattern_azimuth;
+            ctx->pattern_previous_width = ctx->pattern_width;
             copy_pattern_owner(ctx->pattern_previous_owner, ctx->pattern_owner);
         }
     } else {
         ctx->pattern_saved = ctx->state.current;
         ctx->pattern_saved_animation = ctx->animation_active;
         ctx->pattern_previous_kind = PATTERN_NONE;
+        ctx->pattern_previous_has_azimuth = 0;
         ctx->pattern_previous_owner[0] = '\0';
     }
     ctx->pattern_active = 1;
     ctx->pattern_kind = kind;
     ctx->pattern_colour = *colour;
     ctx->pattern_repeats = repeats;
+    ctx->pattern_has_azimuth = 0;
+    ctx->pattern_azimuth = 0;
+    ctx->pattern_width = DIRECTION_DEFAULT_WIDTH_DEG;
     copy_pattern_owner(ctx->pattern_owner, owner);
     ctx->pattern_started = now;
     ctx->animation_active = 0;
@@ -2950,12 +3087,91 @@ static int dnd_pattern_held(const struct daemon_context *ctx, struct colour *col
 
 static void update_pattern(struct daemon_context *ctx, double now);
 
+/*
+ * The ring's front centre sits between pixels 10 and 11 (measured on hardware
+ * for the idle indicator, #110).  Mic azimuths are clockwise from front, so
+ * pixel i's centre is RING_CHAIN_DIRECTION * 30 * (i - 10.5) degrees: with a
+ * clockwise chain pixel 11 is at 15, pixel 10 at 345 and pixel 0 at 45; the
+ * mirror image swaps the sides.  See RING_CHAIN_DIRECTION for what is and is
+ * not verified about that sign.
+ */
+static unsigned int direction_pixel_angle(size_t pixel)
+{
+    /* Twice the angle keeps the half-pixel offset in integers. */
+    int doubled = RING_CHAIN_DIRECTION *
+                  (int)RING_PIXEL_STEP_DEG * (2 * (int)pixel - 21);
+    int angle = (doubled / 2) % 360;
+
+    return (unsigned int)(angle < 0 ? angle + 360 : angle);
+}
+
+static unsigned int direction_distance(unsigned int a, unsigned int b)
+{
+    unsigned int distance = a > b ? a - b : b - a;
+
+    return distance > 180U ? 360U - distance : distance;
+}
+
+/* 0 at the edge of the segment, 100 on its axis. */
+static unsigned int direction_pointer_level(unsigned int distance,
+                                            unsigned int half_width)
+{
+    if (half_width == 0U || distance >= half_width)
+        return 0U;
+    return (half_width - distance) * 100U / half_width;
+}
+
+/*
+ * Alexa-style listening cue: a dim ring in the Listening theme colour with a
+ * brighter segment at the selected talker beam.  The segment is interpolated
+ * across neighbouring pixels so a 12-pixel ring still reads as a direction
+ * rather than a single hard-edged LED.
+ */
+static void apply_direction_pattern(struct daemon_context *ctx)
+{
+    struct led_rgb frame[RING_PIXELS];
+    const struct colour *colour = &ctx->pattern_colour;
+    unsigned int base_r = colour->r * DIRECTION_BASE_PERCENT / 100U;
+    unsigned int base_g = colour->g * DIRECTION_BASE_PERCENT / 100U;
+    unsigned int base_b = colour->b * DIRECTION_BASE_PERCENT / 100U;
+    unsigned int pointer_r =
+        colour->r + (255U - colour->r) * 85U / 100U;
+    unsigned int pointer_g =
+        colour->g + (255U - colour->g) * 85U / 100U;
+    unsigned int pointer_b =
+        colour->b + (255U - colour->b) * 85U / 100U;
+    unsigned int half_width = ctx->pattern_width / 2U;
+    size_t i;
+
+    if (half_width < 15U)
+        half_width = 15U;
+    if (half_width > 90U)
+        half_width = 90U;
+    for (i = 0; i < RING_PIXELS; i++) {
+        unsigned int level = 0U;
+
+        if (ctx->pattern_has_azimuth) {
+            unsigned int distance = direction_distance(
+                direction_pixel_angle(i), ctx->pattern_azimuth);
+            level = direction_pointer_level(distance, half_width);
+        }
+        frame[i].r = base_r + (pointer_r - base_r) * level / 100U;
+        frame[i].g = base_g + (pointer_g - base_g) * level / 100U;
+        frame[i].b = base_b + (pointer_b - base_b) * level / 100U;
+    }
+    output_logical_rgb(ctx, frame, colour->brightness);
+}
+
 static void update_pattern(struct daemon_context *ctx, double now)
 {
     double elapsed = now - ctx->pattern_started;
     struct colour output = ctx->pattern_colour;
     int on = 1;
 
+    if (ctx->pattern_kind == PATTERN_DIRECTION) {
+        apply_direction_pattern(ctx);
+        return;
+    }
     if (ctx->pattern_kind == PATTERN_PULSE) {
         double phase = elapsed * 0.6666666667;
         double wave;
@@ -2972,9 +3188,13 @@ static void update_pattern(struct daemon_context *ctx, double now)
                 ctx->pattern_kind = ctx->pattern_previous_kind;
                 ctx->pattern_colour = ctx->pattern_previous_colour;
                 ctx->pattern_repeats = ctx->pattern_previous_repeats;
+                ctx->pattern_has_azimuth = ctx->pattern_previous_has_azimuth;
+                ctx->pattern_azimuth = ctx->pattern_previous_azimuth;
+                ctx->pattern_width = ctx->pattern_previous_width;
                 copy_pattern_owner(ctx->pattern_owner,
                                    ctx->pattern_previous_owner);
                 ctx->pattern_previous_kind = PATTERN_NONE;
+                ctx->pattern_previous_has_azimuth = 0;
                 ctx->pattern_previous_owner[0] = '\0';
                 ctx->pattern_started = now;
                 update_pattern(ctx, now);
@@ -3286,6 +3506,8 @@ static void update_animation(struct daemon_context *ctx, double now)
     } else if (ctx->sleep_active &&
                ctx->state.sleep_mode == SLEEP_MODE_PULSE) {
         apply_sleep_light(ctx, now);
+    } else if (idle_aurora_active(ctx)) {
+        apply_idle_aurora(ctx, now);
     }
 }
 
@@ -3306,7 +3528,8 @@ static unsigned int sleep_remaining_ms(const struct daemon_context *ctx)
 static const char *idle_mode_name(int mode)
 {
     return mode == IDLE_MODE_INDICATOR ? "indicator" :
-           mode == IDLE_MODE_ALWAYS ? "always" : "off";
+           mode == IDLE_MODE_ALWAYS ? "always" :
+           mode == IDLE_MODE_AURORA ? "aurora" : "off";
 }
 
 static const char *sleep_mode_name(int mode)
@@ -3328,6 +3551,7 @@ static int status_json(const struct daemon_context *ctx, char *out,
         "\"startup_animation_active\":%s,"
         "\"pattern_active\":%s,\"pattern\":\"%s\",\"pattern_owner\":\"%s\","
         "\"visualizer_enabled\":%s,\"visualizer_active\":%s,"
+        "\"listening_direction\":%s,"
         "\"visualizer_owner\":\"%s\","
         "\"visualizer_mood\":\"%s\","
         "\"meter_active\":%s,\"meter_value\":%u,\"meter_owner\":\"%s\","
@@ -3355,7 +3579,9 @@ static int status_json(const struct daemon_context *ctx, char *out,
         ctx->pattern_active ? "true" : "false", pattern_name(ctx->pattern_kind),
         ctx->pattern_owner,
         ctx->visualizer_enabled ? "true" : "false",
-        ctx->visualizer_active ? "true" : "false", ctx->visualizer_owner,
+        ctx->visualizer_active ? "true" : "false",
+        ctx->state.listening_direction ? "true" : "false",
+        ctx->visualizer_owner,
         ctx->visualizer_active &&
                 ctx->visualizer_mood >= 0 &&
                 ctx->visualizer_mood < VISUALIZER_MOOD_COUNT
@@ -3523,6 +3749,31 @@ static int handle_request(struct daemon_context *ctx, int fd,
                              NULL);
     }
 
+    if (strcmp(request.command, "set_listening_direction") == 0) {
+        int enabled;
+        if (!request.have_args ||
+            json_get_boolean(request.args, "enabled", &enabled) != 0)
+            return send_response(fd, request.id, 0, NULL,
+                                 "enabled must be boolean");
+        {
+            int before = ctx->state.listening_direction;
+
+            ctx->state.listening_direction = enabled ? 1 : 0;
+            /* Like the other persisted settings: a failed save is reported
+               and the running value stays what is on disk. */
+            if (persist_state(&ctx->state) != 0) {
+                ctx->state.listening_direction = before;
+                return send_response(fd, request.id, 0, NULL,
+                                     "listening direction could not be saved");
+            }
+        }
+        return send_response(fd, request.id, 1,
+                             enabled
+                                 ? "{\"listening_direction\":true}"
+                                 : "{\"listening_direction\":false}",
+                             NULL);
+    }
+
     if (strcmp(request.command, "set_boot_profile") == 0) {
         colour = ctx->state.boot;
         if (get_arg_unsigned(&request, "r", &r, 255) != 0 ||
@@ -3578,10 +3829,17 @@ static int handle_request(struct daemon_context *ctx, int fd,
         }
         if (!strcmp(pattern, "pulse") || !strcmp(pattern, "flash") ||
             !strcmp(pattern, "full_ring_flash") ||
-            !strcmp(pattern, "solid")) {
+            !strcmp(pattern, "solid") ||
+            !strcmp(pattern, "direction")) {
             int kind = !strcmp(pattern, "pulse") ? PATTERN_PULSE :
-                       !strcmp(pattern, "solid") ? PATTERN_SOLID : PATTERN_FLASH;
-            int pattern_profile;
+                       !strcmp(pattern, "solid") ? PATTERN_SOLID :
+                       !strcmp(pattern, "direction") ? PATTERN_DIRECTION :
+                       PATTERN_FLASH;
+            int pattern_profile, have_profile, profile_colour = 0;
+            struct json_span profile_colour_span;
+            unsigned int azimuth = 0U;
+            unsigned int width = DIRECTION_DEFAULT_WIDTH_DEG;
+            int has_azimuth = 0;
 
             if (get_arg_unsigned(&request, "r", &r, 255) != 0 ||
                 get_arg_unsigned(&request, "g", &g, 255) != 0 ||
@@ -3590,6 +3848,22 @@ static int handle_request(struct daemon_context *ctx, int fd,
                 get_arg_unsigned(&request, "repeats", &repeats, 100) != 0)
                 return send_response(fd, request.id, 0, NULL,
                                      "pattern requires r, g, b, brightness and repeats");
+            have_profile = get_arg_profile_field(&request, "profile",
+                                                  &pattern_profile) == 0;
+            if (json_object_find(request.args, "profile_colour",
+                                 &profile_colour_span) == 1 &&
+                json_get_boolean(request.args, "profile_colour",
+                                  &profile_colour) != 0)
+                return send_response(fd, request.id, 0, NULL,
+                                     "profile_colour must be a boolean");
+            if (profile_colour && !have_profile)
+                return send_response(fd, request.id, 0, NULL,
+                                     "profile_colour requires a valid profile");
+            if (kind == PATTERN_DIRECTION) {
+                has_azimuth = get_arg_unsigned(
+                    &request, "azimuth", &azimuth, 359) == 0;
+                (void)get_arg_unsigned(&request, "width", &width, 180);
+            }
             /*
              * An optional "profile" takes the brightness from that state
              * theme instead of the literal above. The wake indicator uses it
@@ -3599,25 +3873,40 @@ static int handle_request(struct daemon_context *ctx, int fd,
              * the settings page already offers, rather than through a knob
              * invented for this.
              *
-             * Only the brightness is taken. The colour stays the caller's, so
+             * By default only brightness is taken. Colour stays the caller's, so
              * the wake pulse remains red rather than becoming the theme's idle
              * colour. A profile brightness of zero is honoured: someone who
-             * turns the indicator off means it.
+             * turns the indicator off means it. Voice state themes can opt into
+             * the saved RGB too with profile_colour=true; this leaves fixed-red
+             * wake indicators and explicit HA light colours unchanged. The
+             * direction cue always takes the theme colour when a profile is
+             * given: the whole listening ring is that theme, with a brighter
+             * segment.
              *
              * Unlike "animate", nothing here is written to state.current or
              * persisted -- a transient indicator must leave the saved ring
              * settings as it found them.
              */
-            if (get_arg_profile_field(&request, "profile",
-                                      &pattern_profile) == 0)
+            if (have_profile)
                 brightness =
                     (unsigned int)ctx->state.profiles[pattern_profile].brightness;
+            if (have_profile &&
+                (profile_colour || kind == PATTERN_DIRECTION)) {
+                r = ctx->state.profiles[pattern_profile].r;
+                g = ctx->state.profiles[pattern_profile].g;
+                b = ctx->state.profiles[pattern_profile].b;
+            }
             colour.r = r;
             colour.g = g;
             colour.b = b;
             colour.brightness = brightness;
             idle_note_activity(ctx, now);
             start_pattern(ctx, kind, &colour, repeats, owner, now);
+            if (kind == PATTERN_DIRECTION) {
+                ctx->pattern_has_azimuth = has_azimuth;
+                ctx->pattern_azimuth = azimuth;
+                ctx->pattern_width = width;
+            }
             update_pattern(ctx, now);
             return send_response(fd, request.id, 1, "{\"pattern_active\":true}", NULL);
         }
@@ -3785,9 +4074,11 @@ static int handle_request(struct daemon_context *ctx, int fd,
             ctx->state.idle_mode = IDLE_MODE_INDICATOR;
         else if (!strcmp(mode, "always"))
             ctx->state.idle_mode = IDLE_MODE_ALWAYS;
+        else if (!strcmp(mode, "aurora"))
+            ctx->state.idle_mode = IDLE_MODE_AURORA;
         else
             return send_response(fd, request.id, 0, NULL,
-                                 "idle mode must be off, indicator or always");
+                                 "idle mode must be off, indicator, always or aurora");
         if (json_object_find(request.args, "auto_off_minutes",
                              &auto_off_field) == 1 &&
             (get_arg_unsigned(&request, "auto_off_minutes", &auto_off, 60U) != 0 ||
@@ -3809,6 +4100,9 @@ static int handle_request(struct daemon_context *ctx, int fd,
             return send_response(fd, request.id, 0, NULL,
                                  "cannot persist idle mode");
         }
+        if (ctx->state.idle_mode == IDLE_MODE_AURORA &&
+            previous_idle_mode != IDLE_MODE_AURORA)
+            ctx->idle_aurora_started = now;
         if (!ctx->visualizer_active && !ctx->animation_active &&
             !ctx->pattern_active && !ctx->test_active && !ctx->meter_active &&
             !ctx->startup_animation_active)
@@ -4270,7 +4564,8 @@ int main(int argc, char **argv)
     hardware_detect(&ctx.hw, force_stub);
     if (hardware_claim(&ctx.hw) != 0)
         return EXIT_FAILURE;
-    apply_base_state(&ctx, monotonic_seconds());
+    ctx.idle_aurora_started = monotonic_seconds();
+    apply_base_state(&ctx, ctx.idle_aurora_started);
     if (startup_animation_requested && !path_is_file(ctx.startup_ready_path)) {
         ctx.startup_animation_active = 1;
         ctx.startup_animation_started = monotonic_seconds();
@@ -4338,9 +4633,12 @@ int main(int argc, char **argv)
                 timeout = auto_off_timeout;
             {
                 int sunrise_wait = sunrise_timeout(&ctx, now);
+                int aurora_wait = idle_aurora_timeout(&ctx);
 
                 if (sunrise_wait >= 0 && (timeout < 0 || sunrise_wait < timeout))
                     timeout = sunrise_wait;
+                if (aurora_wait >= 0 && (timeout < 0 || aurora_wait < timeout))
+                    timeout = aurora_wait;
             }
         }
 
@@ -4374,7 +4672,8 @@ int main(int argc, char **argv)
             ctx.animation_active || ctx.pattern_active ||
             ctx.visualizer_active || ctx.meter_active ||
             (ctx.sleep_active &&
-             ctx.state.sleep_mode == SLEEP_MODE_PULSE))
+             ctx.state.sleep_mode == SLEEP_MODE_PULSE) ||
+            idle_aurora_active(&ctx))
             update_animation(&ctx, now);
         sleep_tick(&ctx, now);
         sunrise_tick(&ctx, now);

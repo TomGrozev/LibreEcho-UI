@@ -103,6 +103,12 @@ the one-shot compatibility marker is pending, and `wlan0_registered` reports
 whether the kernel currently exposes the Wi-Fi interface. A degraded wake-word
 adapter returns the valid fallback `wake_word: "LibreEcho"`.
 
+`error` is `VENDOR_IMPORT_NO_COMPATIBLE_SET` when no complete, structurally
+compatible firmware set exists (images before 0.14.7 report the same condition
+as `VENDOR_IMPORT_NO_HASH_PINNED_SET`; the setup page treats both identically).
+With `state: "failed"` the setup page shows the reason and a "Check again"
+button instead of retrying indefinitely.
+
 ```json
 {
   "ok": true,
@@ -500,9 +506,13 @@ render the existing unsupported state without logging an HTTP error.
     "startup_sound": true,
     "amplifier_on": true,
     "output_available": true,
+    "tts_engine": "sherpa",
+    "tts_voice_settings": "audio",
     "volume_leveling": false,
     "reply_volume": 50,
     "reply_volume_custom": false,
+    "duck_percent": 25,
+    "duck_percent_custom": false,
     "eq": { "preset": "flat", "bass": 0, "low_mid": 0, "high_mid": 0, "treble": 0 },
     "boost_db": 0,
     "microphone_mix": "beamformer",
@@ -517,9 +527,22 @@ render the existing unsupported state without logging an HTTP error.
 }
 ```
 
+`tts_engine` is the engine that actually speaks: `sherpa` (on device),
+`wyoming` (the Wyoming server configured in `/voice-pipeline` custom mode) or
+`home-assistant` (the Assist pipeline). `tts_voice_settings` names where that
+engine's voice is set: `audio` (this endpoint), `voice-pipeline` or
+`home-assistant`. `tts_voice` and `tts_voices` always describe the engine in use:
+the local voices for `sherpa`, the configured Wyoming voice as a single entry for
+`wyoming`, and an empty list with an empty `tts_voice` for `home-assistant`.
+
 #### PUT /api/v1/audio
 
 Update audio settings.
+
+`tts_voice` changes the on-device voice and is accepted only while `tts_engine`
+is `sherpa`. In the other modes it returns `409`, and nothing else in the request
+is applied; the Wyoming voice is set with `PUT /api/v1/voice-pipeline`
+(`tts_voice`). An over-long or malformed `tts_voice` returns `400`.
 
 **Request:**
 ```json
@@ -532,6 +555,7 @@ Update audio settings.
   "tts_voice": "southern-female",
   "volume_leveling": true,
   "reply_volume": 35,
+  "duck_percent": 5,
   "eq": { "preset": "vocal" },
   "boost_db": 3
 }
@@ -574,6 +598,27 @@ before anything changes. Home Assistant sees the same level as the `Reply
 volume` number entity (config category, 0–100 %); setting it there sets a
 separate level. The audible effect needs a LibreEcho-Platform audio engine
 that reads `reply.volume` (0.14.6 and later); older engines ignore it.
+
+`duck_percent` (integer `0`–`100`) is the residual media level while music and
+other media are ducked under higher-priority audio — voice turns,
+announcements and chimes. `0` mutes media completely while ducked. It is
+persisted by audiod and published for the audio engine as
+`/run/libreecho-audio/duck.volume` (a plain percent, like `reply.volume`).
+`"duck_percent_custom": false` returns ducking to the engine's compiled
+default (about 25 percent; the runtime file is then absent). Alarms always
+mute media fully regardless of this setting. GET reports `duck_percent`
+(the level in effect, equal to the engine default while following) and
+`duck_percent_custom`. An out-of-range or non-integer `duck_percent`, a
+non-boolean `duck_percent_custom`, or `duck_percent_custom: true` without
+`duck_percent` is rejected with `400` before anything changes. While a
+custom level is set, a Home Assistant voice turn also keeps media ducked from
+the wake word until the reply has played: esphomed keeps
+`/run/libreecho-audio/duck.hold` fresh for the turn and the engine ducks
+while it is (a hold older than 3 s is ignored). With the engine default
+(`duck_percent_custom: false`, the factory setting) there is no hold and
+ducking is exactly as before. The audible effect needs a LibreEcho-Platform
+audio engine that reads `duck.volume` and `duck.hold` (0.14.7 and later);
+older engines keep their compiled duck level.
 
 `eq` is the owner's four-band equaliser: `bass` (low shelf), `low_mid`
 (peaking, 400 Hz), `high_mid` (peaking, 2.5 kHz) and `treble` (high shelf),
@@ -985,6 +1030,7 @@ includes the persisted `listening` object and the latest bounded restart state:
   "noise_suppression": false,
   "restart": {
     "state": "ready",
+    "phase": "",
     "error": ""
   }
 }
@@ -1031,11 +1077,18 @@ voice. There is no legacy satellite selector or compatibility state.
 
 On Linux, activation is a bounded tracked restart job without blocking normal
 APIs. The accepted response is `202` with `restart.state: "pending"`; a second
-voice update while pending receives `409`. Poll GET for completion. A failed
-transition restores persisted voice intent and the prior running service graph,
-then reports `failed` with a nonempty `restart.error`. Rollback failure is
-reported explicitly. The next PUT acknowledges the completed failure with `503`.
-HA activation is rejected with `501` if `libreecho-esphomed` is not installed.
+voice update while pending receives `409`. Poll GET for completion. While
+pending, `restart.phase` is `starting` for the requested pipeline and
+`rolling-back` after a failed start; it is empty when no transition is pending.
+A read-only GET never starts a rollback; the once-a-second server tick does. The
+job has a 120-second overall deadline, above the assistant daemon's dependency
+wait, so a healthy slow start is not cut off while a wedged one is. A deadline
+stops the init script's process group before the transition moves on, and
+`restart.error` then reports that the transition timed out. A failed transition
+restores persisted voice intent and the prior running service graph, then
+reports `failed` with a nonempty `restart.error`. Rollback failure is reported
+explicitly. The next PUT acknowledges the completed failure with `503`. HA
+activation is rejected with `501` if `libreecho-esphomed` is not installed.
 
 The response always includes:
 
@@ -1330,6 +1383,7 @@ requests retain their normal unavailable-adapter error behavior.
     "colour": { "r": 72, "g": 216, "b": 118 },
     "brightness": 70,
     "visualizer_enabled": true,
+    "listening_direction": false,
     "visualizer_active": false,
     "visualizer_owner": "",
     "visualizer_mood": "idle",
@@ -1355,6 +1409,14 @@ pattern, animation or steady state. `pixels` contains 12 entries on the
 physical IS31FL3236 ring. During an enabled audio-reactive frame these are the
 brightness-scaled colours currently sent to the hardware.
 
+`listening_direction` is the opt-in directional listening ring, persisted by
+`ledd` and off by default. Off, the wake word and local listening show the red
+pulse at the Listening theme brightness, and Home Assistant turns the Listening
+theme pulse. On, they show the ring in the Listening theme colour with a
+brighter segment pointing at `micd`'s selected talker beam (see
+`docs/MICROPHONE_ARCHITECTURE.md`), and a solid ring when no direction is
+confident.
+
 #### PUT /api/v1/led
 
 Update LED settings.
@@ -1366,9 +1428,13 @@ Update LED settings.
   "g": 0,
   "b": 0,
   "brightness": 80,
-  "visualizer_enabled": true
+  "visualizer_enabled": true,
+  "listening_direction": false
 }
 ```
+
+Every field is optional. A `visualizer_enabled` or `listening_direction` that
+is not a boolean is rejected with `400` and nothing is applied.
 
 #### PUT /api/v1/led/profile
 
@@ -2233,7 +2299,8 @@ Returns the configured timezone, the IANA name it was picked as, and who sets it
 
 Sets the timezone as a POSIX TZ string, for example `CST6CDT,M3.2.0,M11.1.0`.
 There is no zoneinfo database on the device, so Olson names such as
-`America/Chicago` are **not** accepted as `timezone`; the web UI maps them
+`America/Chicago` are **not** accepted as `timezone` (400; libc would read the
+name as a zone with no offset and silently run on UTC); the web UI maps them
 with its own table (`web/js/timezones.js`, generated from tzdata by
 `tools/generate-timezones.py`). `name` optionally records the IANA name so the
 picker can show it again; it is cleared when omitted.
@@ -2958,6 +3025,18 @@ The response also includes `address`, `address_factory`, and
 `address_factory` is the board-recorded address when available, and
 `address_configured` is the persisted override (empty means no override).
 
+The response also includes `wall_clock`, the Echo Wall Clock support (see
+`docs/ECHO_WALL_CLOCK.md`):
+
+```json
+{ "wall_clock": { "enabled": false, "connected": false } }
+```
+
+`enabled` is the owner's switch and is `false` until it is turned on.
+`connected` is `true` while a clock has answered on RFCOMM channel 4. The SPP
+service only appears in `profile_services.rfcomm` while the switch is on; it
+never affects `profile_state`.
+
 #### PUT /api/v1/bluetooth
 
 Update one controller setting:
@@ -2971,6 +3050,40 @@ the controller is explicit and is limited to one activation attempt per boot.
 A successful `enabled` change is saved as the `bluetooth` integration (the same
 setting as `PUT /api/v1/integrations/bluetooth`), so it survives a reboot; if
 the save fails the response is 503 `io_error`.
+
+`wall_clock` turns Echo Wall Clock support on or off:
+
+```json
+{ "wall_clock": true }
+```
+
+It is off by default. While it is off, `btd` publishes no SPP record, opens no
+RFCOMM channel 4 listener, dials no device and does not poll `timerd`. When it
+is on, `btd` dials RFCOMM 4 only to a device that has answered as a gadget
+before, or to a bonded device whose stored name is an Echo Wall Clock's, never
+to phones or headphones. `btd` keeps the choice in
+`/data/libreecho/config/bluetooth.wall-clock`, so it survives a reboot.
+Turning it off closes any open clock session at once. If `btd` cannot store
+the choice the response is 501.
+
+#### POST /api/v1/bluetooth/clock-resync
+
+Re-set the Echo Wall Clock's time:
+
+```json
+{}
+```
+
+A connected clock is sent the current local time at once; otherwise the
+stored last-sent time is cleared, so the next connect sends it. The clock
+answers a time update by driving its hands round from 12:00, which takes about
+204 seconds, so this is meant for a daylight-saving change, a battery swap or
+a long power loss rather than routine use. `btd` already sends the time once
+per half hour while a clock is connected.
+
+Returns `200` with `{ "resynced": true }`. Returns `503` when Echo Wall Clock
+support is off or `btd` is not answering, and `501` on a backend without
+Bluetooth.
 
 #### POST /api/v1/bluetooth/pairing-mode
 
@@ -3323,7 +3436,7 @@ The `mqtt` entry stores a setting only: the image has no MQTT client yet, so the
     "home_assistant": { "ready": true },
     "stt": { "engine": "sherpa", "reachable": false },
     "tts": { "engine": "sherpa", "reachable": false },
-    "restart": { "state": "pending", "error": "" }
+    "restart": { "state": "pending", "phase": "starting", "error": "" }
   },
   "error": null
 }
@@ -3483,11 +3596,14 @@ recovery routes included) bypasses the management auth/CSRF gate.
   `idle_auto_off_minutes`, `idle_asleep` and the `sleep_light`,
   `output` and `music` objects matching `ledd` status. Existing controls
   (`colour`/`brightness`/`visualizer_enabled`/`night`/`profiles`) are preserved.
-- `PUT /api/v1/led/idle` — `{"mode":"off"|"indicator"|"always"}` (required) ->
+- `PUT /api/v1/led/idle` — `{"mode":"off"|"indicator"|"always"|"aurora"}` (required) ->
   `set_idle_mode`; a missing or unknown mode is `400`. The default is
   `indicator`: the two front-centre pixels lit green at 20% brightness while the
   device is idle and listening for the wake word. `off` is fully dark; `always` lights
-  the whole ring in the saved colour. On the first boot of 0.14, `ledd` resets
+  the whole ring in the saved colour; `aurora` slowly cycles the whole ring from
+  emerald through chartreuse and warm gold to amber and back (160 s per loop,
+  clear of the blue, violet, pink and red state colours) at the saved brightness,
+  capped by night mode and paused by idle auto-off. On the first boot of 0.14, `ledd` resets
   the idle mode of every existing device to `indicator` once (the persisted
   `idle.policy` marker records that this happened); a mode the owner chooses
   afterwards is kept across reboots and updates.

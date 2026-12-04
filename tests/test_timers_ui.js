@@ -138,6 +138,21 @@ async function main() {
     await recovered;
     if (!content.innerHTML.includes('9s'))
         throw new Error('timer polling did not recover after an active failure');
+
+    // The alarm time picker must not be rebuilt under the user while it has focus (#385).
+    const alarmTime = document.querySelector('#alarm-time');
+    alarmTime.focus();
+    content.innerHTML += '<!--picker sentinel-->';
+    scheduled = null;
+    await timersPage();
+    if (!content.innerHTML.includes('picker sentinel'))
+        throw new Error('timer refresh rebuilt the page while the alarm time picker had focus');
+    if (typeof scheduled !== 'function')
+        throw new Error('timer refresh stopped polling while the alarm time picker had focus');
+    document.activeElement = null;
+    await timersPage();
+    if (content.innerHTML.includes('picker sentinel'))
+        throw new Error('timer refresh did not resume after the alarm time picker lost focus');
     state.renderGeneration++;
     state.page = 'Timers';
     globalThis.api = async path => {

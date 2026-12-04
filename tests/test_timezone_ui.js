@@ -75,6 +75,11 @@ assert(T.nameFor('GMT0BST,M3.5.0/1,M10.5.0', '') === 'Europe/London', 'London, n
 assert(T.nameFor('GMT0BST,M3.5.0/1,M10.5.0', 'Europe/Guernsey') === 'Europe/Guernsey', 'a saved matching name still wins');
 assert(window.LE_TIMEZONES_CANONICAL.includes('Europe/London') && !window.LE_TIMEZONES_CANONICAL.includes('Europe/Guernsey'), 'canonical list');
 for (const [n] of window.LE_TIMEZONES) assert(T.posixFor(T.nameFor(T.posixFor(n), '')) === T.posixFor(n), `${n} round-trips by rule`);
+// Home Assistant's Central European Time must read as Berlin, not as Africa/Ceuta (the first of sixteen canonical zones with that rule) (#384).
+assert(T.nameFor('CET-1CEST,M3.5.0,M10.5.0/3', '') === 'Europe/Berlin', 'CET/CEST reads as Berlin');
+assert(T.nameFor('EST5EDT,M3.2.0,M11.1.0', '') === 'America/New_York', 'US Eastern reads as New York');
+assert(T.nameFor('LST3', '') === 'America/Sao_Paulo', 'preference order, not table order, decides');
+assert(T.nameFor('CET-1CEST,M3.5.0,M10.5.0/3', 'Africa/Ceuta') === 'Africa/Ceuta', 'a saved matching name still wins');
 assert(T.nameFor('XYZ3', '') === '', 'a custom zone has no name');
 
 // Options: grouped, selected, and a custom zone stays visible and escaped.
