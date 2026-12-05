@@ -1591,6 +1591,7 @@ WAKE_DAEMON_MWW_ARM_OBJECTS = $(BUILD)/waked.mww.arm.o \
 	$(BUILD)/voice_stream.mww.arm.o \
 	$(BUILD)/wake_worker.mww.arm.o \
 	$(BUILD)/wake_led.mww.arm.o \
+	$(BUILD)/listening_ring.mww.arm.o \
 	$(BUILD)/wake_arbiter.mww.arm.o \
 	$(BUILD)/peer_auth.mww.arm.o \
 	$(BUILD)/voice_clip_store.mww.arm.o \
