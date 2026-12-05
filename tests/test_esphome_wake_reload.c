@@ -210,7 +210,7 @@ static unsigned int events(struct waked_ipc *ipc) {
   while ((count = read(ipc->event_pipe[0], &event, sizeof(event))) > 0) {
     require(count == (ssize_t)sizeof(event), "partial wake event");
     /* The event names the model the worker loaded: the stock model is
-     * alexa_v0.1, and any other directory reports its own folder name. This
+     * alexa, and any other directory reports its own folder name. This
      * harness loads from a folder called models. */
     require(!strcmp(event.model_name, "models"), "wrong model event");
     ++found;

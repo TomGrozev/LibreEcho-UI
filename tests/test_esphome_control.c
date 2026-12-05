@@ -158,8 +158,8 @@ static void transitions(void) {
     puts("Local/Custom <-> HA, failure rollback, concurrent settings and missing daemon: PASS");
 }
 static void wake_save(void) {
-    const char *values[]={"{}","{\"esphome_active_wake_word\":\"\"}","{\"esphome_active_wake_word\":\"alexa_v0.1\"}"};
-    const char *expected[]={NULL,"","alexa_v0.1"};
+    const char *values[]={"{}","{\"esphome_active_wake_word\":\"\"}","{\"esphome_active_wake_word\":\"alexa\"}"};
+    const char *expected[]={NULL,"","alexa"};
     setup("custom");
     for(size_t i=0;i<3;i++){
         char saved[16384],word[64];struct le_esphome_config loaded;
