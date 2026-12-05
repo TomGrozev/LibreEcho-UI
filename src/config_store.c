@@ -24,7 +24,7 @@ int config_esphome_key_valid(const char *key)
 }
 /* The same name contract as wake_model.h. config_store is linked by every
  * daemon, so the rule is restated here rather than pulling the model code into
- * each one. Stock "alexa_v0.1" and staged folder names both pass. */
+ * each one. Stock "alexa" and staged folder names both pass. */
 static int wake_word_name_valid(const char *name)
 {
     size_t i, length;
