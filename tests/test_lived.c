@@ -225,7 +225,7 @@ static int run_fake_waked(const char *path)
                               "{\"v\":1,\"event\":\"wake_detected\",\"data\":"
                               "{\"detection_sample\":%llu,\"score\":0.99,"
                               "\"vad_score\":1.0,\"playback_active\":false,"
-                              "\"model\":\"alexa_v0.1\"}}\n",
+                              "\"model\":\"alexa\"}}\n",
                               (unsigned long long)sample);
 
         if (length <= 0 || fake_send(wake_fd, event) < 0)

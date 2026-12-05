@@ -11,29 +11,40 @@ def text(f,v):
  if isinstance(v,str):v=v.encode()
  return var((f<<3)|2)+var(len(v))+v
 def frame(t,b=b''):return b'\0'+var(len(b))+var(t)+b
-# Minimal ONNX protobuf writer, matching tests/test_wake_model.c: the daemon
-# validates graph names/opsets, not tensor shapes, so these fixtures pass the
-# same contract a staged folder must pass.
-def pb_varint(v):
- out=bytearray()
- while v>127:out.append((v&127)|128);v>>=7
- out.append(v);return bytes(out)
-def pb_tag(field,wire):return pb_varint((field<<3)|wire)
-def pb_len(field,body):return pb_tag(field,2)+pb_varint(len(body))+body
-def pb_str(field,value):return pb_len(field,value.encode())
-def pb_uint(field,value):return pb_tag(field,0)+pb_varint(value)
-def onnx_model(inp,out,ops):
- graph=b''
- for i,op in enumerate(ops):
-  node=pb_str(1,inp)+pb_str(2,out if i==len(ops)-1 else f't{i}')+pb_str(4,op)
-  graph+=pb_len(1,node)
- graph+=pb_len(11,pb_str(1,inp))+pb_len(12,pb_str(1,out))
- return pb_len(8,pb_uint(2,13))+pb_len(7,graph)+pb_len(6,b'x'*1100)
+# Minimal TFLite FlatBuffer writer, matching good_model in tests/test_wake_model.c:
+# one LOGISTIC operator, int8 [1,3,40] input and uint8 [1,1] output, so a staged
+# folder passes the same structural check the daemon applies.
+class FB:
+ def __init__(self):self.b=bytearray()
+ def alloc(self,n):
+  self.b.extend(b'\0'*(-len(self.b)%4));at=len(self.b);self.b.extend(b'\0'*n);return at
+ def u32(self,at,v):struct.pack_into('<I',self.b,at,v&0xffffffff)
+ def field(self,table,i,v):self.u32(table+4+4*i,v)
+ def ref(self,at,child):self.u32(at,child-at)
+ def end(self,table,present):
+  # The vtable follows its table; the validator accepts a negative soffset.
+  n=len(present);vt=self.alloc(4+2*n);struct.pack_into('<HH',self.b,vt,4+2*n,4+4*n)
+  for i,p in enumerate(present):struct.pack_into('<H',self.b,vt+4+2*i,4+4*i if p else 0)
+  self.u32(table,table-vt)
+ def ints(self,values):
+  at=self.alloc(4+4*len(values));self.u32(at,len(values))
+  for i,v in enumerate(values):self.u32(at+4+4*i,v)
+  return at
+ def tables(self,n):at=self.alloc(4+4*n);self.u32(at,n);return at
+def tflite_model():
+ f=FB();root=f.alloc(4);model=f.alloc(4+4*8);codes=f.tables(1);code=f.alloc(4+4*4)
+ f.field(code,3,14);f.end(code,[0,0,0,1]);f.ref(codes+4,code);f.ref(model+4+4*1,codes)
+ subgraphs=f.tables(1);sg=f.alloc(4+4*4);tensors=f.tables(2)
+ for i,(kind,dims) in enumerate(((9,[1,3,40]),(3,[1,1]))):
+  t=f.alloc(4+4*2);shape=f.ints(dims);f.ref(t+4,shape);f.field(t,1,kind);f.end(t,[1,1]);f.ref(tensors+4+4*i,t)
+ f.ref(sg+4,tensors);f.ref(sg+8,f.ints([0]));f.ref(sg+12,f.ints([1]))
+ ops=f.tables(1);op=f.alloc(8);f.field(op,0,0);f.end(op,[1]);f.ref(ops+4,op);f.ref(sg+16,ops);f.end(sg,[1,1,1,1])
+ f.ref(subgraphs+4,sg);f.ref(model+4+4*2,subgraphs);f.end(model,[0,1,1,0,0,0,0,0]);f.u32(root,model)
+ return bytes(f.b.ljust(1200,b'\0'))
 def write_staged_wake_model(root,name):
  d=root/'wakeword-models'/name;d.mkdir(parents=True,exist_ok=True)
- (d/'melspectrogram.onnx').write_bytes(onnx_model('input','output',['Mel']))
- (d/'embedding_model.onnx').write_bytes(onnx_model('input_1','conv2d_19',['Conv']))
- (d/'alexa_v0.1.onnx').write_bytes(onnx_model('onnx::Flatten_0','13',['Flatten','Gemm','Relu','Sigmoid']))
+ (d/f'{name}.tflite').write_bytes(tflite_model())
+ (d/f'{name}.json').write_text(json.dumps({'type':'micro','version':2,'wake_word':name.replace('_',' ').title(),'model':f'{name}.tflite','micro':{'probability_cutoff':0.97,'sliding_window_size':5,'feature_step_size':10,'tensor_arena_size':26080}}))
  return d
 def recvvar(s):
  v=0
@@ -191,8 +202,8 @@ class Fixture(Daemon):
   self.assertEqual(len([r for r in self.adapters['audio'].calls if r['cmd']=='set_mute']),before)
   self.s.sendall(frame(115,num(1,0)+text(2,'fixture-timer')+text(3,'tea')+num(4,60)+num(5,45)+num(6,1)))
   self.assertEqual(self.wait_call('timer','remote_event')['args'],{'event_type':0,'timer_id':'fixture-timer','name':'tea','total_seconds':60,'seconds_left':45,'is_active':True})
-  self.s.sendall(frame(121));self.assertEqual(receive(self.s)[0],122);self.s.sendall(frame(123,text(1,'alexa_v0.1')));self.assertEqual(receive(self.s)[0],122)
-  self.assertEqual(json.loads(self.config.read_text())['esphome_active_wake_word'],'alexa_v0.1');self.assertFalse(any(r['cmd']=='set_word' for r in self.adapters['wake'].calls),'selection restarts the wake service instead of reloading its word')
+  self.s.sendall(frame(121));self.assertEqual(receive(self.s)[0],122);self.s.sendall(frame(123,text(1,'alexa')));self.assertEqual(receive(self.s)[0],122)
+  self.assertEqual(json.loads(self.config.read_text())['esphome_active_wake_word'],'alexa');self.assertFalse(any(r['cmd']=='set_word' for r in self.adapters['wake'].calls),'selection restarts the wake service instead of reloading its word')
  def test_owner_overlap_error_cleanup_and_negative_announcement(self):
   self.hello();self.s.sendall(frame(89,num(1,1)+num(2,4)));time.sleep(.05)
   other=self.connect();other.sendall(frame(1));self.assertEqual(receive(other)[0],2);other.sendall(frame(89,num(1,1)+num(2,4)));self.assertEqual(other.recv(1),b'')
@@ -337,13 +348,13 @@ class Fixture(Daemon):
   import signal
   saved=json.loads(self.config.read_text());saved['wake_word']='Local saved word';self.config.write_text(json.dumps(saved));self.hello();self.s.sendall(frame(123));self.assertEqual(receive(self.s)[0],122)
   saved=json.loads(self.config.read_text());self.assertEqual(saved.get('esphome_active_wake_word'),'');self.assertEqual(saved['wake_word'],'Local saved word');self.proc.send_signal(signal.SIGHUP);time.sleep(.1)
-  self.s=self.connect();self.hello();self.s.sendall(frame(121));t,b=receive(self.s);self.assertEqual(t,122);self.assertNotIn(text(2,'alexa_v0.1'),b)
+  self.s=self.connect();self.hello();self.s.sendall(frame(121));t,b=receive(self.s);self.assertEqual(t,122);self.assertNotIn(text(2,'alexa'),b)
   a=self.adapters['wake'];a.wait_streams();a.samples(0);a.wake(100);self.s.sendall(frame(7));self.assertEqual(receive(self.s),(8,b''))
-  self.s.sendall(frame(123,text(1,'alexa_v0.1')));self.assertEqual(receive(self.s)[0],122);self.assertFalse(any(r['cmd']=='set_word' for r in self.adapters['wake'].calls));self.assertEqual(json.loads(self.config.read_text())['esphome_active_wake_word'],'alexa_v0.1');self.assertEqual(json.loads(self.config.read_text())['wake_word'],'Local saved word')
+  self.s.sendall(frame(123,text(1,'alexa')));self.assertEqual(receive(self.s)[0],122);self.assertFalse(any(r['cmd']=='set_word' for r in self.adapters['wake'].calls));self.assertEqual(json.loads(self.config.read_text())['esphome_active_wake_word'],'alexa');self.assertEqual(json.loads(self.config.read_text())['wake_word'],'Local saved word')
  def test_wake_models_list_phrases_and_apply_selection(self):
   write_staged_wake_model(self.p,'ok_nabu');write_staged_wake_model(self.p,'hey_jarvis')
   self.hello();self.s.sendall(frame(121));t,b=receive(self.s);self.assertEqual(t,122)
-  self.assertIn(text(1,'alexa_v0.1'),b);self.assertIn(text(2,'Alexa'),b)
+  self.assertIn(text(1,'alexa'),b);self.assertIn(text(2,'Alexa'),b)
   self.assertIn(text(1,'ok_nabu'),b);self.assertIn(text(2,'Ok Nabu'),b)
   self.assertIn(text(1,'hey_jarvis'),b);self.assertIn(text(2,'Hey Jarvis'),b)
   self.s.sendall(frame(123,text(1,'ok_nabu')));self.assertEqual(receive(self.s)[0],122)
@@ -358,8 +369,8 @@ def test_vanished_selected_model_falls_back_to_stock(self):
   folder=write_staged_wake_model(self.p,'ok_nabu');self.hello();self.s.sendall(frame(123,text(1,'ok_nabu')));self.assertEqual(receive(self.s)[0],122)
   self.assertEqual((self.p/'wake-model').read_text().strip(),'ok_nabu')
   shutil.rmtree(folder);self.proc.send_signal(signal.SIGHUP);time.sleep(.3);self.s=self.connect();self.hello();self.s.sendall(frame(121));t,b=receive(self.s);self.assertEqual(t,122)
-  self.assertIn(text(2,'alexa_v0.1'),b);self.assertFalse((self.p/'wake-model').exists(),'a vanished selection file is dropped')
-  self.assertEqual(json.loads(self.config.read_text())['esphome_active_wake_word'],'alexa_v0.1')
+  self.assertIn(text(2,'alexa'),b);self.assertFalse((self.p/'wake-model').exists(),'a vanished selection file is dropped')
+  self.assertEqual(json.loads(self.config.read_text())['esphome_active_wake_word'],'alexa')
 def test_finite_chunked_wav_decodes_before_completion(self):
   wav=io.BytesIO()
   with wave.open(wav,'wb') as w:w.setnchannels(1);w.setsampwidth(2);w.setframerate(48000);w.writeframes(struct.pack('<h',1700)*1000)
