@@ -17,6 +17,9 @@
 #include "led_music_director.h"
 #include "led_music_render.h"
 #include "log.h"
+#ifdef LE_LEDD_TARGET
+#include "ledd_target.h"
+#endif
 #include "music_visualizer_protocol.h"
 #include "../timezone.h"
 
@@ -1347,6 +1350,20 @@ static void detect_is31(struct hardware *hw)
     closedir(dir);
 }
 
+#ifdef LE_LEDD_TARGET
+int le_ledd_detect_sysfs(struct hardware *hw)
+{
+    detect_sysfs(hw);
+    return hw->kind == HW_SYSFS;
+}
+
+int le_ledd_detect_is31(struct hardware *hw)
+{
+    detect_is31(hw);
+    return hw->kind == HW_IS31FL3236;
+}
+#endif
+
 static int hardware_claim(const struct hardware *hw)
 {
     if (hw->kind != HW_IS31FL3236)
@@ -1402,6 +1419,11 @@ static void hardware_detect(struct hardware *hw, int force_stub)
         return;
     }
 
+#ifdef LE_LEDD_TARGET
+    le_target_led_detect(hw);
+    if (hw->kind == HW_IS31FL3236 || hw->kind == HW_SYSFS)
+        return;
+#else
     detect_sysfs(hw);
     if (hw->kind == HW_SYSFS)
         return;
@@ -1409,6 +1431,7 @@ static void hardware_detect(struct hardware *hw, int force_stub)
     detect_is31(hw);
     if (hw->kind == HW_IS31FL3236)
         return;
+#endif
 
     if (detect_i2c()) {
         hw->kind = HW_I2C_STUB;
