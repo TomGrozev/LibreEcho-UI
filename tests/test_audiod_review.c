@@ -140,9 +140,10 @@ static void fixture_multi_pga_codec_switches(struct audio_hw *audio, int open)
     }
 }
 
-/* A write that fails on the third lane must put the first two back where
- * they were read, so no lane is left at the new state. */
-static void test_multi_pga_codec_switch_rollback(void)
+/* A write that fails on the third lane must still attempt the fourth and
+ * leave every lane it did write muted: a privacy mute never rolls back to
+ * unmuted just because one lane refused. */
+static void test_multi_pga_codec_switch_partial_failure(void)
 {
     struct audio_hw audio;
     int i;
@@ -156,8 +157,13 @@ static void test_multi_pga_codec_switch_rollback(void)
                       "failed lane write reports failure");
     codec_switch_fail_index = -1;
     for (i = 0; i < 4; ++i)
-        require_condition(codec_switch_values[i] == before[i],
-                          "failed mute restores every lane it changed");
+        if (i != 2)
+            require_condition(codec_switch_values[i] == 0,
+                              "every lane that accepted the mute stays muted");
+    require_condition(codec_switch_writes == 3,
+                      "the lane after the failure is still attempted");
+    require_condition(audio.muted == 0,
+                      "a partial mute is not reported as fully muted");
 }
 
 static void test_multi_pga_codec_switch_mute(void)
@@ -1419,7 +1425,7 @@ int main(void)
 
     test_physical_reference_range();
     test_multi_pga_codec_switch_mute();
-    test_multi_pga_codec_switch_rollback();
+    test_multi_pga_codec_switch_partial_failure();
     test_startup_runtime_and_reference();
     test_startup_retry_cadence();
     test_restart_precedence();

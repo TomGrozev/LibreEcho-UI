@@ -1336,29 +1336,25 @@ static int set_codec_volumes(struct audio_hw *audio, int gain)
     return 0;
 }
 
-/* Mute or unmute every per-ADC switch, with the same all-or-nothing rule as
- * set_codec_volumes. */
+/* Mute or unmute every per-ADC switch.  Unlike the gain path, a failure here
+ * is not rolled back: this is the privacy mute, so every lane is attempted
+ * and a partial failure leaves as many lanes muted as possible.  The caller
+ * still gets the failure so it can log it. */
 static int set_codec_switches(struct audio_hw *audio, int muted)
 {
-    long long previous[AUDIO_CODEC_CONTROLS];
+    int failed = 0;
     int i;
 
-    for (i = 0; i < audio->codec_switch_count; ++i)
-        if (read_control_value(audio, &audio->codec_switches[i], &previous[i]) < 0)
-            return -1;
     for (i = 0; i < audio->codec_switch_count; ++i) {
         const struct audio_control *control = &audio->codec_switches[i];
         long long raw = control->mute_semantics ? (muted ? 1 : 0)
                                                 : (muted ? 0 : 1);
 
-        if (write_raw_control(audio, control, raw) < 0) {
-            int j;
-
-            for (j = 0; j < i; ++j)
-                (void)write_raw_control(audio, &audio->codec_switches[j], previous[j]);
-            return -1;
-        }
+        if (write_raw_control(audio, control, raw) < 0)
+            failed = 1;
     }
+    if (failed)
+        return -1;
     audio->muted = !!muted;
     return 0;
 }
