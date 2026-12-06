@@ -2,6 +2,9 @@
 #include "audio_profile.h"
 #include "log.h"
 #include "mic_beamformer.h"
+#ifdef LE_MICD_TARGET
+#include "micd_target.h"
+#endif
 #include "voice_dsp.h"
 
 #include <errno.h>
@@ -514,6 +517,36 @@ static int apply_mixer_setting(const char *mixer_bin,
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
+
+#ifdef LE_MICD_TARGET
+int le_micd_apply_mixer_setting(const char *mixer_bin, const char *control,
+                                const char *value, const char *value2)
+{
+    struct mixer_setting setting;
+
+    setting.control = control;
+    setting.value = value;
+    setting.value2 = value2;
+    return apply_mixer_setting(mixer_bin, &setting);
+}
+
+static long saved_capture_gain(void);
+static int capture_gain_percent(void);
+static int configure_capture_path(const struct micd_config *config);
+
+static int configure_target_capture_path(const struct micd_config *config)
+{
+    int handled = le_micd_target_capture_path(&config->profile,
+                                              config->mixer_bin,
+                                              capture_gain_percent());
+
+    if (handled > 0)
+        return 0;
+    if (handled < 0)
+        return -1;
+    return configure_capture_path(config);
+}
+#endif
 
 /*
  * Post-mixdown digital gain for the calibrated mono stream.
@@ -1580,7 +1613,11 @@ int main(int argc, char **argv)
         return 2;
     }
     if (access(config.pcm_path, R_OK) == 0) {
+#ifdef LE_MICD_TARGET
+        capture_configured = configure_target_capture_path(&config) == 0;
+#else
         capture_configured = configure_capture_path(&config) == 0;
+#endif
         if (capture_configured)
             le_log_info("Radar microphone mixer profile configured");
         else
@@ -1726,7 +1763,11 @@ int main(int argc, char **argv)
                 close(client_fd);
                 continue;
             }
+            #ifdef LE_MICD_TARGET
+            capture_configured = configure_target_capture_path(&config) == 0;
+            #else
             capture_configured = configure_capture_path(&config) == 0;
+            #endif
             if (!capture_configured) {
                 (void)respond(client_fd, id, 0,
                               "microphone mixer configuration failed");
@@ -1762,7 +1803,11 @@ int main(int argc, char **argv)
                 close(client_fd);
                 continue;
             }
+            #ifdef LE_MICD_TARGET
+            capture_configured = configure_target_capture_path(&config) == 0;
+            #else
             capture_configured = configure_capture_path(&config) == 0;
+            #endif
             if (!capture_configured) {
                 (void)respond(client_fd, id, 0,
                               "microphone mixer configuration failed");
