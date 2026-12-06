@@ -780,8 +780,10 @@ static int codec_control_name(char *out, size_t size, const char *template,
 }
 
 /* Per-ADC PGA controls come from the audio profile (capture_adcs and the
- * switch/volume templates), never from a scan of control names.  A profile
- * without capture_adcs keeps the single-PGA path. */
+ * mute-switch/volume templates), never from a scan of control names.  The
+ * mute switch is the one audiod drives; capture_left/right_switch_template
+ * name the input-routing switches micd sets.  A profile without capture_adcs
+ * keeps the single-PGA path. */
 static void consider_codec_control(struct audio_hw *audio,
                                    const struct snd_ctl_elem_id *id,
                                    const struct snd_ctl_elem_info *info)
@@ -794,7 +796,7 @@ static void consider_codec_control(struct audio_hw *audio,
 
         if (info->type == SNDRV_CTL_ELEM_TYPE_BOOLEAN &&
             codec_control_name(expected, sizeof(expected),
-                               audio_profile.capture_left_switch_template,
+                               audio_profile.capture_mute_switch_template,
                                adc_name) == 0 &&
             !strcmp((const char *)id->name, expected))
             add_codec_control(audio->codec_switches,

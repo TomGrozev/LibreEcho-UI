@@ -207,6 +207,78 @@ static void test_multi_pga_codec_switch_mute(void)
                           "unmuted boot opens every ADC lane");
 }
 
+/* consider_codec_control must bind the mute switches to the profile's
+ * capture_mute_switch_template.  Lidar's capture_left_switch_template names
+ * the input-routing switches micd sets, so binding there made audiod mute the
+ * routing and leave the ADCs off, recording zeros on every lane. */
+static void test_codec_switch_binds_mute_template(void)
+{
+    static const char *const routing_names[4] = {
+        "ADC1 Left Input DIF_2L_3L Capture Switch",
+        "ADC2 Left Input DIF_2L_3L Capture Switch",
+        "ADC3 Left Input DIF_2L_3L Capture Switch",
+        "ADC4 Left Input DIF_2L_3L Capture Switch"
+    };
+    static const char *const volume_names[4] = {
+        "ADC1 PGA Capture Volume", "ADC2 PGA Capture Volume",
+        "ADC3 PGA Capture Volume", "ADC4 PGA Capture Volume"
+    };
+    struct le_audio_profile saved = audio_profile;
+    struct audio_hw audio;
+    unsigned int i;
+
+    memset(&audio, 0, sizeof(audio));
+    memset(&audio_profile, 0, sizeof(audio_profile));
+    audio_profile.capture_adc_count = 4;
+    for (i = 0; i < 4; ++i)
+        snprintf(audio_profile.capture_adcs[i],
+                 sizeof(audio_profile.capture_adcs[i]), "ADC%u", i + 1);
+    snprintf(audio_profile.capture_left_switch_template,
+             sizeof(audio_profile.capture_left_switch_template),
+             "%s", "%s Left Input DIF_2L_3L Capture Switch");
+    snprintf(audio_profile.capture_mute_switch_template,
+             sizeof(audio_profile.capture_mute_switch_template),
+             "%s", "%s PGA Capture Switch");
+    snprintf(audio_profile.capture_volume_template,
+             sizeof(audio_profile.capture_volume_template),
+             "%s", "%s PGA Capture Volume");
+
+    for (i = 0; i < 4; ++i) {
+        struct snd_ctl_elem_id id;
+        struct snd_ctl_elem_info info;
+
+        memset(&id, 0, sizeof(id));
+        snprintf((char *)id.name, sizeof(id.name), "%s", routing_names[i]);
+        memset(&info, 0, sizeof(info));
+        info.type = SNDRV_CTL_ELEM_TYPE_BOOLEAN;
+        consider_codec_control(&audio, &id, &info);
+
+        memset(&id, 0, sizeof(id));
+        snprintf((char *)id.name, sizeof(id.name), "%s", codec_switch_names[i]);
+        consider_codec_control(&audio, &id, &info);
+
+        memset(&id, 0, sizeof(id));
+        snprintf((char *)id.name, sizeof(id.name), "%s", volume_names[i]);
+        memset(&info, 0, sizeof(info));
+        info.type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+        consider_codec_control(&audio, &id, &info);
+    }
+
+    require_condition(audio.codec_switch_count == 4,
+                      "only the four ADC PGA mute switches are bound");
+    for (i = 0; i < 4; ++i)
+        require_condition(!strcmp(audio.codec_switches[i].name,
+                                  codec_switch_names[i]),
+                          "the bound switch is the ADC PGA mute switch");
+    require_condition(audio.codec_volume_count == 4,
+                      "the four ADC PGA volumes are bound");
+    for (i = 0; i < 4; ++i)
+        require_condition(!strcmp(audio.codec_volumes[i].name,
+                                  volume_names[i]),
+                          "the bound volume is the ADC PGA volume");
+    audio_profile = saved;
+}
+
 static void assert_published(int value, const char *message)
 {
     char text[8], expected[8];
@@ -1426,6 +1498,7 @@ int main(void)
     test_physical_reference_range();
     test_multi_pga_codec_switch_mute();
     test_multi_pga_codec_switch_partial_failure();
+    test_codec_switch_binds_mute_template();
     test_startup_runtime_and_reference();
     test_startup_retry_cadence();
     test_restart_precedence();

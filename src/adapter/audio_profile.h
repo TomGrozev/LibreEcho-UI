@@ -98,6 +98,7 @@ struct le_audio_profile {
     char capture_adcs[LE_AUDIO_PROFILE_ADC_MAX][LE_AUDIO_PROFILE_ADC_TEXT];
     char capture_left_switch_template[LE_AUDIO_PROFILE_CONTROL_TEXT];
     char capture_right_switch_template[LE_AUDIO_PROFILE_CONTROL_TEXT];
+    char capture_mute_switch_template[LE_AUDIO_PROFILE_CONTROL_TEXT];
     char capture_volume_template[LE_AUDIO_PROFILE_CONTROL_TEXT];
 };
 
@@ -443,6 +444,7 @@ static inline int le_audio_profile_read(const char *path,
                 return -1;
         } else if (!strcmp(line, "capture_left_switch_template") ||
                    !strcmp(line, "capture_right_switch_template") ||
+                   !strcmp(line, "capture_mute_switch_template") ||
                    !strcmp(line, "capture_volume_template")) {
             char *field;
 
@@ -450,6 +452,8 @@ static inline int le_audio_profile_read(const char *path,
                 field = parsed.capture_left_switch_template;
             else if (!strcmp(line, "capture_right_switch_template"))
                 field = parsed.capture_right_switch_template;
+            else if (!strcmp(line, "capture_mute_switch_template"))
+                field = parsed.capture_mute_switch_template;
             else
                 field = parsed.capture_volume_template;
             if (!le_audio_profile_template_valid(

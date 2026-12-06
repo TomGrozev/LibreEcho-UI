@@ -41,6 +41,7 @@ static const char full_profile[] =
     "capture_adcs=ADCX1,ADCX2\n"
     "capture_left_switch_template=%s Left Test Switch\n"
     "capture_right_switch_template=%s Right Test Switch\n"
+    "capture_mute_switch_template=%s Test Mute Switch\n"
     "capture_volume_template=%s Test Volume\n";
 
 #endif

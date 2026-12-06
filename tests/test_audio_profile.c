@@ -133,6 +133,8 @@ int main(void)
                   "%s Left Test Switch"));
     CHECK(!strcmp(profile.capture_right_switch_template,
                   "%s Right Test Switch"));
+    CHECK(!strcmp(profile.capture_mute_switch_template,
+                  "%s Test Mute Switch"));
     CHECK(!strcmp(profile.capture_volume_template, "%s Test Volume"));
     unlink(path);
 
@@ -191,6 +193,12 @@ int main(void)
     CHECK(expect_rejected(directory, "two-slots",
         "schema=1\ntarget_id=testboard\n"
         "capture_volume_template=%s %s\n") == 0);
+    CHECK(expect_rejected(directory, "bad-mute-template",
+        "schema=1\ntarget_id=testboard\n"
+        "capture_mute_switch_template=%s Capture Switch %d\n") == 0);
+    CHECK(expect_rejected(directory, "two-slot-mute-template",
+        "schema=1\ntarget_id=testboard\n"
+        "capture_mute_switch_template=%s %s Capture Switch\n") == 0);
     CHECK(expect_rejected(directory, "empty-adc",
         "schema=1\ntarget_id=testboard\ncapture_adcs=ADC1,,ADC2\n") == 0);
     CHECK(expect_rejected(directory, "trailing-adc",
