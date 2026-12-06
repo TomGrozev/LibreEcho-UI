@@ -63,6 +63,8 @@ int main(void)
                   "%s Left Input DIF_2L_3L Capture Switch"));
     CHECK(!strcmp(profile.capture_right_switch_template,
                   "%s Right Input DIF_2R_3R Capture Switch"));
+    CHECK(!strcmp(profile.capture_mute_switch_template,
+                  "%s PGA Capture Switch"));
     CHECK(!strcmp(profile.capture_volume_template, "%s PGA Capture Volume"));
 
     puts("audio profile: the Lidar image profile parses");

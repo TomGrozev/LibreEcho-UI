@@ -41,6 +41,7 @@ static const char lidar_profile[] =
     "capture_adcs=ADC1,ADC2,ADC3,ADC4\n"
     "capture_left_switch_template=%s Left Input DIF_2L_3L Capture Switch\n"
     "capture_right_switch_template=%s Right Input DIF_2R_3R Capture Switch\n"
+    "capture_mute_switch_template=%s PGA Capture Switch\n"
     "capture_volume_template=%s PGA Capture Volume\n";
 
 #endif
