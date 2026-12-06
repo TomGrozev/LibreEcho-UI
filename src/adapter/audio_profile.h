@@ -23,7 +23,9 @@
  * two AEC lanes), one more than a profile file may declare, so the role
  * tables must hold the default as well. */
 #define LE_AUDIO_PROFILE_ROLE_SLOTS 9
-#define LE_AUDIO_PROFILE_TEXT 1024
+/* The whole profile file is read at once.  Lidar's mixer templates take it
+ * past 1 KiB; the Platform audio engine reads the same file into 2 KiB. */
+#define LE_AUDIO_PROFILE_TEXT 2048
 /* Codec control names and the templates that build per-ADC names.  ALSA caps
  * an element name at 44 bytes; the profile allows the renderer headroom and
  * the daemons bound their own buffers to these values. */
