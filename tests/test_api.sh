@@ -34,7 +34,11 @@ expect "$(curl -fsS "$URL/api/v1")" '"swagger":"/swagger.html"'
 latency=$(curl -fsS "$URL/api/v1/assistant/latency")
 printf '%s' "$latency" | jq -e '.ok and .data.history_generation == 1 and (.data.turns | length == 1) and .data.turns[0].first_pcm_ms == 3100' >/dev/null
 history=$(curl -fsS "$URL/api/v1/assistant/history")
-printf '%s' "$history" | jq -e '.ok and .data.capacity == 10 and .data.history_generation == 1 and (.data.turns | length == 1) and .data.turns[0].id == 4242 and (.data.turns[0].transcript_preview | type == "string")' >/dev/null
+printf '%s' "$history" | jq -e '.ok and .data.capacity == 50 and .data.text_window == 10 and .data.total == 2 and .data.offset == 0 and .data.next_offset == 0 and .data.history_generation == 3 and (.data.turns | length == 2) and .data.turns[0].id == 4242 and (.data.turns[0].conversation_id | type == "number") and .data.turns[0].turn_index == 0 and .data.turns[0].kind == "wake" and .data.turns[0].path == "local" and (.data.turns[0].steps | type == "object") and (.data.turns[0].scores | type == "object") and (.data.turns[0].transcript_preview | type == "string") and (.data.turns[0].response_preview | type == "string")' >/dev/null
+# The paged collection forwards ?offset=N to agentd; the mock echoes it back.
+curl -fsS "$URL/api/v1/assistant/history?offset=2" | jq -e '.ok and .data.offset == 2 and .data.total == 2 and .data.next_offset == 0 and (.data.turns | length == 0)' >/dev/null
+code=$(curl -sS -o /tmp/le-voice-offset-invalid.out -w '%{http_code}' "$URL/api/v1/assistant/history?offset=abc")
+[ "$code" = 400 ]
 curl -fsS "$URL/api/v1/assistant/history/4242" | jq -e '.ok and .data.id == 4242 and (.data.transcript | type == "string")' >/dev/null
 code=$(curl -sS -o /tmp/le-voice-entry-unknown.out -w '%{http_code}' "$URL/api/v1/assistant/history/999")
 [ "$code" = 404 ]
@@ -53,13 +57,13 @@ code=$(curl -sS -o /tmp/le-history-method.out -w '%{http_code}' -X POST "$URL/ap
 # DELETE clears the canonical voice ring only; the latency ring is untouched.
 code=$(curl -sS -o /tmp/le-voice-delete.out -w '%{http_code}' -X DELETE "$URL/api/v1/assistant/history" -H "$CSRF" -H 'Content-Type: application/json' --data '{}')
 [ "$code" = 200 ]
-curl -fsS "$URL/api/v1/assistant/history" | jq -e '.ok and .data.history_generation == 2 and (.data.turns | length == 0)' >/dev/null
+curl -fsS "$URL/api/v1/assistant/history" | jq -e '.ok and .data.history_generation == 4 and .data.total == 0 and (.data.turns | length == 0)' >/dev/null
 curl -fsS "$URL/api/v1/assistant/latency" | jq -e '.ok and .data.history_generation == 1 and (.data.turns | length == 1)' >/dev/null
 clear_code=$(curl -fsS -o /tmp/le-history-clear.out -w '%{http_code}' -X POST "$URL/api/v1/assistant/history/clear" -H "$CSRF" -H 'Content-Type: application/json' --data '{}')
 [ "$clear_code" = 200 ]
 # The POST /assistant/history/clear route scrubs both rings.
 curl -fsS "$URL/api/v1/assistant/latency" | jq -e '.ok and .data.history_generation == 2 and (.data.turns | length == 0)' >/dev/null
-curl -fsS "$URL/api/v1/assistant/history" | jq -e '.ok and .data.history_generation == 3 and (.data.turns | length == 0)' >/dev/null
+curl -fsS "$URL/api/v1/assistant/history" | jq -e '.ok and .data.history_generation == 5 and (.data.turns | length == 0)' >/dev/null
 code=$(curl -sS -o /tmp/le-usb-nul.out -w '%{http_code}' "$URL/api/v1/storage/usb?path=Music%00/Other")
 [ "$code" = 400 ]
 curl -sS -X POST "$URL/api/v1/assistant/respond" -H "$CSRF" -H 'Content-Type: application/json' --data '{"text":"slow test"}' >/tmp/le-assistant-respond.out &

@@ -2,6 +2,7 @@
 
 #include "adapter/adapter.h"
 
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,6 +116,264 @@ static int write_file(const char *path, const char *text)
         return -1;
     fputs(text, file);
     return fclose(file);
+}
+
+/*
+ * The adapter reply is one JSON document with the page embedded as "data".
+ * Validate it structurally (no allocation) so a malformed page cannot pass as
+ * a long string that merely contains the right keys.
+ */
+static const char *skip_json_space(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        ++p;
+    return p;
+}
+
+static const char *skip_json_string(const char *p)
+{
+    ++p;
+    while (*p && *p != '"') {
+        if (*p == '\\') {
+            ++p;
+            if (!*p)
+                return NULL;
+        }
+        ++p;
+    }
+    return *p == '"' ? p + 1 : NULL;
+}
+
+static const char *skip_json_number(const char *p)
+{
+    if (*p == '-')
+        ++p;
+    if (*p == '0') {
+        ++p;
+    } else if (*p >= '1' && *p <= '9') {
+        while (*p >= '0' && *p <= '9')
+            ++p;
+    } else {
+        return NULL;
+    }
+    if (*p == '.') {
+        ++p;
+        if (*p < '0' || *p > '9')
+            return NULL;
+        while (*p >= '0' && *p <= '9')
+            ++p;
+    }
+    if (*p == 'e' || *p == 'E') {
+        ++p;
+        if (*p == '+' || *p == '-')
+            ++p;
+        if (*p < '0' || *p > '9')
+            return NULL;
+        while (*p >= '0' && *p <= '9')
+            ++p;
+    }
+    return p;
+}
+
+static const char *skip_json_value(const char *p, int depth);
+
+static const char *skip_json_container(const char *p, int depth, char close)
+{
+    ++p;
+    p = skip_json_space(p);
+    if (*p == close)
+        return p + 1;
+    for (;;) {
+        if (close == '}') {
+            if (*p != '"')
+                return NULL;
+            p = skip_json_string(p);
+            if (!p)
+                return NULL;
+            p = skip_json_space(p);
+            if (*p != ':')
+                return NULL;
+            ++p;
+        }
+        p = skip_json_value(p, depth + 1);
+        if (!p)
+            return NULL;
+        p = skip_json_space(p);
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        return *p == close ? p + 1 : NULL;
+    }
+}
+
+static const char *skip_json_value(const char *p, int depth)
+{
+    if (depth > 64)
+        return NULL;
+    p = skip_json_space(p);
+    if (*p == '"')
+        return skip_json_string(p);
+    if (*p == '{')
+        return skip_json_container(p, depth, '}');
+    if (*p == '[')
+        return skip_json_container(p, depth, ']');
+    if (!strncmp(p, "true", 4))
+        return p + 4;
+    if (!strncmp(p, "false", 5))
+        return p + 5;
+    if (!strncmp(p, "null", 4))
+        return p + 4;
+    return skip_json_number(p);
+}
+
+static int json_valid(const char *text)
+{
+    const char *end = skip_json_value(text, 0);
+
+    return end != NULL && *skip_json_space(end) == '\0';
+}
+
+/* The occurrence-th unsigned value after "\"key\":" (0 is the first), or
+ * ULLONG_MAX when the key is absent or not a bare number. */
+static unsigned long long json_u64_at(const char *text, const char *key,
+                                      unsigned occurrence)
+{
+    char needle[64];
+    const char *p = text;
+    unsigned seen = 0;
+
+    snprintf(needle, sizeof(needle), "\"%s\":", key);
+    while ((p = strstr(p, needle)) != NULL) {
+        p += strlen(needle);
+        if (seen++ == occurrence) {
+            if (*p < '0' || *p > '9')
+                return ULLONG_MAX;
+            return strtoull(p, NULL, 10);
+        }
+    }
+    return ULLONG_MAX;
+}
+
+#define PAGE_CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "check failed at %s:%d: %s\n", \
+                __FILE__, __LINE__, #condition); \
+        return 1; \
+    } \
+} while (0)
+
+/*
+ * Fifty completed turns fill more than one 4096-byte adapter message, so the
+ * collection has to page instead of dropping turns or overflowing the reply.
+ * The turns are reported the way esphomed reports an HA turn, through the live
+ * agentd; every page is then read back until next_offset says it is the last.
+ */
+static int test_voice_history_page_capacity(const char *socket_path)
+{
+    char response[LE_ADAPTER_MSG_MAX];
+    char args[512];
+    unsigned long long generation;
+    unsigned offset = 0;
+    unsigned next = 0;
+    unsigned page;
+    unsigned turns = 0;
+    unsigned i;
+
+    PAGE_CHECK(call(socket_path, "voice_history", NULL,
+                    response, sizeof(response)) == 0);
+    PAGE_CHECK(json_valid(response));
+    PAGE_CHECK(json_u64_at(response, "total", 0) == 0);
+    generation = json_u64_at(response, "history_generation", 0);
+    PAGE_CHECK(generation != ULLONG_MAX);
+    for (i = 0; i < 50; ++i) {
+        snprintf(args, sizeof(args),
+                 "{\"generation\":%llu,\"ha_conversation\":\"cap-%u\","
+                 "\"continued\":0,\"status\":\"completed\","
+                 "\"transcript\":\"capacity turn %u\",\"response\":\"ok\","
+                 "\"wake_ms\":0,\"capture_start_ms\":0,"
+                 "\"end_of_speech_ms\":%u}",
+                 generation, i, i, 400U + i);
+        PAGE_CHECK(call(socket_path, "voice_log_report", args,
+                        response, sizeof(response)) == 0);
+    }
+    for (page = 0; page < 20; ++page) {
+        unsigned long long next_value;
+
+        snprintf(args, sizeof(args), "{\"offset\":%u}", offset);
+        PAGE_CHECK(call(socket_path, "voice_history", args,
+                        response, sizeof(response)) == 0);
+        PAGE_CHECK(strlen(response) + 1 < LE_ADAPTER_MSG_MAX);
+        PAGE_CHECK(json_valid(response));
+        PAGE_CHECK(json_u64_at(response, "capacity", 0) == 50);
+        PAGE_CHECK(json_u64_at(response, "text_window", 0) == 10);
+        PAGE_CHECK(json_u64_at(response, "total", 0) == 50);
+        PAGE_CHECK(json_u64_at(response, "offset", 0) ==
+                   (unsigned long long)offset);
+        turns += count_occurrences(response, "\"turn_index\":");
+        next_value = json_u64_at(response, "next_offset", 0);
+        PAGE_CHECK(next_value != ULLONG_MAX);
+        next = (unsigned)next_value;
+        if (next == 0)
+            break;
+        PAGE_CHECK(next > offset && next < 50);
+        offset = next;
+    }
+    PAGE_CHECK(page < 20);
+    PAGE_CHECK(turns == 50);
+    return 0;
+}
+
+/*
+ * esphomed may report an HA wake before HA names a conversation.  The turn is
+ * still stored, as a conversation of one, and a follow-up with no conversation
+ * is refused because there is nothing to attach it to.
+ */
+static int test_voice_log_empty_conversation(const char *socket_path)
+{
+    char response[LE_ADAPTER_MSG_MAX];
+    char args[512];
+    unsigned long long generation;
+    unsigned long long previous;
+    unsigned long long id;
+
+    PAGE_CHECK(call(socket_path, "voice_history", NULL,
+                    response, sizeof(response)) == 0);
+    PAGE_CHECK(json_valid(response));
+    generation = json_u64_at(response, "history_generation", 0);
+    PAGE_CHECK(generation != ULLONG_MAX);
+    previous = json_u64_at(response, "conversation_id", 0);
+    PAGE_CHECK(previous != ULLONG_MAX);
+    snprintf(args, sizeof(args),
+             "{\"generation\":%llu,\"ha_conversation\":\"\","
+             "\"continued\":0,\"status\":\"completed\","
+             "\"transcript\":\"early turn\",\"response\":\"ok\"}",
+             generation);
+    PAGE_CHECK(call(socket_path, "voice_log_report", args,
+                    response, sizeof(response)) == 0);
+    id = json_u64_at(response, "id", 0);
+    PAGE_CHECK(id != ULLONG_MAX && id != 0);
+    snprintf(args, sizeof(args), "{\"id\":%llu}", id);
+    PAGE_CHECK(call(socket_path, "voice_history_entry", args,
+                    response, sizeof(response)) == 0);
+    PAGE_CHECK(json_valid(response));
+    PAGE_CHECK(strstr(response, "\"path\":\"home_assistant\"") != NULL);
+    PAGE_CHECK(strstr(response, "\"request_id\":\"\"") != NULL);
+    PAGE_CHECK(json_u64_at(response, "turn_index", 0) == 0);
+    {
+        unsigned long long conversation =
+            json_u64_at(response, "conversation_id", 0);
+
+        PAGE_CHECK(conversation != ULLONG_MAX && conversation != 0);
+        PAGE_CHECK(conversation != previous);
+    }
+    snprintf(args, sizeof(args),
+             "{\"generation\":%llu,\"ha_conversation\":\"\","
+             "\"continued\":1,\"status\":\"completed\"}",
+             generation);
+    PAGE_CHECK(call(socket_path, "voice_log_report", args,
+                    response, sizeof(response)) != 0);
+    return 0;
 }
 
 /* A turn is refused while the previous reply is still playing, so retry briefly. */
@@ -362,6 +621,46 @@ int main(void)
     CHECK(count_occurrences(response, "\"stt_audio_ms\":") == 2);
     CHECK(strstr(response, "\"follow_up\":true") != NULL);
     CHECK(strstr(response, "\"follow_up\":false") != NULL);
+    /*
+     * The canonical voice log for the same two turns, newest first: one local
+     * wake conversation and its follow-up, carrying the mock wake score and
+     * the fixed mock STT transcript.
+     */
+    for (i = 0; i < 500; ++i) {
+        CHECK(call(socket_path, "voice_history", NULL,
+                   response, sizeof(response)) == 0);
+        if (strstr(response, "\"total\":2") != NULL)
+            break;
+        nanosleep(&delay, NULL);
+    }
+    CHECK(i < 500);
+    CHECK(strlen(response) + 1 < sizeof(response));
+    CHECK(json_valid(response));
+    CHECK(strstr(response, "\"capacity\":50") != NULL);
+    CHECK(strstr(response, "\"text_window\":10") != NULL);
+    CHECK(strstr(response, "\"offset\":0") != NULL);
+    CHECK(strstr(response, "\"next_offset\":0") != NULL);
+    CHECK(count_occurrences(response, "\"path\":\"local\"") == 2);
+    CHECK(count_occurrences(response, "\"kind\":\"wake\"") == 1);
+    CHECK(count_occurrences(response, "\"kind\":\"follow_up\"") == 1);
+    CHECK(count_occurrences(response, "\"turn_index\":0") == 1);
+    CHECK(count_occurrences(response, "\"turn_index\":1") == 1);
+    CHECK(count_occurrences(response,
+                           "\"transcript_preview\":\"mock transcription\"") ==
+          2);
+    /* The follow-up turn begins without a new wake, so only the wake turn
+       carries the mock's first-stage score. */
+    CHECK(count_occurrences(response, "\"first_stage\":0.800") == 1);
+    CHECK(count_occurrences(response, "\"wake_ms\":0") == 2);
+    /* Page order is newest first: the wake turn is the second record. */
+    CHECK(json_u64_at(response, "end_of_speech_ms", 1) != ULLONG_MAX);
+    {
+        unsigned long long conversation =
+            json_u64_at(response, "conversation_id", 0);
+
+        CHECK(conversation != ULLONG_MAX && conversation != 0);
+        CHECK(json_u64_at(response, "conversation_id", 1) == conversation);
+    }
     kill(child, SIGTERM);
     CHECK(waitpid(child, NULL, 0) == child);
     child = -1;
@@ -434,6 +733,10 @@ int main(void)
     CHECK(strstr(response, "\"follow_up\":true") != NULL);
     CHECK(strstr(response, "\"follow_up\":false") != NULL);
     puts("agentd: bounded turn history survives restart: ok");
+    CHECK(test_voice_history_page_capacity(socket_path) == 0);
+    puts("agentd: voice log pages 50 turns inside the adapter envelope: ok");
+    CHECK(test_voice_log_empty_conversation(socket_path) == 0);
+    puts("agentd: voice log accepts an HA turn before its conversation: ok");
     CHECK(call(
               socket_path, "configure",
               "{\"provider\":\"openai-compatible\",\"enabled\":true,"

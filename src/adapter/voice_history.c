@@ -22,9 +22,17 @@ void le_voice_history_init(struct le_voice_history *history)
 
 uint64_t le_voice_history_new_conversation(struct le_voice_history *history)
 {
-    /* Stub: the build allocates from next_conversation_id. */
-    (void)history;
-    return 0;
+    uint64_t id;
+
+    if (!history)
+        return 0;
+    /* Zero is never a conversation id; clear leaves the counter alone so a
+     * conversation that survives a clear cannot collide with a later one. */
+    id = history->next_conversation_id ? history->next_conversation_id : 1U;
+    history->next_conversation_id = id + 1U;
+    if (history->next_conversation_id == 0)
+        history->next_conversation_id = 1U;
+    return id;
 }
 
 unsigned long long le_voice_history_generation(
@@ -109,8 +117,8 @@ const char *le_voice_turn_status_reason(int status)
     case LE_VOICE_TURN_TTS_FAILED: return "speech playback failed";
     case LE_VOICE_TURN_CANCELLED: return "cancelled";
     case LE_VOICE_TURN_TIMED_OUT: return "timed out";
-    case LE_VOICE_TURN_REJECTED: return "rejected";
-    case LE_VOICE_TURN_SELF_WAKE: return "the reply was heard as a wake";
+    case LE_VOICE_TURN_REJECTED: return "wake not confirmed";
+    case LE_VOICE_TURN_SELF_WAKE: return "own reply";
     default: return NULL;
     }
 }
@@ -313,6 +321,9 @@ int le_voice_history_add(struct le_voice_history *history,
 
             memset(old->transcript, 0, sizeof(old->transcript));
             memset(old->response, 0, sizeof(old->response));
+            /* Empty text is not truncated text. */
+            old->transcript_truncated = 0;
+            old->response_truncated = 0;
         }
     }
     return 1;
@@ -322,12 +333,46 @@ int le_voice_history_set_step(struct le_voice_history *history,
                               unsigned long long generation, uint64_t id,
                               int step, int32_t ms)
 {
-    /* Stub: the build walks the ring and honours the generation. */
-    (void)history;
-    (void)generation;
-    (void)id;
-    (void)step;
-    (void)ms;
+    unsigned i;
+
+    if (!history || generation != history->generation)
+        return 0;
+    if (step < LE_VOICE_STEP_WAKE || step > LE_VOICE_STEP_END_OF_PLAYBACK)
+        return 0;
+    for (i = 0; i < history->count; ++i) {
+        struct le_voice_turn_record *record =
+            &history->records[(history->next + LE_VOICE_HISTORY_CAPACITY - 1U -
+                               i) % LE_VOICE_HISTORY_CAPACITY];
+
+        if (record->id != id)
+            continue;
+        switch (step) {
+        case LE_VOICE_STEP_WAKE:
+            record->steps.wake_ms = ms;
+            break;
+        case LE_VOICE_STEP_CAPTURE_START:
+            record->steps.capture_start_ms = ms;
+            break;
+        case LE_VOICE_STEP_SECOND_STAGE:
+            record->steps.second_stage_ms = ms;
+            break;
+        case LE_VOICE_STEP_END_OF_SPEECH:
+            record->steps.end_of_speech_ms = ms;
+            break;
+        case LE_VOICE_STEP_TRANSCRIPT:
+            record->steps.transcript_ms = ms;
+            break;
+        case LE_VOICE_STEP_FIRST_REPLY_AUDIO:
+            record->steps.first_reply_audio_ms = ms;
+            break;
+        case LE_VOICE_STEP_END_OF_PLAYBACK:
+            record->steps.end_of_playback_ms = ms;
+            break;
+        default:
+            return 0;
+        }
+        return 1;
+    }
     return 0;
 }
 
@@ -435,20 +480,6 @@ static int escape_into(char *destination, size_t size, const char *source,
     return append_escaped(destination, size, &used, source, max_input);
 }
 
-int le_voice_history_serialize_page(const struct le_voice_history *history,
-                                    unsigned offset, char *out, size_t size,
-                                    unsigned *next_offset)
-{
-    /* Stub: the build walks the ring newest-first and fills whole records. */
-    (void)history;
-    (void)offset;
-    (void)out;
-    (void)size;
-    if (next_offset)
-        *next_offset = 0;
-    return -1;
-}
-
 static const char *turn_kind_name(int kind)
 {
     switch (kind) {
@@ -490,10 +521,18 @@ static void format_step(char *out, size_t size, int32_t ms)
         snprintf(out, size, "%d", (int)ms);
 }
 
-int le_voice_history_serialize_entry(const struct le_voice_history *history,
-                                     uint64_t id, char *out, size_t size)
+/* One turn object, shared by the detail entry and every page record.  Text is
+ * bounded by the caller's limits, and the truncation flags reflect both the
+ * stored flag and any cut this serialization makes.  A preview names its text
+ * fields *_preview; the detail entry keeps transcript/response.  Returns the
+ * would-be length, which may exceed 'size' (the caller decides whether it
+ * fits), or -1 when a value could not be escaped. */
+static int append_turn_object(char *out, size_t size,
+                              const struct le_voice_turn_record *record,
+                              unsigned long long generation, int preview,
+                              size_t transcript_limit,
+                              size_t response_limit)
 {
-    const struct le_voice_turn_record *record;
     char stamp[LE_VOICE_HISTORY_TIMESTAMP_MAX * 2U + 1U];
     char request_id[LE_VOICE_HISTORY_REQUEST_ID_MAX * 2U + 1U];
     char speaker[LE_VOICE_HISTORY_SPEAKER_MAX * 2U + 1U];
@@ -508,19 +547,16 @@ int le_voice_history_serialize_entry(const struct le_voice_history *history,
     int response_truncated;
     int written;
 
-    if (!history || !out || size == 0U)
-        return -2;
-    record = le_voice_history_find(history, id);
     if (!record)
         return -1;
     if (escape_into(stamp, sizeof(stamp), record->timestamp, 0) < 0 ||
         escape_into(request_id, sizeof(request_id), record->request_id, 0) < 0 ||
         escape_into(speaker, sizeof(speaker), record->scores.speaker, 0) < 0 ||
         escape_into(transcript, sizeof(transcript), record->transcript,
-                    LE_VOICE_HISTORY_DETAIL_TRANSCRIPT_CHARS) < 0 ||
+                    transcript_limit) < 0 ||
         escape_into(response, sizeof(response), record->response,
-                    LE_VOICE_HISTORY_DETAIL_RESPONSE_CHARS) < 0)
-        return -2;
+                    response_limit) < 0)
+        return -1;
     format_step(wake_ms, sizeof(wake_ms), record->steps.wake_ms);
     format_step(capture_start_ms, sizeof(capture_start_ms),
                 record->steps.capture_start_ms);
@@ -535,14 +571,14 @@ int le_voice_history_serialize_entry(const struct le_voice_history *history,
     format_step(end_of_playback_ms, sizeof(end_of_playback_ms),
                 record->steps.end_of_playback_ms);
     transcript_truncated = record->transcript_truncated ||
-        strlen(record->transcript) > LE_VOICE_HISTORY_DETAIL_TRANSCRIPT_CHARS;
+        strlen(record->transcript) > transcript_limit;
     response_truncated = record->response_truncated ||
-        strlen(record->response) > LE_VOICE_HISTORY_DETAIL_RESPONSE_CHARS;
+        strlen(record->response) > response_limit;
     reason = record->status == LE_VOICE_TURN_COMPLETED
         ? NULL : le_voice_turn_status_reason(record->status);
     if (reason) {
         if (escape_into(error + 1, sizeof(error) - 1U, reason, 0) < 0)
-            return -2;
+            return -1;
         error[0] = '\"';
         strcat(error, "\"");
     } else {
@@ -553,7 +589,7 @@ int le_voice_history_serialize_entry(const struct le_voice_history *history,
         "{\"id\":%llu,\"conversation_id\":%llu,\"turn_index\":%u,"
         "\"kind\":\"%s\",\"path\":\"%s\",\"request_id\":\"%s\","
         "\"timestamp\":\"%s\",\"status\":\"%s\","
-        "\"transcript\":\"%s\",\"response\":\"%s\","
+        "\"%s\":\"%s\",\"%s\":\"%s\","
         "\"transcript_truncated\":%s,\"response_truncated\":%s,"
         "\"transcript_length\":%u,\"response_length\":%u,"
         "\"steps\":{\"wake_ms\":%s,\"capture_start_ms\":%s,"
@@ -569,7 +605,9 @@ int le_voice_history_serialize_entry(const struct le_voice_history *history,
         (unsigned long long)record->id,
         (unsigned long long)record->conversation_id, record->turn_index,
         turn_kind_name(record->kind), turn_path_name(record->path), request_id,
-        stamp, le_voice_turn_status_name(record->status), transcript, response,
+        stamp, le_voice_turn_status_name(record->status),
+        preview ? "transcript_preview" : "transcript", transcript,
+        preview ? "response_preview" : "response", response,
         transcript_truncated ? "true" : "false",
         response_truncated ? "true" : "false",
         (unsigned)strlen(record->transcript),
@@ -582,8 +620,169 @@ int le_voice_history_serialize_entry(const struct le_voice_history *history,
         record->scores.speaker_score, record->scores.speaker_threshold,
         speaker_outcome_name(record->scores.speaker_outcome),
         record->scores.playback_active ? "true" : "false",
-        error, history->generation);
+        error, generation);
+    return written;
+}
+
+int le_voice_history_serialize_entry(const struct le_voice_history *history,
+                                     uint64_t id, char *out, size_t size)
+{
+    const struct le_voice_turn_record *record;
+    int written;
+
+    if (!history || !out || size == 0U)
+        return -2;
+    record = le_voice_history_find(history, id);
+    if (!record)
+        return -1;
+    written = append_turn_object(out, size, record, history->generation, 0,
+                                 LE_VOICE_HISTORY_DETAIL_TRANSCRIPT_CHARS,
+                                 LE_VOICE_HISTORY_DETAIL_RESPONSE_CHARS);
     if (written < 0 || (size_t)written >= size)
         return -2;
     return written;
+}
+
+static unsigned decimal_digits(unsigned value)
+{
+    unsigned digits = 1;
+
+    while (value >= 10U) {
+        value /= 10U;
+        ++digits;
+    }
+    return digits;
+}
+
+static int format_page_header(char *out, size_t size, unsigned total,
+                              unsigned offset, unsigned next_offset,
+                              unsigned long long generation)
+{
+    return snprintf(
+        out, size,
+        "{\"capacity\":%u,\"text_window\":%u,\"total\":%u,\"offset\":%u,"
+        "\"next_offset\":%u,\"history_generation\":%llu,\"turns\":[",
+        LE_VOICE_HISTORY_CAPACITY, LE_VOICE_HISTORY_TEXT_WINDOW, total, offset,
+        next_offset, generation);
+}
+
+/* How many whole turns, with the given serialized lengths, fit after a header
+ * of 'available' bytes (which must also hold the closing "]}" ). */
+static unsigned page_fit(const int *lengths, unsigned count, size_t available)
+{
+    unsigned fit = 0;
+    size_t used = 0;
+
+    while (fit < count) {
+        size_t need = (fit ? 1U : 0U) + (size_t)lengths[fit];
+
+        if (used + need + 2U > available)
+            break;
+        used += need;
+        ++fit;
+    }
+    return fit;
+}
+
+int le_voice_history_serialize_page(const struct le_voice_history *history,
+                                    unsigned offset, char *out, size_t size,
+                                    unsigned *next_offset)
+{
+    int lengths[LE_VOICE_HISTORY_CAPACITY];
+    unsigned total;
+    unsigned count;
+    unsigned emitted = 0;
+    unsigned next = 0;
+    unsigned width;
+    unsigned i;
+    int header_len;
+    size_t pos;
+
+    if (!history || !out || !next_offset || size == 0U)
+        return -1;
+    total = history->count;
+    count = total > offset ? total - offset : 0;
+    /* The tightest header is a one-digit next_offset; if that cannot fit the
+     * page is impossible for every other width too. */
+    header_len = format_page_header(NULL, 0, total, offset, 0,
+                                    history->generation);
+    if (header_len < 0 || (size_t)header_len + 2U > size - 1U)
+        return -1;
+    for (i = 0; i < count; ++i) {
+        int len = append_turn_object(
+            NULL, 0, le_voice_history_at(history, offset + i),
+            history->generation, 1, LE_VOICE_HISTORY_PREVIEW_CHARS,
+            LE_VOICE_HISTORY_PREVIEW_CHARS);
+
+        if (len < 0)
+            return -1;
+        lengths[i] = len;
+    }
+    /* When every remaining turn fits under the shortest header, next_offset is
+     * 0 and that page is already maximal. */
+    if (page_fit(lengths, count,
+                 size - 1U - (size_t)header_len) == count) {
+        emitted = count;
+        next = 0;
+    }
+    /* next_offset never exceeds the capacity, so only the digit widths of
+     * LE_VOICE_HISTORY_CAPACITY need a look.  Pick the width that yields the
+     * largest self-consistent page. */
+    for (width = 1; width <= decimal_digits(LE_VOICE_HISTORY_CAPACITY);
+         ++width) {
+        unsigned long long limit = 1;
+        unsigned long long cap;
+        unsigned fit;
+        unsigned candidate;
+        size_t available;
+        unsigned d;
+
+        for (d = 0; d < width; ++d)
+            limit *= 10U;
+        header_len = format_page_header(NULL, 0, total, offset,
+                                        (unsigned)(limit / 10U),
+                                        history->generation);
+        if (header_len < 0 || (size_t)header_len + 2U > size - 1U)
+            continue;
+        available = size - 1U - (size_t)header_len;
+        fit = page_fit(lengths, count, available);
+        /* A candidate next_offset must stay inside this width. */
+        cap = limit - 1U;
+        if ((unsigned long long)offset > cap)
+            continue;
+        cap -= offset;
+        candidate = fit;
+        if ((unsigned long long)candidate > cap)
+            candidate = (unsigned)cap;
+        if (candidate > emitted) {
+            emitted = candidate;
+            next = offset + candidate < total ? offset + candidate : 0;
+        }
+    }
+    if (emitted == 0 && offset < total)
+        return -1;
+    header_len = format_page_header(out, size, total, offset, next,
+                                    history->generation);
+    if (header_len < 0 || (size_t)header_len >= size)
+        return -1;
+    pos = (size_t)header_len;
+    for (i = 0; i < emitted; ++i) {
+        int len;
+
+        if (i)
+            out[pos++] = ',';
+        len = append_turn_object(out + pos, size - pos,
+                                 le_voice_history_at(history, offset + i),
+                                 history->generation, 1,
+                                 LE_VOICE_HISTORY_PREVIEW_CHARS,
+                                 LE_VOICE_HISTORY_PREVIEW_CHARS);
+        if (len < 0 || (size_t)len >= size - pos)
+            return -1;
+        pos += (size_t)len;
+    }
+    out[pos++] = ']';
+    out[pos++] = '}';
+    out[pos] = '\0';
+    *next_offset = next;
+    return (int)pos;
 }

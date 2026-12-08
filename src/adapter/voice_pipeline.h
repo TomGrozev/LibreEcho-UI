@@ -12,6 +12,9 @@ struct le_voice_pipeline;
  * then to the pipeline's transcript/outcome callbacks. */
 struct le_voice_wake {
     uint64_t detection_sample;
+    /* Monotonic clock at the moment the capture worker accepted the wake.
+       Steps the voice log records are measured from here. */
+    uint64_t detected_ms;
     float score;
     float vad_score;
     int playback_active;
@@ -21,6 +24,10 @@ struct le_voice_wake {
 struct le_voice_pipeline_turn {
     uint64_t detection_sample;
     struct le_voice_wake wake;
+    /* Monotonic ms at the wake that opened this turn, and at its end of
+       speech (transcript arrival minus recogniser processing). */
+    uint64_t begin_ms;
+    uint64_t endpoint_ms;
     uint64_t transcript_received_ms;
     uint64_t stt_audio_ms;
     uint64_t stt_processing_ms;
@@ -70,6 +77,9 @@ struct le_voice_pipeline_outcome {
     int status;
     int follow_up;
     uint64_t detection_sample;
+    /* The wake that opened the failed turn, so a failure is logged with the
+       same kind and first-stage scores as a completed turn. */
+    struct le_voice_wake wake;
     uint64_t stt_audio_ms;
     uint64_t stt_processing_ms;
     uint64_t stt_total_ms;
