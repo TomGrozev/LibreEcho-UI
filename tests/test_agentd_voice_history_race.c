@@ -376,7 +376,8 @@ int main(void)
              */
             CHECK(strstr(response, "\"history_generation\":1") != NULL);
             if (strstr(response, "\"status\":\"tts_failed\"") == NULL ||
-                strstr(response, "\"transcript_preview\":\"set a timer") == NULL) {
+                strstr(response, "\"transcript_preview\":\"set a timer") ==
+                    NULL) {
                 fprintf(stderr,
                         "check failed: a timer intent whose spoken reply "
                         "failed must be recorded tts_failed: %s\n", response);

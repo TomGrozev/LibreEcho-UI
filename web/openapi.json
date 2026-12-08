@@ -232,7 +232,7 @@
      "Assistant"
     ],
     "summary": "Read one page of the voice-turn history (voice_history)",
-    "description": "Returns a page of the canonical private voice-turn store from agentd, newest first: capacity (50), text_window (10), total, offset, next_offset, history_generation and whole turns with ids, conversation, kind, path, status, steps, scores, bounded transcript and reply previews, and a fixed error reason. Only the newest text_window turns keep text. Pass offset to continue; next_offset is 0 on the last page. Transcripts and replies are RAM-only and cut on UTF-8 codepoint boundaries. Full text comes from GET /assistant/history/{id}. Clients discard cached rows when history_generation changes.",
+    "description": "Returns a page of the canonical private voice-turn store from agentd, newest first: capacity (50), text_window (10), total, offset, next_offset, history_generation and whole turns with ids, conversation, kind, path, status, steps, scores, transcript_preview and response_preview with their truncation and length fields, and a fixed error reason. Only the newest text_window turns keep text. Pass offset to continue; next_offset is 0 on the last page. Transcripts and replies are RAM-only and cut on UTF-8 codepoint boundaries. The detail entry at /assistant/history/{id} carries the same object with transcript and response in place of the previews. Clients discard cached rows when history_generation changes.",
     "parameters": [
      {
       "name": "offset",
@@ -287,7 +287,7 @@
      "Assistant"
     ],
     "summary": "Read one full voice-turn record (voice_history_entry)",
-    "description": "Returns the bounded full transcript and response for one record id from GET /assistant/history. The id must be a positive decimal integer; a non-numeric id or an unknown id is 404. Text is bounded and codepoint-safe and the serialized error reason is always a fixed status reason, never provider text.",
+    "description": "Returns the bounded full transcript and response for one record id from GET /assistant/history. The record is the page turn object with transcript and response in place of transcript_preview and response_preview. The id must be a positive decimal integer; a non-numeric id or an unknown id is 404. Text is bounded and codepoint-safe and the serialized error reason is always a fixed status reason, never provider text.",
     "parameters": [
      {
       "name": "id",

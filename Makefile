@@ -1308,6 +1308,11 @@ $(BUILD)/test-llm-store: tests/test_llm_store.c src/adapter/llm_store.c
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc $^ -o $@
 
+$(BUILD)/test-voice-history: tests/test_voice_history.c \
+		src/adapter/voice_history.c
+	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
+		-Wpedantic -Werror -Isrc $^ -o $@
+
 $(BUILD)/test-agentd: tests/test_agentd.c src/adapter/adapter_client.c \
 		src/log.c $(BUILD)/libreecho-agentd $(BUILD)/mock-llm-curl \
 		$(BUILD)/mock-audio-adapter $(BUILD)/libreecho-sttd \

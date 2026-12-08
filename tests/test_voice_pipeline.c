@@ -26,9 +26,22 @@ struct result_state {
     char text[4096];
     struct le_voice_pipeline_turn first_turn;
     struct le_voice_pipeline_turn turn;
+    struct le_voice_wake begin_wake;
+    int begin_called;
     int called;
     int follow_up_result;
 };
+
+static void turn_begin(void *context, const struct le_voice_wake *wake)
+{
+    struct result_state *state = context;
+
+    pthread_mutex_lock(&state->mutex);
+    if (!state->begin_called)
+        state->begin_wake = *wake;
+    ++state->begin_called;
+    pthread_mutex_unlock(&state->mutex);
+}
 
 static void transcript(void *context, const char *text,
                        const struct le_voice_pipeline_turn *turn)
@@ -94,6 +107,7 @@ int main(void)
     pipeline = le_voice_pipeline_start(
         wake_socket, stt_socket, transcript, &state);
     CHECK(pipeline != NULL);
+    le_voice_pipeline_set_turn_begin_callback(pipeline, turn_begin, &state);
     /* Whisper detection is opt-in. Enabled here, the capture worker must
        still deliver the turns; the mock request is voiced, so no turn may be
        flagged whispered. */
@@ -122,9 +136,24 @@ int main(void)
         int first_follow_up;
         int second_follow_up;
         char text[sizeof(state.text)];
+        struct le_voice_wake begin_wake;
+        int begin_called;
+        float first_score;
+        float first_vad;
+        int first_playback;
+        char first_model[LE_VOICE_WAKE_MODEL_MAX];
+        int first_begin;
 
         pthread_mutex_lock(&state.mutex);
         called = state.called;
+        begin_wake = state.begin_wake;
+        begin_called = state.begin_called;
+        first_score = state.first_turn.wake.score;
+        first_vad = state.first_turn.wake.vad_score;
+        first_playback = state.first_turn.wake.playback_active;
+        snprintf(first_model, sizeof(first_model), "%s",
+                 state.first_turn.wake.model);
+        first_begin = state.first_turn.begin_ms != 0;
         endpoint = state.turn.endpoint;
         whispered = state.turn.whispered;
         first_whispered = state.first_turn.whispered;
@@ -145,6 +174,18 @@ int main(void)
         CHECK(endpoint);
         CHECK(!whispered);
         CHECK(!first_whispered);
+        /* The wake that opened the turn reaches the hook and the turn. */
+        CHECK(begin_called >= 1);
+        CHECK(begin_wake.score > 0.79f && begin_wake.score < 0.81f);
+        CHECK(begin_wake.vad_score > 0.99f);
+        CHECK(begin_wake.playback_active == 0);
+        CHECK(!strcmp(begin_wake.model, "mock"));
+        CHECK(first_score > 0.79f && first_score < 0.81f);
+        CHECK(first_vad > 0.99f);
+        CHECK(first_playback == 0);
+        CHECK(!strcmp(first_model, "mock"));
+        CHECK(first_begin);
+        CHECK(state.turn.endpoint_ms >= state.turn.begin_ms);
     }
     le_voice_pipeline_get_metrics(pipeline, &metrics);
     CHECK(metrics.wake_events == 1);

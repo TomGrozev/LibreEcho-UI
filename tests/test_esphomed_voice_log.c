@@ -1,0 +1,167 @@
+/* Voice log HA report (#47).
+ * A real HA turn opened by voice_start() accumulates its steps and texts and
+ * sends exactly one voice_log_report to agentd from turn_clear().  An
+ * announcement and a failed voice_start() send nothing. */
+#define _POSIX_C_SOURCE 200809L
+#define main esphomed_main
+#ifndef ESPHOMED_SOURCE
+#define ESPHOMED_SOURCE "../src/adapter/esphomed.c"
+#endif
+#include ESPHOMED_SOURCE
+#undef main
+#include <assert.h>
+
+static char agent_path[108],status_path[256],missing[256];
+static int agent_listener=-1,reply_listener=-1,peer=-1;
+
+static void make_agent_listener(const char *path){
+ struct sockaddr_un a;
+ assert(strlen(path)<sizeof a.sun_path);
+ unlink(path);
+ agent_listener=socket(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+ assert(agent_listener>=0);
+ memset(&a,0,sizeof a);a.sun_family=AF_UNIX;memcpy(a.sun_path,path,strlen(path)+1);
+ assert(!bind(agent_listener,(struct sockaddr*)&a,sizeof a)&&!listen(agent_listener,16));
+}
+/* A real TCP listener so esp_playback_start() can connect and start. */
+static void make_reply_listener(void){
+ struct sockaddr_in a;int yes=1;socklen_t n=sizeof a;
+ reply_listener=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+ assert(reply_listener>=0);
+ (void)setsockopt(reply_listener,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof yes);
+ memset(&a,0,sizeof a);a.sin_family=AF_INET;a.sin_port=0;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+ assert(!bind(reply_listener,(struct sockaddr*)&a,sizeof a)&&!listen(reply_listener,16)&&!getsockname(reply_listener,(struct sockaddr*)&a,&n));
+}
+static void setup(const char *dir){
+ memset(&S,0,sizeof S);S.owner=0;S.now=1000;S.ha_selected=S.active_wake=1;S.turn_limit=120000;S.privacy=0;S.last_audio_status=S.now;
+ for(unsigned i=0;i<CLIENTS;i++)S.clients[i].fd=-1;for(unsigned i=0;i<JOBS;i++)S.jobs[i].fd=-1;S.wake.fd=S.mic.fd=S.mdns_fd=-1;esp_playback_init(&S.playback);
+#ifdef JOB_TIMER
+ S.timer_cleanup.fd=-1;
+#endif
+ snprintf(status_path,sizeof status_path,"%s/status.json",dir);snprintf(missing,sizeof missing,"%s/absent.sock",dir);
+ S.status_path=status_path;S.agent_path=agent_path;S.led_path=S.audio_path=S.radio_path=S.timer_path=S.wake_path=missing;S.bus_path="";S.ca_path=NULL;
+ int v[2];assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0,v));peer=v[1];
+ struct client *c=&S.clients[0];c->fd=v[0];c->mode=0;c->hello=1;c->last_seen=S.now;c->deadline=S.now+120000;
+}
+static void teardown(void){
+ for(unsigned i=0;i<JOBS;i++)io_close(&S.jobs[i]);
+ if(S.clients[0].fd>=0)close(S.clients[0].fd);
+ if(peer>=0)close(peer);
+ S.clients[0].fd=peer=-1;esp_playback_close(&S.playback);unlink(status_path);
+}
+/* VoiceAssistantEventRequest: type (1), then one EventData (2) per pair.
+ * EventData is name (1), value (2). */
+static void ha_event(unsigned type,const char *k1,const char *v1,const char *k2,const char *v2){
+ unsigned char n1[256],n2[256],b[600];struct ep_writer w={b,sizeof b,0,0};
+ ep_uint(&w,1,type);
+ if(k1){struct ep_writer d={n1,sizeof n1,0,0};ep_string(&d,1,k1);ep_string(&d,2,v1);ep_bytes(&w,2,n1,d.length);}
+ if(k2){struct ep_writer d={n2,sizeof n2,0,0};ep_string(&d,1,k2);ep_string(&d,2,v2);ep_bytes(&w,2,n2,d.length);}
+ voice_event(b,w.length);
+}
+/* One queued report line from the fake agent socket, or 0 when none arrived. */
+static int read_report(char *out,size_t cap){
+ int fd=accept(agent_listener,NULL,NULL),n;
+ if(fd<0)return 0;
+ n=(int)recv(fd,out,cap-1,0);close(fd);
+ if(n<=0)return 0;out[n]=0;return 1;
+}
+static const char *report_args(char *line){
+ char *p=strstr(line,"\"args\":");
+ assert(p&&"report envelope must carry args");
+ return p+7;
+}
+/* args points into the envelope and still carries its closing brace and the
+ * trailing newline; return the length of the args object alone. */
+static size_t report_args_len(const char *args){
+ size_t n=strlen(args);
+ while(n&&(args[n-1]=='\n'||args[n-1]=='\r'||args[n-1]==' '))n--;
+ if(n)n--;return n;
+}
+static void scenario_success(const char *dir){
+ static char url[128];char line[4096],text[64];const char *args;int v;
+ struct sockaddr_in a;socklen_t alen=sizeof a;
+ setup(dir);
+ assert(voice_start(10000,0)==0&&"a real HA turn must open");
+ assert(S.voice_log_open&&"a real HA turn is voice-logged");
+ assert(S.capture_next==6800);
+ S.now=2100;capture_end();
+ S.now=2200;ha_event(6,"conversation_id","conv-42","continue_conversation","0");
+ S.now=2350;ha_event(4,"text","turn on the kitchen light",NULL,NULL);
+ S.now=2500;ha_event(7,"text","Kitchen light is on.",NULL,NULL);
+ assert(!getsockname(reply_listener,(struct sockaddr*)&a,&alen));
+ snprintf(url,sizeof url,"http://127.0.0.1:%u/reply.wav",(unsigned)ntohs(a.sin_port));
+ S.now=2700;ha_event(8,"url",url,NULL,NULL);
+ assert(S.playing&&"event 8 must start the reply");
+ S.now=5300;turn_clear("success",0);
+ assert(!S.voice_log_open&&"a turn reports once");
+ jobs_tick();
+ assert(read_report(line,sizeof line)&&"turn_clear must send one voice_log_report");
+ assert(!read_report(line,sizeof line)&&"exactly one report per turn");
+ args=report_args(line);
+ assert(json_valid_object(args,report_args_len(args))&&"report args must be a JSON object");
+ assert(json_get_string(args,"status",text,sizeof text)==1&&!strcmp(text,"completed"));
+ assert(json_get_string(args,"transcript",text,sizeof text)==1&&!strcmp(text,"turn on the kitchen light"));
+ assert(json_get_string(args,"response",text,sizeof text)==1&&!strcmp(text,"Kitchen light is on."));
+ assert(json_get_string(args,"ha_conversation",text,sizeof text)==1&&!strcmp(text,"conv-42"));
+ assert(json_get_int(args,"continued",&v)==1&&v==0);
+ assert(json_get_int(args,"capture_start_ms",&v)==1&&v==-200);
+ assert(json_get_int(args,"wake_ms",&v)==1&&v==0);
+ assert(json_get_int(args,"second_stage_ms",&v)<=0&&"unmeasured step must be null");
+ assert(json_get_int(args,"end_of_speech_ms",&v)==1&&v==1100);
+ assert(json_get_int(args,"transcript_ms",&v)==1&&v==1350);
+ assert(json_get_int(args,"first_reply_audio_ms",&v)==1&&v==1700);
+ assert(json_get_int(args,"end_of_playback_ms",&v)==1&&v==4300);
+ assert(json_get_string(args,"error",text,sizeof text)<1&&"completed carries no error");
+ teardown();
+}
+static void scenario_cancelled(const char *dir){
+ char line[4096],text[64];const char *args;
+ setup(dir);
+ assert(voice_start(10000,0)==0);
+ S.now=2000;turn_clear("cancelled",0);
+ jobs_tick();
+ assert(read_report(line,sizeof line));
+ args=report_args(line);
+ assert(json_valid_object(args,report_args_len(args)));
+ assert(json_get_string(args,"status",text,sizeof text)==1&&!strcmp(text,"cancelled"));
+ assert(json_get_string(args,"error",text,sizeof text)==1&&!strcmp(text,"cancelled"));
+ teardown();
+}
+static void scenario_generation_learned(const char *dir){
+ char line[4096];const char *args;long long generation;
+ setup(dir);
+ assert(!S.history_known&&"the generation starts unknown");
+ assert(voice_start(10000,0)==0&&S.voice_log_open);
+ assert(!S.history_known&&"opening the turn does not learn a generation");
+ /* agentd's first generation reply arrives during the turn; that is not a
+  * clear, so the report must still be sent, carrying the learned value. */
+ history_generation_seen(1);
+ S.now=2000;turn_clear("success",0);
+ jobs_tick();
+ assert(read_report(line,sizeof line)&&"a generation learned mid-turn keeps the report");
+ args=report_args(line);
+ assert(json_valid_object(args,report_args_len(args)));
+ assert(json_get_int64(args,"generation",&generation)==1&&generation==1);
+ teardown();
+}
+static void scenario_announcement(const char *dir){
+ setup(dir);
+ S.turn=3;S.announcement=1;S.voice_open=1;
+ S.now=2000;turn_clear("success",1);
+ jobs_tick();
+ assert(accept(agent_listener,NULL,NULL)<0&&"an announcement reports nothing");
+ assert(!S.voice_log_open);
+ teardown();
+}
+int main(int argc,char **argv){
+ assert(argc==2);setbuf(stdout,NULL);
+ snprintf(agent_path,sizeof agent_path,"%s/agent.sock",argv[1]);
+ make_agent_listener(agent_path);
+ make_reply_listener();
+ scenario_success(argv[1]);
+ scenario_cancelled(argv[1]);
+ scenario_generation_learned(argv[1]);
+ scenario_announcement(argv[1]);
+ close(agent_listener);close(reply_listener);unlink(agent_path);
+ printf("voice-log-ha-report: PASS\n");return 0;
+}

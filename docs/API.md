@@ -1198,10 +1198,13 @@ Returns one page of the canonical private voice-turn store from `agentd`,
 newest first: `capacity` (50), `text_window` (10), `total`, `offset`,
 `next_offset`, `history_generation` and whole `turns` with `id`,
 `conversation_id`, `turn_index`, `kind`, `path`, `status`, `steps`, `scores`,
-bounded transcript and reply previews, and a fixed `error` reason. Only the
+`transcript_preview`, `response_preview` with their matching
+`*_truncated`/`*_length` fields, and a fixed `error` reason. Only the
 newest `text_window` turns keep their text. Pass `?offset=N` (the number of
 newest turns already returned, 0 when omitted) to continue; `next_offset` is 0
-on the last page. Transcripts and replies are RAM only.
+on the last page. Transcripts and replies are RAM only. The detail entry at
+`GET /api/v1/assistant/history/{id}` is the same turn object with `transcript`
+and `response` in place of the two preview keys.
 
 The JSON below is the **legacy latency shape**, still served unchanged at
 `GET /api/v1/assistant/latency`:
@@ -3688,10 +3691,10 @@ recovery routes included) bypasses the management auth/CSRF gate.
   `playable_formats` hint is not the enforcement. Path confinement unchanged.
 
 ### Voice history
-- `GET /api/v1/assistant/history` -> `voice_history` collection (capacity 10,
-  `history_generation`, bounded previews).
+- `GET /api/v1/assistant/history` -> `voice_history` collection (capacity 50,
+  `history_generation`, `transcript_preview`/`response_preview`).
 - `GET /api/v1/assistant/history/{id}` -> `voice_history_entry` (bounded full
-  transcript/response); a non-numeric or unknown id is `404`.
+  `transcript`/`response`); a non-numeric or unknown id is `404`.
 - `DELETE /api/v1/assistant/history` -> `voice_history_clear` (requires CSRF).
 - `POST /api/v1/assistant/history/clear` -> `history_clear` (clears both rings).
 - `GET /api/v1/assistant/latency` -> the unchanged legacy latency history

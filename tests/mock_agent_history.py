@@ -12,7 +12,7 @@ This stand-in answers every command the web daemon can send for those routes so
 
   * ``history``              -> legacy latency ring (``history_generation`` + turns)
   * ``history_clear``        -> clears both rings and bumps both generations
-  * ``voice_history``        -> voice-turn collection (capacity/count/previews)
+  * ``voice_history``        -> one page of the canonical voice-turn log
   * ``voice_history_entry``  -> one bounded record, or a rejection for a bad id
   * ``voice_history_clear``  -> clears just the canonical ring
   * ``respond``              -> deliberately slow, for the in-flight test
@@ -34,23 +34,99 @@ try:
 except FileNotFoundError:
     pass
 
-# One canonical turn, id 4242, escaping-heavy so the API pass-through is
-# exercised too. ``at_ms`` drives the browser's newest-first ordering.
+# The canonical voice-log page is newest first. 4242 is the turn the detail
+# route serves, escaping-heavy so the API pass-through is exercised too.
 VOICE_TURN = {
     "id": 4242,
+    "conversation_id": 4241,
+    "turn_index": 0,
+    "kind": "wake",
+    "path": "local",
+    "request_id": "req-4242",
     "timestamp": "2026-10-01T10:00:00+00:00",
     "status": "completed",
-    "transcript_preview": "turn \"quoted\" \\ backslash caf\u00e9",
-    "response_preview": "ok",
+    "transcript": "turn \"quoted\" \\ backslash caf\u00e9",
+    "response": "ok",
     "transcript_truncated": False,
     "response_truncated": False,
     "transcript_length": 32,
     "response_length": 2,
-    "stt_ms": 120,
-    "assistant_ms": 800,
-    "tts_ms": 300,
+    "steps": {
+        "wake_ms": 0,
+        "capture_start_ms": 0,
+        "second_stage_ms": None,
+        "end_of_speech_ms": 410,
+        "transcript_ms": 520,
+        "first_reply_audio_ms": 900,
+        "end_of_playback_ms": 1800,
+    },
+    "scores": {
+        "first_stage": 0.8,
+        "first_stage_threshold": 0.5,
+        "second_stage": 0.9,
+        "second_stage_threshold": 0.7,
+        "second_stage_verdict": "pass",
+        "speaker": "alice",
+        "speaker_score": 0.93,
+        "speaker_threshold": 0.75,
+        "speaker_outcome": "known",
+        "playback_active": False,
+    },
     "error": None,
+    "history_generation": 3,
 }
+
+VOICE_TURN_OLDER = {
+    "id": 4241,
+    "conversation_id": 4240,
+    "turn_index": 0,
+    "kind": "wake",
+    "path": "home_assistant",
+    "request_id": "run-4241",
+    "timestamp": "2026-09-30T18:00:00+00:00",
+    "status": "completed",
+    "transcript": "older turn",
+    "response": "ok",
+    "transcript_truncated": False,
+    "response_truncated": False,
+    "transcript_length": 10,
+    "response_length": 2,
+    "steps": {
+        "wake_ms": 0,
+        "capture_start_ms": -40,
+        "second_stage_ms": None,
+        "end_of_speech_ms": 380,
+        "transcript_ms": 500,
+        "first_reply_audio_ms": 760,
+        "end_of_playback_ms": 1500,
+    },
+    "scores": {
+        "first_stage": 0.7,
+        "first_stage_threshold": 0.5,
+        "second_stage": 0.0,
+        "second_stage_threshold": 0.0,
+        "second_stage_verdict": "none",
+        "speaker": "",
+        "speaker_score": 0.0,
+        "speaker_threshold": 0.0,
+        "speaker_outcome": "unknown",
+        "playback_active": False,
+    },
+    "error": None,
+    "history_generation": 3,
+}
+
+VOICE_TURNS = [VOICE_TURN, VOICE_TURN_OLDER]
+
+
+def page_turn(turn, generation):
+    """One page record: the two text keys are previews, everything else is
+    shared with the detail entry."""
+    page = dict(turn)
+    page["transcript_preview"] = page.pop("transcript")
+    page["response_preview"] = page.pop("response")
+    page["history_generation"] = generation
+    return page
 
 LATENCY_TURN = {
     "at_ms": 1724457600123,
@@ -70,12 +146,29 @@ class Handler(socketserver.StreamRequestHandler):
             request = json.loads(self.rfile.readline().decode())
             command = request.get("cmd")
             if command == "voice_history":
+                args = request.get("args") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args or "{}")
+                    except ValueError:
+                        args = {}
+                offset = args.get("offset", 0)
+                if isinstance(offset, bool) or not isinstance(offset, int) \
+                        or offset < 0:
+                    offset = 0
+                cleared = self.server.voice_cleared
+                turns = [] if cleared else [
+                    page_turn(turn, self.server.voice_generation)
+                    for turn in VOICE_TURNS[offset:]
+                ]
                 data = {
+                    "capacity": 50,
+                    "text_window": 10,
+                    "total": 0 if cleared else len(VOICE_TURNS),
+                    "offset": offset,
+                    "next_offset": 0,
                     "history_generation": self.server.voice_generation,
-                    "capacity": 10,
-                    "count": 0 if self.server.voice_cleared else 1,
-                    "preview_chars": 64,
-                    "turns": [] if self.server.voice_cleared else [VOICE_TURN],
+                    "turns": turns,
                 }
             elif command == "voice_history_entry":
                 args = request.get("args") or {}
@@ -89,8 +182,6 @@ class Handler(socketserver.StreamRequestHandler):
                                 "voice history entry was not found")
                     return
                 data = dict(VOICE_TURN)
-                data["transcript"] = VOICE_TURN["transcript_preview"]
-                data["response"] = "ok"
                 data["history_generation"] = self.server.voice_generation
             elif command == "voice_history_clear":
                 self.server.voice_cleared = True
@@ -135,7 +226,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     latency_cleared = False
     voice_cleared = False
     generation = 1
-    voice_generation = 1
+    voice_generation = 3
 
 
 server = Server(SOCKET, Handler)
