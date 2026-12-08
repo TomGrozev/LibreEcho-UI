@@ -69,6 +69,10 @@ struct waked_config {
   /* Optional second wake word: a model folder whose classifier runs on the
    * first model's features. Its folder name is the word's name. */
   const char *second_model_directory;
+  /* The owner's echo-cancellation switch: 0 keeps the canceller and
+   * reference socket out of the path rather than falling back to a
+   * default. */
+  int aec_enabled;
 };
 
 struct waked_ipc {
@@ -748,31 +752,34 @@ static void handle_control_client(struct waked_ipc *ipc,
 
 static int
 process_frame(struct le_voice_aec *aec, struct le_voice_aec_guard *guard,
-              struct le_voice_reference *reference, struct le_voice_vad *vad,
-              struct le_wake_worker *wake_worker, struct waked_ipc *ipc,
-              const int16_t *microphone, int16_t *preroll,
-              size_t *preroll_position, int dump_fd, uint64_t dump_limit,
-              struct waked_metrics *metrics) {
+              struct le_voice_reference *reference, int aec_enabled,
+              struct le_voice_vad *vad, struct le_wake_worker *wake_worker,
+              struct waked_ipc *ipc, const int16_t *microphone,
+              int16_t *preroll, size_t *preroll_position, int dump_fd,
+              uint64_t dump_limit, struct waked_metrics *metrics) {
   int16_t far_end[LE_VOICE_AEC_FRAME_SAMPLES];
   int16_t clean[LE_VOICE_AEC_FRAME_SAMPLES];
   struct le_voice_vad_result vad_result;
   float vad_score;
   uint64_t now_ns = monotonic_nanoseconds();
-  int playback_active =
-      le_voice_reference_active(reference, now_ns, REFERENCE_TIMEOUT_NS);
+  int playback_active = 0;
   size_t dump_count = LE_VOICE_AEC_FRAME_SAMPLES;
 
-  metrics->playback_active = playback_active;
-  (void)le_voice_aec_guard_update(guard, aec, reference, playback_active,
-                                  now_ns);
-  if (playback_active) {
-    le_voice_reference_read(reference, far_end, LE_VOICE_AEC_FRAME_SAMPLES);
-    le_voice_aec_process(aec, microphone, far_end, clean);
-    ++metrics->aec_frames;
-  } else {
-    memset(far_end, 0, sizeof(far_end));
-    memcpy(clean, microphone, sizeof(clean));
+  metrics->playback_active = 0;
+  if (aec_enabled) {
+    playback_active =
+        le_voice_reference_active(reference, now_ns, REFERENCE_TIMEOUT_NS);
+    metrics->playback_active = playback_active;
+    (void)le_voice_aec_guard_update(guard, aec, reference, playback_active,
+                                    now_ns);
+    if (playback_active) {
+      le_voice_reference_read(reference, far_end, LE_VOICE_AEC_FRAME_SAMPLES);
+      le_voice_aec_process(aec, microphone, far_end, clean);
+      ++metrics->aec_frames;
+    }
   }
+  if (!playback_active)
+    memcpy(clean, microphone, sizeof(clean));
   vad_result = le_voice_vad_process(vad, clean, LE_VOICE_AEC_FRAME_SAMPLES);
   vad_score = vad_result.noise_energy
                   ? (float)vad_result.frame_energy /
@@ -902,14 +909,16 @@ static int run_waked(const struct waked_config *config) {
     perror("waked: event pipe");
     goto out;
   }
-  if (le_voice_reference_open(&reference, config->reference_socket) < 0) {
-    perror("waked: reference socket");
-    goto out;
-  }
-  if (le_voice_aec_init(&aec, LE_VOICE_AEC_FRAME_SAMPLES,
-                        LE_VOICE_AEC_DEFAULT_FILTER_SAMPLES) < 0) {
-    fprintf(stderr, "waked: unable to initialize AEC\n");
-    goto out;
+  if (config->aec_enabled) {
+    if (le_voice_reference_open(&reference, config->reference_socket) < 0) {
+      perror("waked: reference socket");
+      goto out;
+    }
+    if (le_voice_aec_init(&aec, LE_VOICE_AEC_FRAME_SAMPLES,
+                          LE_VOICE_AEC_DEFAULT_FILTER_SAMPLES) < 0) {
+      fprintf(stderr, "waked: unable to initialize AEC\n");
+      goto out;
+    }
   }
   le_voice_vad_init(&vad);
   if (le_voice_vad_set_floor_rms(&vad, config->vad_floor_rms) < 0)
@@ -1031,8 +1040,9 @@ static int run_waked(const struct waked_config *config) {
                 microphone_used - frame_bytes);
         microphone_used -= frame_bytes;
         frame_result = process_frame(
-            &aec, &aec_guard, &reference, &vad, &wake_worker, &ipc, microphone,
-            preroll, &preroll_position, dump_fd, dump_limit, &metrics);
+            &aec, &aec_guard, &reference, config->aec_enabled, &vad,
+            &wake_worker, &ipc, microphone, preroll, &preroll_position,
+            dump_fd, dump_limit, &metrics);
         if (frame_result < 0)
           goto out;
         if (frame_result > 0) {
@@ -1109,7 +1119,8 @@ int main(int argc, char **argv) {
                                 2,
                                 LE_VOICE_VAD_DEFAULT_FLOOR_RMS,
                                 LE_WAKE_DEFAULT_SENSITIVITY,
-                                NULL};
+                                NULL,
+                                1};
   int i;
 
   for (i = 1; i < argc; ++i) {
@@ -1123,6 +1134,8 @@ int main(int argc, char **argv) {
       config.mic_socket = argv[++i];
     } else if (!strcmp(argv[i], "--reference-socket") && i + 1 < argc) {
       config.reference_socket = argv[++i];
+    } else if (!strcmp(argv[i], "--no-aec")) {
+      config.aec_enabled = 0;
     } else if (!strcmp(argv[i], "--model-dir") && i + 1 < argc) {
       config.model_directory = argv[++i];
     } else if (!strcmp(argv[i], "--wake-threads") && i + 1 < argc) {
@@ -1189,7 +1202,7 @@ int main(int argc, char **argv) {
       fprintf(stderr,
               "Usage: %s [--foreground] [--socket PATH] "
               "[--mic-socket PATH] "
-              "[--reference-socket PATH] "
+              "[--reference-socket PATH] [--no-aec] "
               "[--model-dir PATH] [--wake-threads 1..4] "
               "[--vad-floor-rms 1..16384] "
               "[--wake-sensitivity 0..100] "

@@ -59,7 +59,7 @@ run() {
     PATH="$T/bin:$PATH" PAYLOAD="$T/payload" RUNTIME_ROOT="$T/root" \
     PIDFILE="$T/waked.pid" LOGFILE="$T/waked.log" SOCKET="$T/wake.sock" \
     MIC_SOCKET="$T/mic.sock" REFERENCE_SOCKET="$T/ref.sock" \
-    VAD_FLOOR_FILE="$T/none" AEC_FILE="$T/none" DUMP_FILE="$T/none" \
+    VAD_FLOOR_FILE="$T/none" AEC_FILE="${AEC_FILE:-$T/none}" DUMP_FILE="$T/none" \
     WAKE_MODEL_FILE="$T/wake-model" WAKE_MODEL_BASE="$T/models" \
     WAKE_SECOND_FILE="$T/wake-second" \
     WAKE_MODEL_SETTLE_SECONDS=1 timeout 20 sh "$INIT" "$1" 2>>"$T/stderr"
@@ -174,3 +174,42 @@ echo linked >"$T/wake-second"
 expect_second "a second word with a symlinked model is ignored" ""
 echo missing >"$T/wake-second"
 expect_second "a second word with no folder is ignored" ""
+
+# expect_aec <case> <on|off>: the start's argv either passes the reference
+# socket (AEC on) or --no-aec, and never both.
+expect_aec() {
+    name=$1; state=$2
+    : >"$T/args"
+    run start
+    wait_args 1
+    line=$(tail -n 1 "$T/args")
+    case "$state" in
+        on)
+            case "$line" in
+                *"--reference-socket $T/ref.sock "*) ;;
+                *) echo "FAIL $name: $line" >&2; cat "$T/stderr" >&2; exit 1 ;;
+            esac
+            case "$line" in
+                *--no-aec*) echo "FAIL $name: $line" >&2; exit 1 ;;
+            esac
+            ;;
+        off)
+            case "$line" in
+                *--no-aec*) ;;
+                *) echo "FAIL $name: $line" >&2; cat "$T/stderr" >&2; exit 1 ;;
+            esac
+            case "$line" in
+                *--reference-socket*) echo "FAIL $name: $line" >&2; exit 1 ;;
+            esac
+            ;;
+    esac
+    run stop
+    echo "waked init: $name"
+}
+
+rm -f "$T/wake-model" "$T/wake-second"
+expect_aec "no AEC switch file leaves echo cancellation on" on
+printf '1\n' >"$T/aec"
+AEC_FILE="$T/aec" expect_aec "AEC switch 1 leaves echo cancellation on" on
+printf '0\n' >"$T/aec"
+AEC_FILE="$T/aec" expect_aec "AEC switch 0 turns echo cancellation off" off

@@ -224,7 +224,7 @@ build_args() {
     if [ -n "$ARG_OVERRIDE" ]; then
         ARGS="$ARG_OVERRIDE --model-dir $MODEL_DIR"
     else
-        ARGS="--foreground --socket $SOCKET --mic-socket $MIC_SOCKET $AEC_REFERENCE_ARG --model-dir $MODEL_DIR --wake-threads 1 --vad-floor-rms $VAD_FLOOR_RMS $DUMP_ARG $SECOND_ARG"
+        ARGS="--foreground --socket $SOCKET --mic-socket $MIC_SOCKET $AEC_ARG --model-dir $MODEL_DIR --wake-threads 1 --vad-floor-rms $VAD_FLOOR_RMS $DUMP_ARG $SECOND_ARG"
     fi
 }
 
@@ -271,9 +271,12 @@ start_service() {
     fi
     # Same fail-safe as the VAD floor: a bad value must not cost the device
     # its wake word, so anything other than a literal 0 leaves AEC enabled.
-    AEC_REFERENCE_ARG="--reference-socket $REFERENCE_SOCKET"
+    # Off passes --no-aec: leaving the flag out would fall back to waked's
+    # compiled reference socket and keep cancellation running. The ramdisk
+    # and the wake payload ship in the same image, so the daemon knows it.
+    AEC_ARG="--reference-socket $REFERENCE_SOCKET"
     if [ -r "$AEC_FILE" ] && [ "$(sed -n '1p' "$AEC_FILE")" = "0" ]; then
-        AEC_REFERENCE_ARG=""
+        AEC_ARG="--no-aec"
         echo "libreecho-waked: echo cancellation disabled by $AEC_FILE" >&2
     fi
     # Same fail-safe shape: only a plain positive integer turns dumping on.
