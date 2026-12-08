@@ -385,6 +385,68 @@ int main(void)
         voice_pipeline_restart_timed_out = 0;
     }
 
+    /*
+     * The wake-restart marker asks the API's single waked restart owner to run
+     * waked's init "restart" action once; the tick then unlinks it. This stays
+     * independent of the voice pipeline state.
+     */
+    {
+        char config_dir[128], config_path[256], script_path[320];
+        char record[320], marker[320], body[400], line[64];
+        char previous[512];
+        const char *saved = getenv("LE_WAKED_INIT");
+        int had = saved && saved[0];
+        struct timespec delay = {0, 20000000L};
+        long long until;
+        struct api_context c;
+        FILE *file;
+
+        if (had)
+            snprintf(previous, sizeof(previous), "%s", saved);
+        snprintf(config_dir, sizeof(config_dir),
+                 "build/libreecho-wake-restart-%ld", (long)getpid());
+        snprintf(config_path, sizeof(config_path), "%s/config.json", config_dir);
+        snprintf(script_path, sizeof(script_path), "%s/waked.init", config_dir);
+        snprintf(record, sizeof(record), "%s/record", config_dir);
+        snprintf(marker, sizeof(marker), "%s/wake-restart-request", config_dir);
+        assert(mkdir(config_dir, 0700) == 0);
+        snprintf(body, sizeof(body), "echo \"$1\" > %s", record);
+        write_init_body(script_path, body);
+        file = fopen(marker, "w");
+        assert(file != NULL);
+        assert(fclose(file) == 0);
+        assert(setenv("LE_WAKED_INIT", script_path, 1) == 0);
+
+        memset(&c, 0, sizeof(c));
+        snprintf(c.config_path, sizeof(c.config_path), "%s", config_path);
+        wake_restart_advance(&c);
+        until = le_service_monotonic_ms() + 5000;
+        while (c.wake_restart_pid > 0 &&
+               le_service_monotonic_ms() < until) {
+            (void)wake_restart_advance(&c);
+            if (c.wake_restart_pid > 0)
+                nanosleep(&delay, NULL);
+        }
+        assert(c.wake_restart_pid <= 0);
+
+        file = fopen(record, "r");
+        assert(file != NULL);
+        assert(fgets(line, sizeof(line), file) != NULL);
+        assert(fclose(file) == 0);
+        assert(strncmp(line, "restart", 7) == 0);
+        assert(access(marker, F_OK) != 0);
+
+        if (had)
+            assert(setenv("LE_WAKED_INIT", previous, 1) == 0);
+        else
+            assert(unsetenv("LE_WAKED_INIT") == 0);
+        unlink(record);
+        unlink(script_path);
+        unlink(marker);
+        unlink(config_path);
+        assert(rmdir(config_dir) == 0);
+    }
+
     /* Home Assistant is rejected before any local daemon is stopped. */
     unlink(LE_INIT_ESPHOMED);
     assert(apply_voice_pipeline_mode("home-assistant") == LE_NOT_SUPPORTED);

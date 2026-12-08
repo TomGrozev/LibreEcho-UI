@@ -147,6 +147,60 @@ static void wait_feeds(unsigned int target) {
   pthread_mutex_unlock(&engine_mutex);
 }
 
+static unsigned int engine_creates(void) {
+  unsigned int value;
+  pthread_mutex_lock(&engine_mutex);
+  value = creates;
+  pthread_mutex_unlock(&engine_mutex);
+  return value;
+}
+
+static unsigned int engine_destroys(void) {
+  unsigned int value;
+  pthread_mutex_lock(&engine_mutex);
+  value = destroys;
+  pthread_mutex_unlock(&engine_mutex);
+  return value;
+}
+
+/* Poll the public health seam instead of sleeping through fixed backoff. */
+static void wait_health(struct le_wake_worker *worker, int expected,
+                        unsigned int timeout_ms, const char *message) {
+  struct timespec start, now;
+  int age;
+
+  require(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "clock failed");
+  while (le_wake_worker_health(worker, &age) != expected) {
+    struct timespec delay = {0, 1000000};
+
+    require(clock_gettime(CLOCK_MONOTONIC, &now) == 0, "clock failed");
+    if ((now.tv_sec - start.tv_sec) * 1000 +
+            (now.tv_nsec - start.tv_nsec) / 1000000 >=
+        (long)timeout_ms)
+      break;
+    (void)nanosleep(&delay, NULL);
+  }
+  require(le_wake_worker_health(worker, &age) == expected, message);
+}
+
+static void wait_creates(unsigned int target, unsigned int timeout_ms,
+                         const char *message) {
+  struct timespec start, now;
+
+  require(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "clock failed");
+  while (engine_creates() < target) {
+    struct timespec delay = {0, 1000000};
+
+    require(clock_gettime(CLOCK_MONOTONIC, &now) == 0, "clock failed");
+    if ((now.tv_sec - start.tv_sec) * 1000 +
+            (now.tv_nsec - start.tv_nsec) / 1000000 >=
+        (long)timeout_ms)
+      break;
+    (void)nanosleep(&delay, NULL);
+  }
+  require(engine_creates() >= target, message);
+}
+
 static void feed(struct le_wake_worker *worker, int score, size_t count,
                  uint64_t sample) {
   int16_t block[BLOCK];
@@ -357,25 +411,45 @@ static void failed_reload(struct le_wake_worker *worker,
 static void inference_recovery(struct le_wake_worker *worker,
                                struct waked_ipc *ipc) {
   int age;
-  struct timespec delay = {0, 1000000};
-  unsigned int tries;
+  unsigned int before;
+
+  /* A failed feed recovers on its own; no set_word command is sent. */
   fail_feed = 1;
   feed(worker, 900, BLOCK, BLOCK);
   wait_feeds(1);
-  for (tries = 0; tries < 100 && le_wake_worker_health(worker, &age); ++tries)
-    (void)nanosleep(&delay, NULL);
+  wait_health(worker, 0, 2000, "inference failure not reported");
   require(!le_wake_worker_health(worker, &age),
           "inference failure not reported");
-  fail_load = 1;
-  command(ipc, worker, "set_word", "{\"word\":\"Alexa\"}", 0,
-          "failed recovery reported success");
-  require(!le_wake_worker_health(worker, &age) && destroys == 0,
-          "failed recovery falsified health or destroyed retained engine");
-  command(ipc, worker, "set_word", "{\"word\":\"Alexa\"}", 1,
-          "failed worker could not reload");
+  wait_health(worker, 1, 4000,
+              "automatic recovery did not restore worker health");
   require(le_wake_worker_health(worker, &age) && age == -1,
-          "successful recovery did not restore worker health");
+          "automatic recovery did not reset inference age");
+  require(engine_creates() == 2 && engine_destroys() == 1 &&
+              !engines[0].live,
+          "automatic recovery did not replace and retire the engine");
   sequence(worker, ipc, 900, 10000, 1);
+
+  /* A first automatic reload fails: health stays false and the retained
+   * engine stays live. The doubled backoff retry then succeeds. */
+  before = total_feeds;
+  fail_feed = 1;
+  fail_load = 1;
+  feed(worker, 900, BLOCK, 20000);
+  wait_feeds(before + 1);
+  wait_health(worker, 0, 2000, "second inference failure not reported");
+  wait_creates(3, 4000, "first automatic reload was not attempted");
+  require(!le_wake_worker_health(worker, &age),
+          "failed automatic reload falsified health");
+  require(engine_destroys() == 1 && engines[1].live,
+          "failed automatic reload discarded the retained engine");
+  wait_creates(4, 6000, "automatic retry was not attempted");
+  wait_health(worker, 1, 2000,
+              "automatic retry did not restore worker health");
+  require(le_wake_worker_health(worker, &age) && age == -1,
+          "automatic retry did not reset inference age");
+  require(engine_destroys() == 2 && !engines[1].live && engines[3].live,
+          "automatic retry did not replace and retire the engine");
+  sequence(worker, ipc, 900, 30000, 1);
 }
 
 static void queued_reload(struct le_wake_worker *worker,
