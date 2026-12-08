@@ -37,11 +37,13 @@ mkdir -p /tmp/speex/lib /tmp/speex/include
 ln -sf /usr/lib/$ARCHLIB/libspeexdsp.a /tmp/speex/lib/libspeexdsp.a
 ln -sf /usr/include/speex /tmp/speex/include/speex
 
-make -s BUILD=$B SPEEX_PREFIX=/tmp/speex $B/libreecho-micd
+make -s BUILD=$B SPEEX_PREFIX=/tmp/speex $B/libreecho-micd \
+  $B/libreecho-waked $B/libreecho-sttd $B/libreecho-agentd $B/mock-llm-curl
 
 # Harness-only helpers: the fake codec tools micd execs.
 gcc -O2 -Wall -Wextra -Wpedantic -std=c99 -Isrc -Isrc/adapter /harness/src/fake-tinycap.c src/adapter/mic_array_render.c -lm -o $B/fake-tinycap
 gcc -O2 -Wall -Wextra -Wpedantic -std=c99 /harness/src/fake-tinymix.c -o $B/fake-tinymix
 echo "-- built:"
-ls -1 $B/libreecho-micd $B/fake-tinycap $B/fake-tinymix
+ls -1 $B/libreecho-micd $B/libreecho-waked $B/libreecho-sttd \
+  $B/libreecho-agentd $B/mock-llm-curl $B/fake-tinycap $B/fake-tinymix
 '

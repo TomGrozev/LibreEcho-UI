@@ -3556,6 +3556,45 @@ static void voice_clips_clear_route(struct api_response*r){
     ok(r, data);
 }
 
+/* GET /api/v1/assistant/history accepts ?offset=N.  1 when the path names the
+ * collection, 0 otherwise; *query points past the '?' or is NULL. */
+static int assistant_history_path(const char*path,const char**query)
+{
+ static const char base[]="/api/v1/assistant/history";
+ size_t length=sizeof(base)-1U;
+ *query=NULL;
+ if(strncmp(path,base,length))return 0;
+ if(path[length]==0)return 1;
+ if(path[length]!='?')return 0;
+ *query=path+length+1U;
+ return 1;
+}
+static const char *query_param(const char*query,const char*name)
+{
+ size_t length=strlen(name);
+ const char*p=query;
+ while(p&&*p){
+  if(!strncmp(p,name,length)&&p[length]=='=')return p+length+1U;
+  p=strchr(p,'&');
+  if(p)p++;
+ }
+ return NULL;
+}
+/* 1 when offset is present and valid, 0 when absent, -1 when malformed. */
+static int assistant_history_offset(const char*query,unsigned*offset)
+{
+ const char*value=query?query_param(query,"offset"):NULL;
+ char*end;
+ unsigned long parsed;
+ *offset=0;
+ if(!value)return 0;
+ if(*value<'0'||*value>'9')return -1;
+ errno=0;
+ parsed=strtoul(value,&end,10);
+ if(errno||end==value||(*end&&*end!='&')||parsed>UINT_MAX)return -1;
+ *offset=(unsigned)parsed;
+ return 1;
+}
 void api_handle(struct api_context*c,const struct api_request*q,struct api_response*r){const char*p=q->path;int rc=LE_OK,v;if(!security(c,q,r))return;if(!strcmp(p,"/api/v1/setup/vendor-import-force-next-boot")){if(changing(q->method)&&q->body_len&&!body_ok(q,r))return;setup_force_next_boot(c,q,r);return;}if((!strcmp(p,"/api/v1/buttons")&&strcmp(q->method,"GET")&&strcmp(q->method,"PUT"))||(!strcmp(p,"/api/v1/privacy")&&strcmp(q->method,"GET")&&strcmp(q->method,"PUT"))||(!strcmp(p,"/api/v1/integrations")&&strcmp(q->method,"GET"))||(!strcmp(p,"/api/v1/spotify")&&strcmp(q->method,"GET"))||(!strcmp(p,"/api/v1/light")&&strcmp(q->method,"GET"))||(!strncmp(p,"/api/v1/integrations/",21)&&strncmp(p,"/api/v1/integrations/radio",26)&&strcmp(q->method,"PUT"))||(!strcmp(p,"/api/v1/integrations/radio/play")&&strcmp(q->method,"POST"))||(!strcmp(p,"/api/v1/integrations/radio/stop")&&strcmp(q->method,"POST"))||(!strcmp(p,"/api/v1/integrations/radio")&&strcmp(q->method,"GET")&&strcmp(q->method,"PUT"))||(!strcmp(p,"/api/v1/storage/usb/play")&&strcmp(q->method,"POST"))||(!strncmp(p,"/api/v1/storage/usb",19)&&(p[19]==0||p[19]=='?')&&strcmp(q->method,"GET"))||(!strcmp(p,"/api/v1/audio/sample")&&strcmp(q->method,"POST"))||(!strcmp(p,"/api/v1/audio/noise")&&strcmp(q->method,"POST")&&strcmp(q->method,"DELETE"))){method_not_allowed(r);return;}if((!strcmp(p,"/api/v1/alarms")&&strcmp(q->method,"GET")&&strcmp(q->method,"POST"))||(!strncmp(p,"/api/v1/alarms/",15)&&strcmp(p,"/api/v1/alarms/snooze")&&strcmp(p,"/api/v1/alarms/sunrise")&&strcmp(q->method,"DELETE"))||(!strcmp(p,"/api/v1/alarms/snooze")&&strcmp(q->method,"POST"))||(!strcmp(p,"/api/v1/alarms/sunrise")&&strcmp(q->method,"GET")&&strcmp(q->method,"PUT"))){method_not_allowed(r);return;}if((!strcmp(p,"/api/v1/timers")&&(strcmp(q->method,"GET")&&strcmp(q->method,"POST")))||(!strcmp(p,"/api/v1/timers/dismiss")&&strcmp(q->method,"POST"))||(!strncmp(p,"/api/v1/timers/",15)&&strcmp(p,"/api/v1/timers/dismiss")&&strcmp(q->method,"DELETE"))){method_not_allowed(r);return;}if(changing(q->method)&&q->body_len&&!peer_command_path(q)&&!body_ok(q,r))return;if(!strcmp(p,"/api/v1/auth/bootstrap")&&!strcmp(q->method,"POST")){auth_bootstrap_json(c,q,r);return;}if(!strcmp(p,"/api/v1/auth/login")&&!strcmp(q->method,"POST")){auth_login_json(c,q,r);return;}if(!strcmp(p,"/api/v1/auth/users")&& !strcmp(q->method,"GET")){auth_users_json(c,r);return;}if(!strcmp(p,"/api/v1/auth/users")&& !strcmp(q->method,"POST")){auth_add_user_json(c,q,r);return;}if(!strncmp(p,"/api/v1/auth/users/",strlen("/api/v1/auth/users/"))&& !strcmp(q->method,"DELETE")){auth_remove_user_json(c,q,r);return;}if((!strcmp(p,"/api/v1/auth/users")||!strncmp(p,"/api/v1/auth/users/",strlen("/api/v1/auth/users/")))&&strcmp(q->method,"GET")&&strcmp(q->method,"POST")&&strcmp(q->method,"DELETE")){method_not_allowed(r);return;}if(!strcmp(p,"/api/v1/auth")&&!strcmp(q->method,"GET")){auth_current_json(c,q,r);return;}if(!strcmp(p,"/api/v1/auth/logout")&&!strcmp(q->method,"POST")){if(!strncmp(q->authorization,"Bearer ",7)){le_auth_logout(&c->auth,q->authorization+7);if(persist_auth_sessions(c)&&(le_auth_save_persisted_sessions(&c->auth,c->sessions_path)!=0)){err(r,503,LE_IO,"The session could not be saved after logout");return;}}ok(r,"{\"logged_out\":true}");return;}
 #ifdef LE_RADIO_API
  if(!strncmp(p,"/api/v1/radio",13)&&(!p[13]||p[13]=='/')){le_api_target_radio_route(c,q,r);return;}
@@ -3569,10 +3608,14 @@ void api_handle(struct api_context*c,const struct api_request*q,struct api_respo
   if(!history_id_valid(id)){err(r,404,LE_INVALID,"Voice history entry was not found");return;}
   {char args[48],data[LE_ADAPTER_MSG_MAX];int entry_rc;snprintf(args,sizeof(args),"{\"id\":%s}",id);entry_rc=agent_command("voice_history_entry",args,data,sizeof(data));if(entry_rc==LE_INVALID){err(r,404,LE_INVALID,data[0]?data:"Voice history entry was not found");return;}if(entry_rc){err(r,entry_rc==LE_NOT_SUPPORTED?503:502,entry_rc,entry_rc==LE_NOT_SUPPORTED?"Voice assistant service is unavailable":"Voice assistant service request failed");return;}ok(r,data);}
   return;}
- if(!strcmp(p,"/api/v1/assistant/history")){
-  if(!strcmp(q->method,"GET")){agent_result(r,"voice_history",NULL);return;}
+ {const char*history_query=NULL;if(assistant_history_path(p,&history_query)){
+  if(!strcmp(q->method,"GET")){unsigned history_offset=0;int history_found;char history_args[48];
+   history_found=assistant_history_offset(history_query,&history_offset);
+   if(history_found<0){err(r,400,LE_INVALID,"offset must be a non-negative integer");return;}
+   if(history_found)snprintf(history_args,sizeof(history_args),"{\"offset\":%u}",history_offset);
+   agent_result(r,"voice_history",history_found?history_args:NULL);return;}
   if(!strcmp(q->method,"DELETE")){agent_result(r,"voice_history_clear",NULL);return;}
-  method_not_allowed(r);return;}
+  method_not_allowed(r);return;}}
  if(!strcmp(p,"/api/v1/assistant/latency")){if(!strcmp(q->method,"GET")){agent_result(r,"history",NULL);return;}method_not_allowed(r);return;}
  if(!strcmp(p,"/api/v1/assistant/auth/start")&&!strcmp(q->method,"POST")){agent_result(r,"auth_start",NULL);return;}
  if(!strcmp(p,"/api/v1/assistant/auth/poll")&&!strcmp(q->method,"POST")){agent_result(r,"auth_poll",NULL);return;}
