@@ -542,9 +542,11 @@ sh tests/test_agentd_startup_readiness_contract.sh
 sh tests/test_agentd_init_lifecycle_lock.sh
 NO_SETSID=1 sh tests/test_agentd_init_lifecycle_lock.sh
 sh tests/test_agentd_timers.sh
-# Wake clips are kept under a suite-private directory, never /data.
+# Wake clips and kept turn audio are suite-private, never /data or /run on the host.
 LIBREECHO_VOICE_CLIP_DIR="$SUITE_TMP/voice-clips"
 export LIBREECHO_VOICE_CLIP_DIR
+LIBREECHO_VOICE_LOG_AUDIO_DIR="$SUITE_TMP/voice-log-audio"
+export LIBREECHO_VOICE_LOG_AUDIO_DIR
 ./build/libreecho-web --backend mock --config "$CFG" --mock-config ./config/mock-state.json --web-root ./web --listen "127.0.0.1:$PORT" --seed 42 --dev-controls >./build/test-server.log 2>&1 &
 pid=$!
 i=0

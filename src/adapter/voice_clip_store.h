@@ -74,6 +74,24 @@ int le_voice_clip_id_valid(const char *id);
 int le_voice_clip_write(const char *directory, const char *kind,
                         const int16_t *samples, size_t count, long long now);
 
+/* Bounded store used by the voice log's turn audio. Same temp+fsync+rename
+ * write and the same canonical id shape, but the retention bounds are the
+ * caller's settings and only clips of `kind` are pruned.
+ * Anything above `max_samples` is rejected, never truncated. Returns 1 when
+ * stored, -1 on a bad argument or I/O error. */
+int le_voice_clip_write_bounded(const char *directory, const char *kind,
+                                const int16_t *samples, size_t count,
+                                long long now, unsigned max_samples,
+                                unsigned max_count, unsigned max_bytes);
+
+/* Write one clip under an id chosen by the caller (the voice log names turn
+ * clips after their record id). The id must pass le_voice_clip_id_valid. The
+ * same sample and retention bounds apply, and same-kind files are pruned. */
+int le_voice_clip_write_named(const char *directory, const char *id,
+                              const int16_t *samples, size_t count,
+                              unsigned max_samples, unsigned max_count,
+                              unsigned max_bytes);
+
 /* List up to `capacity` clips, oldest first. Returns the number written, or
  * -1 on error. A missing directory lists as empty. */
 int le_voice_clip_list(const char *directory, struct le_voice_clip_entry *entries,

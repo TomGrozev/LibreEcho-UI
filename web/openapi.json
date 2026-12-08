@@ -243,6 +243,50 @@
        "type": "integer",
        "minimum": 0
       }
+     },
+     {
+      "name": "path",
+      "in": "query",
+      "required": false,
+      "description": "Only turns from this path. An unknown value returns 400.",
+      "schema": {
+       "type": "string",
+       "enum": [
+        "local",
+        "home_assistant"
+       ]
+      }
+     },
+     {
+      "name": "status",
+      "in": "query",
+      "required": false,
+      "description": "Only turns with this status. An explicit status overrides the default hide of rejected and self_wake. An unknown value returns 400.",
+      "schema": {
+       "type": "string",
+       "enum": [
+        "completed",
+        "stt_failed",
+        "assistant_failed",
+        "tts_failed",
+        "cancelled",
+        "timed_out",
+        "rejected",
+        "self_wake"
+       ]
+      }
+     },
+     {
+      "name": "wakes",
+      "in": "query",
+      "required": false,
+      "description": "all includes rejected wakes and self-wakes, which are hidden by default. Any other value returns 400.",
+      "schema": {
+       "type": "string",
+       "enum": [
+        "all"
+       ]
+      }
      }
     ],
     "responses": {
@@ -287,7 +331,7 @@
      "Assistant"
     ],
     "summary": "Read one full voice-turn record (voice_history_entry)",
-    "description": "Returns the bounded full transcript and response for one record id from GET /assistant/history. The record is the page turn object with transcript and response in place of transcript_preview and response_preview. The id must be a positive decimal integer; a non-numeric id or an unknown id is 404. Text is bounded and codepoint-safe and the serialized error reason is always a fixed status reason, never provider text.",
+    "description": "Returns the bounded full transcript and response for one record id from GET /assistant/history. The record is the page turn object with transcript and response in place of transcript_preview and response_preview, plus audio: true when a kept WAV exists for the id. The id must be a positive decimal integer; a non-numeric id or an unknown id is 404. Text is bounded and codepoint-safe and the serialized error reason is always a fixed status reason, never provider text.",
     "parameters": [
      {
       "name": "id",
@@ -359,6 +403,51 @@
      "503": {
       "$ref": "#/components/responses/Error"
      }
+    }
+   }
+  },
+  "/assistant/history/{id}/audio": {
+   "get": {
+    "tags": ["Assistant"],
+    "summary": "Stream one turn's kept WAV",
+    "description": "Returns the kept turn audio as audio/wav (16 kHz, mono, 16-bit), with Content-Length, an inline Content-Disposition filename turn-<10 digits>-0000.wav and Cache-Control: no-store. Session-authorized like the other assistant reads. Only the newest 10 turns keep audio, and only when Keep audio was on. A non-numeric, traversal-shaped or unknown id returns the JSON error envelope with 404.",
+    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1, "maximum": 9999999999}}],
+    "responses": {
+     "200": {"description": "Kept turn WAV", "content": {"audio/wav": {"schema": {"type": "string", "format": "binary"}}}},
+     "404": {"$ref": "#/components/responses/Error"},
+     "405": {"$ref": "#/components/responses/Error"},
+     "503": {"$ref": "#/components/responses/Error"}
+    }
+   }
+  },
+  "/assistant/voice-log": {
+   "get": {
+    "tags": ["Assistant"],
+    "summary": "Read the Keep audio setting and turn-audio store (voice_log_settings)",
+    "description": "Returns keep_audio, audio_count, audio_bytes, max_count (10), max_bytes (8388608), max_samples (480000) and sample_rate (16000). Kept audio is RAM-only, starts 1.5 s before the wake and stops at 30 s.",
+    "responses": {
+     "200": {"$ref": "#/components/responses/Success"},
+     "405": {"$ref": "#/components/responses/Error"},
+     "502": {"$ref": "#/components/responses/Error"},
+     "503": {"$ref": "#/components/responses/Error"}
+    }
+   },
+   "put": {
+    "tags": ["Assistant"],
+    "summary": "Turn Keep audio on or off (voice_log_settings)",
+    "description": "Accepts exactly one top-level boolean, keep_audio. Any other key, a non-boolean value or a non-object body returns 400. Requires CSRF. The response is the settings/stats snapshot.",
+    "parameters": [{"$ref": "#/components/parameters/Csrf"}],
+    "requestBody": {
+     "required": true,
+     "content": {"application/json": {"schema": {"type": "object", "required": ["keep_audio"], "additionalProperties": false, "properties": {"keep_audio": {"type": "boolean"}}}}}
+    },
+    "responses": {
+     "200": {"$ref": "#/components/responses/Success"},
+     "400": {"$ref": "#/components/responses/Error"},
+     "403": {"$ref": "#/components/responses/Error"},
+     "405": {"$ref": "#/components/responses/Error"},
+     "502": {"$ref": "#/components/responses/Error"},
+     "503": {"$ref": "#/components/responses/Error"}
     }
    }
   },

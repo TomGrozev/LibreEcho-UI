@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Browser behaviour worth running rather than grepping.
 
-The Simulation page's radio barge-in pair, and the System update card's
-loaded-image-size row.
+The Simulation page's radio barge-in pair, the System update card's
+loaded-image-size row, and the Voice log page.
 
 Two layers. The source assertions below always run and pin the properties that
-make the pair a pair rather than two unrelated phrases. The behavioural harness
-next to this file drives the real page code against a fake device and needs
-node; CI installs it, so a missing node here is a local gap, and it is reported
-loudly rather than passing quietly.
+make the pair a pair rather than two unrelated phrases, and pin the Voice log
+page's wiring. The behavioural harness next to this file drives the real page
+code against a fake device and needs node; CI installs it, so a missing node
+here is a local gap, and it is reported loudly rather than passing quietly.
 """
 import pathlib
 import shutil
@@ -54,6 +54,33 @@ guard = linux_backend[linux_backend.index('json_get_bool(response, "visualizer_e
 assert "&o->visualizer_enabled) <= 0)" in guard[:120], (
     "visualizer_enabled must default on via <= 0, not < 0")
 assert "o->visualizer_enabled = 1;" in guard[:200]
+
+# The Voice log page replaces the Simulation panel: the menu entry sits right
+# after Wake Word, and the old panel and its binder are gone.
+assert "['Wake Word','mic'],['Voice log','log'],['Simulation','mic']" in source
+assert "'Voice log':'What the device heard and did'" in source
+assert "voiceHistoryPanel(" not in source.replace("function voiceHistoryPanel", "")
+assert "bindVoiceHistory(" not in source.replace("function bindVoiceHistory", "")
+
+# The page fetches detail only when a row is opened, refreshes on its own
+# timer, and never opens a row from that refresh.
+assert "async function voiceLogPage(" in source
+assert "VOICE_LOG_REFRESH_MS=5000" in source
+assert "voiceLogOpen.set(id" in source
+for attribute in ("voice-log-path", "voice-log-status", "voice-log-wakes"):
+    assert attribute in source
+assert "wakes=all" in source
+assert "voice-keep-audio" not in source
+
+# Privacy owns the Keep audio switch, reads its state through the same route
+# and links to the Voice log.
+privacy = pathlib.Path("web/js/privacy-ui.js").read_text(encoding="utf-8")
+assert "api('/assistant/voice-log')" in privacy
+assert "privacy-keep-audio" in privacy
+assert "Audio is kept in RAM only and is lost on reboot or Clear." in privacy
+assert "bindVoiceLogPrivacy(voiceLog)" in privacy
+assert "privacy-voice-log-link" in privacy
+assert "showPage('Voice log')" in privacy
 
 print("web ui source contract: ok")
 

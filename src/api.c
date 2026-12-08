@@ -9,6 +9,7 @@
 #include "adapter/audio_profile.h"
 #include "adapter/timer_schedule.h"
 #include "adapter/voice_clip_store.h"
+#include "adapter/voice_turn_audio.h"
 #include "adapter/wyoming_client.h"
 #ifdef LE_RADIO_API
 #include "api_target.h"
@@ -3595,6 +3596,73 @@ static int assistant_history_offset(const char*query,unsigned*offset)
  *offset=(unsigned)parsed;
  return 1;
 }
+/* Exact query value span: 1 when present (length may be 0), 0 when absent. */
+static int query_param_value(const char*query,const char*name,const char**value,size_t*length)
+{
+ size_t name_length=strlen(name);
+ const char*p=query;
+ *value=NULL;*length=0;
+ while(p&&*p){
+  if(!strncmp(p,name,name_length)&&p[name_length]=='='){*value=p+name_length+1U;*length=strcspn(*value,"&");return 1;}
+  p=strchr(p,'&');
+  if(p)p++;
+ }
+ return 0;
+}
+static int history_value_allowed(const char*value,size_t length,const char*const*allowed,size_t count)
+{
+ size_t i;
+ for(i=0;i<count;i++)if(length==strlen(allowed[i])&&!memcmp(value,allowed[i],length))return 1;
+ return 0;
+}
+static int history_args_append(char*out,size_t size,size_t*used,int*first,const char*fmt,...)
+{
+ va_list ap;
+ int written;
+ if(!*first){if(*used+1U>=size)return -1;out[(*used)++]=',';}
+ va_start(ap,fmt);
+ written=vsnprintf(out+*used,size-*used,fmt,ap);
+ va_end(ap);
+ if(written<0||(size_t)written>=size-*used)return -1;
+ *used+=(size_t)written;
+ *first=0;
+ return 0;
+}
+/* Build the voice_history args from the strictly validated filters. Returns 0
+ * on success, or 1 offset, 2 path, 3 status, 4 wakes when a value is invalid. */
+static int assistant_history_args(const char*query,char*out,size_t size)
+{
+ static const char*const paths[]={"local","home_assistant"};
+ static const char*const statuses[]={"completed","stt_failed","assistant_failed","tts_failed",
+  "cancelled","timed_out","rejected","self_wake"};
+ static const char*const wakes[]={"all"};
+ const char*value;
+ size_t length,used=1;
+ unsigned offset=0;
+ int first=1,found;
+ if(size<3U)return 4;
+ out[0]='{';
+ found=assistant_history_offset(query,&offset);
+ if(found<0)return 1;
+ if(found&&history_args_append(out,size,&used,&first,"\"offset\":%u",offset))return 1;
+ if(query_param_value(query,"path",&value,&length)){
+  if(!history_value_allowed(value,length,paths,sizeof(paths)/sizeof(paths[0])))return 2;
+  if(history_args_append(out,size,&used,&first,"\"path\":\"%.*s\"",(int)length,value))return 2;
+ }
+ if(query_param_value(query,"status",&value,&length)){
+  if(!history_value_allowed(value,length,statuses,sizeof(statuses)/sizeof(statuses[0])))return 3;
+  if(history_args_append(out,size,&used,&first,"\"status\":\"%.*s\"",(int)length,value))return 3;
+ }
+ if(query_param_value(query,"wakes",&value,&length)){
+  if(!history_value_allowed(value,length,wakes,sizeof(wakes)/sizeof(wakes[0])))return 4;
+  if(history_args_append(out,size,&used,&first,"\"wakes\":\"%.*s\"",(int)length,value))return 4;
+ }
+ if(first){if(size<3U)return 4;strcpy(out,"{}");return 0;}
+ if(used+2U>size)return 4;
+ out[used++]='}';
+ out[used]='\0';
+ return 0;
+}
 void api_handle(struct api_context*c,const struct api_request*q,struct api_response*r){const char*p=q->path;int rc=LE_OK,v;if(!security(c,q,r))return;if(!strcmp(p,"/api/v1/setup/vendor-import-force-next-boot")){if(changing(q->method)&&q->body_len&&!body_ok(q,r))return;setup_force_next_boot(c,q,r);return;}if((!strcmp(p,"/api/v1/buttons")&&strcmp(q->method,"GET")&&strcmp(q->method,"PUT"))||(!strcmp(p,"/api/v1/privacy")&&strcmp(q->method,"GET")&&strcmp(q->method,"PUT"))||(!strcmp(p,"/api/v1/integrations")&&strcmp(q->method,"GET"))||(!strcmp(p,"/api/v1/spotify")&&strcmp(q->method,"GET"))||(!strcmp(p,"/api/v1/light")&&strcmp(q->method,"GET"))||(!strncmp(p,"/api/v1/integrations/",21)&&strncmp(p,"/api/v1/integrations/radio",26)&&strcmp(q->method,"PUT"))||(!strcmp(p,"/api/v1/integrations/radio/play")&&strcmp(q->method,"POST"))||(!strcmp(p,"/api/v1/integrations/radio/stop")&&strcmp(q->method,"POST"))||(!strcmp(p,"/api/v1/integrations/radio")&&strcmp(q->method,"GET")&&strcmp(q->method,"PUT"))||(!strcmp(p,"/api/v1/storage/usb/play")&&strcmp(q->method,"POST"))||(!strncmp(p,"/api/v1/storage/usb",19)&&(p[19]==0||p[19]=='?')&&strcmp(q->method,"GET"))||(!strcmp(p,"/api/v1/audio/sample")&&strcmp(q->method,"POST"))||(!strcmp(p,"/api/v1/audio/noise")&&strcmp(q->method,"POST")&&strcmp(q->method,"DELETE"))){method_not_allowed(r);return;}if((!strcmp(p,"/api/v1/alarms")&&strcmp(q->method,"GET")&&strcmp(q->method,"POST"))||(!strncmp(p,"/api/v1/alarms/",15)&&strcmp(p,"/api/v1/alarms/snooze")&&strcmp(p,"/api/v1/alarms/sunrise")&&strcmp(q->method,"DELETE"))||(!strcmp(p,"/api/v1/alarms/snooze")&&strcmp(q->method,"POST"))||(!strcmp(p,"/api/v1/alarms/sunrise")&&strcmp(q->method,"GET")&&strcmp(q->method,"PUT"))){method_not_allowed(r);return;}if((!strcmp(p,"/api/v1/timers")&&(strcmp(q->method,"GET")&&strcmp(q->method,"POST")))||(!strcmp(p,"/api/v1/timers/dismiss")&&strcmp(q->method,"POST"))||(!strncmp(p,"/api/v1/timers/",15)&&strcmp(p,"/api/v1/timers/dismiss")&&strcmp(q->method,"DELETE"))){method_not_allowed(r);return;}if(changing(q->method)&&q->body_len&&!peer_command_path(q)&&!body_ok(q,r))return;if(!strcmp(p,"/api/v1/auth/bootstrap")&&!strcmp(q->method,"POST")){auth_bootstrap_json(c,q,r);return;}if(!strcmp(p,"/api/v1/auth/login")&&!strcmp(q->method,"POST")){auth_login_json(c,q,r);return;}if(!strcmp(p,"/api/v1/auth/users")&& !strcmp(q->method,"GET")){auth_users_json(c,r);return;}if(!strcmp(p,"/api/v1/auth/users")&& !strcmp(q->method,"POST")){auth_add_user_json(c,q,r);return;}if(!strncmp(p,"/api/v1/auth/users/",strlen("/api/v1/auth/users/"))&& !strcmp(q->method,"DELETE")){auth_remove_user_json(c,q,r);return;}if((!strcmp(p,"/api/v1/auth/users")||!strncmp(p,"/api/v1/auth/users/",strlen("/api/v1/auth/users/")))&&strcmp(q->method,"GET")&&strcmp(q->method,"POST")&&strcmp(q->method,"DELETE")){method_not_allowed(r);return;}if(!strcmp(p,"/api/v1/auth")&&!strcmp(q->method,"GET")){auth_current_json(c,q,r);return;}if(!strcmp(p,"/api/v1/auth/logout")&&!strcmp(q->method,"POST")){if(!strncmp(q->authorization,"Bearer ",7)){le_auth_logout(&c->auth,q->authorization+7);if(persist_auth_sessions(c)&&(le_auth_save_persisted_sessions(&c->auth,c->sessions_path)!=0)){err(r,503,LE_IO,"The session could not be saved after logout");return;}}ok(r,"{\"logged_out\":true}");return;}
 #ifdef LE_RADIO_API
  if(!strncmp(p,"/api/v1/radio",13)&&(!p[13]||p[13]=='/')){le_api_target_radio_route(c,q,r);return;}
@@ -3609,13 +3677,32 @@ void api_handle(struct api_context*c,const struct api_request*q,struct api_respo
   {char args[48],data[LE_ADAPTER_MSG_MAX];int entry_rc;snprintf(args,sizeof(args),"{\"id\":%s}",id);entry_rc=agent_command("voice_history_entry",args,data,sizeof(data));if(entry_rc==LE_INVALID){err(r,404,LE_INVALID,data[0]?data:"Voice history entry was not found");return;}if(entry_rc){err(r,entry_rc==LE_NOT_SUPPORTED?503:502,entry_rc,entry_rc==LE_NOT_SUPPORTED?"Voice assistant service is unavailable":"Voice assistant service request failed");return;}ok(r,data);}
   return;}
  {const char*history_query=NULL;if(assistant_history_path(p,&history_query)){
-  if(!strcmp(q->method,"GET")){unsigned history_offset=0;int history_found;char history_args[48];
-   history_found=assistant_history_offset(history_query,&history_offset);
-   if(history_found<0){err(r,400,LE_INVALID,"offset must be a non-negative integer");return;}
-   if(history_found)snprintf(history_args,sizeof(history_args),"{\"offset\":%u}",history_offset);
-   agent_result(r,"voice_history",history_found?history_args:NULL);return;}
+  if(!strcmp(q->method,"GET")){char history_args[128];int filter=assistant_history_args(history_query,history_args,sizeof(history_args));
+   if(filter==1){err(r,400,LE_INVALID,"offset must be a non-negative integer");return;}
+   if(filter==2){err(r,400,LE_INVALID,"path must be local or home_assistant");return;}
+   if(filter==3){err(r,400,LE_INVALID,"status is not a known voice-log status");return;}
+   if(filter==4){err(r,400,LE_INVALID,"wakes must be all");return;}
+   agent_result(r,"voice_history",history_args);return;}
   if(!strcmp(q->method,"DELETE")){agent_result(r,"voice_history_clear",NULL);return;}
   method_not_allowed(r);return;}}
+ if(!strcmp(p,"/api/v1/assistant/voice-log")){
+  if(!strcmp(q->method,"GET")){agent_result(r,"voice_log_settings",NULL);return;}
+  if(!strcmp(q->method,"PUT")){
+   struct json_member members[2];size_t count=0,i;int keep_audio=0,seen=0,settings_rc;
+   if(json_object_members(q->body,q->body_len,members,sizeof(members)/sizeof(members[0]),&count)<0){err(r,400,LE_INVALID,"Request body must be a JSON object with keep_audio");return;}
+   for(i=0;i<count;i++){
+    if(!member_is(&members[i],"keep_audio")||seen){err(r,400,LE_INVALID,"keep_audio is the only voice-log setting accepted");return;}
+    if(json_bool_span(members[i].value,members[i].value_len,&keep_audio)<0){err(r,400,LE_INVALID,"keep_audio must be true or false");return;}
+    seen=1;
+   }
+   if(!seen){err(r,400,LE_INVALID,"keep_audio must be true or false");return;}
+   {char data[LE_ADAPTER_MSG_MAX];settings_rc=agent_command("voice_log_settings",keep_audio?"{\"keep_audio\":true}":"{\"keep_audio\":false}",data,sizeof(data));
+    if(settings_rc){err(r,settings_rc==LE_INVALID?400:settings_rc==LE_NOT_SUPPORTED?503:502,settings_rc,settings_rc==LE_NOT_SUPPORTED?"Voice assistant service is unavailable":settings_rc==LE_INVALID?data:"Voice assistant service request failed");return;}
+    /* The write is applied; return the authoritative settings/stats snapshot. */
+    {char snapshot[LE_ADAPTER_MSG_MAX];int snapshot_rc=agent_command("voice_log_settings",NULL,snapshot,sizeof(snapshot));ok(r,snapshot_rc==LE_OK?snapshot:data);}}
+   return;}
+  method_not_allowed(r);return;
+ }
  if(!strcmp(p,"/api/v1/assistant/latency")){if(!strcmp(q->method,"GET")){agent_result(r,"history",NULL);return;}method_not_allowed(r);return;}
  if(!strcmp(p,"/api/v1/assistant/auth/start")&&!strcmp(q->method,"POST")){agent_result(r,"auth_start",NULL);return;}
  if(!strcmp(p,"/api/v1/assistant/auth/poll")&&!strcmp(q->method,"POST")){agent_result(r,"auth_poll",NULL);return;}
@@ -4519,3 +4606,30 @@ void api_tick(struct api_context*c){(void)voice_pipeline_restart_advance(1);wake
 int api_persist_configuration(struct api_context*c){(void)voice_pipeline_restart_advance(0);return persist_configuration(c);}
 int api_diagnostics_kernel_authorize(struct api_context*c,const struct api_request*q,struct api_response*r){if(strcmp(q->method,"GET")){method_not_allowed(r);return 0;}if(!security(c,q,r))return 0;return 1;}
 int api_baby_monitor_stream_authorize(struct api_context*c,const struct api_request*q,struct api_response*r,int*card,int*device,int*channels,int*bits,int*channel){const char*prefix="/api/v1/baby-monitor/stream?source=";const char*value;char source[32],pcm[64],extra;size_t n;unsigned parsed_card,parsed_device,parsed_channel=0;if(!c||!q||!r||!card||!device||!channels||!bits||!channel)return 0;if(!security(c,q,r))return 0;if(strcmp(q->method,"GET")){method_not_allowed(r);return 0;}if(strncmp(q->path,prefix,strlen(prefix))){err(r,404,LE_INVALID,"Baby-monitor stream was not found");return 0;}value=q->path+strlen(prefix);n=strcspn(value,"&");if(n==0||query_component_decode(source,sizeof(source),value,n)){err(r,400,LE_INVALID,"A valid microphone source is required");return 0;}if(sscanf(source,"%u:%u%c",&parsed_card,&parsed_device,&extra)!=2||parsed_card>31||parsed_device>31){err(r,400,LE_INVALID,"A valid microphone source is required");return 0;}if(n&&value[n]){const char*ch=strstr(value+n,"&channel=");if(ch&&sscanf(ch+9,"%u%c",&parsed_channel,&extra)!=1){err(r,400,LE_INVALID,"A valid microphone channel is required");return 0;}}if(!strcmp(le_backend_mode(c->backend),"mock")){err(r,501,LE_NOT_SUPPORTED,"Microphone streaming is unavailable in the mock backend");return 0;}{const struct le_audio_profile*profile=baby_audio_profile();if(parsed_card!=(unsigned)profile->capture_card||parsed_device!=(unsigned)profile->capture_device||parsed_channel>6){err(r,400,LE_INVALID,"The selected Echo microphone channel is invalid");return 0;}}snprintf(pcm,sizeof(pcm),"/dev/snd/pcmC%uD%uc",parsed_card,parsed_device);if(access(pcm,R_OK)){err(r,503,LE_NOT_SUPPORTED,"Selected microphone source is unavailable");return 0;}*card=(int)parsed_card;*device=(int)parsed_device;*channels=9;*bits=24;*channel=(int)parsed_channel;return 1;}
+int api_voice_audio_authorize(struct api_context*c,const struct api_request*q,struct api_response*r,unsigned long long*record_id,char*path,size_t capacity)
+{
+ static const char prefix[]="/api/v1/assistant/history/";
+ const char*id,*suffix;
+ size_t prefix_length=sizeof(prefix)-1U,id_length,i;
+ char*end;
+ unsigned long long parsed;
+ char resolved[512];
+ if(!c||!q||!r||!record_id||!path||!capacity)return 0;
+ if(!security(c,q,r))return 0;
+ if(strcmp(q->method,"GET")){method_not_allowed(r);return 0;}
+ if(strncmp(q->path,prefix,prefix_length)){err(r,404,LE_INVALID,"Voice turn audio was not found");return 0;}
+ id=q->path+prefix_length;
+ suffix=strchr(id,'/');
+ if(!suffix||suffix==id||strcmp(suffix,"/audio")){err(r,404,LE_INVALID,"Voice turn audio was not found");return 0;}
+ id_length=(size_t)(suffix-id);
+ if(id_length<1U||id_length>20U){err(r,404,LE_INVALID,"Voice turn audio was not found");return 0;}
+ for(i=0;i<id_length;i++)if(id[i]<'0'||id[i]>'9'){err(r,404,LE_INVALID,"Voice turn audio was not found");return 0;}
+ errno=0;
+ parsed=strtoull(id,&end,10);
+ if(errno||end!=suffix||parsed==0||parsed>LE_VOICE_TURN_AUDIO_RECORD_ID_MAX){err(r,404,LE_INVALID,"Voice turn audio was not found");return 0;}
+ if(le_voice_turn_audio_path(le_voice_turn_audio_directory(),(uint64_t)parsed,resolved,sizeof(resolved))!=0){err(r,404,LE_INVALID,"Voice turn audio was not found");return 0;}
+ if(strlen(resolved)+1U>capacity){err(r,503,LE_IO,"Voice turn audio path is too long");return 0;}
+ memcpy(path,resolved,strlen(resolved)+1U);
+ *record_id=parsed;
+ return 1;
+}

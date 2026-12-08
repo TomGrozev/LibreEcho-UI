@@ -11,6 +11,7 @@
 #include "mdns_client.h"
 #include "voice_ns.h"
 #include "voice_history.h"
+#include "voice_turn_audio.h"
 #include "adapter.h"
 #include "../config_store.h"
 #include "../json.h"
@@ -118,8 +119,12 @@
 #define TEXT_STATE_TYPE 27U
 #define TEXT_VALUE_MAX 1024U
 #define HISTORY_GENERATION_KIND 13
-/* Fire-and-forget voice log report job; its result is only logged. */
+/* Fire-and-forget voice log report job; its result carries the record id that
+ * names this turn's kept WAV, so its reply is parsed. */
 #define VOICE_LOG_REPORT_KIND 14
+/* Keep-audio setting polled from agentd with the other settings (#48).
+ * Distinct from LE_BLE_JOB_LEASE/POLL (15/16) and JOB_MIC_BEAMS (17). */
+#define VOICE_LOG_SETTINGS_KIND 18
 /* Wake models offered to Home Assistant: the stock model plus every valid
  * owner-staged folder. Revalidating the graphs is a few megabytes of reads, so
  * the list is refreshed at most once per TTL and after a selection change. */
@@ -156,11 +161,16 @@ struct state {
  /* HA light state for the LED ring (#395); the device's own indicators are never stored here. */
  int led_on,led_r,led_g,led_b,led_brightness,led_effect,led_dirty;
  /* Settings entities (#396): ledd global brightness and waked sensitivity, read back by status poll. */
- int led_master,led_master_known,sensitivity,sensitivity_known;uint64_t settings_poll;
+ int led_master,led_master_known,sensitivity,sensitivity_known;uint64_t settings_poll,voice_log_poll;
  int set_sent_known[4],set_sent_value[4],reply_sent_known,reply_sent;
  char name[32],friendly[64],mac[18];unsigned char psk[32];int provisioned,plaintext,ha_selected,ready,owner,turn,muted,local_mute_gate,privacy,volume,output_muted,restore_volume,radio_state,active_wake,reply_volume,voice_open,server_wake,server_turn;
  /* Voice log: one accumulated HA turn, reported once by turn_clear(). */
  int voice_log_open;struct voice_log_ha_turn voice_log_turn;
+ /* Keep audio (#48): agentd's opt-in setting, and the 30 s ring that holds
+  * this turn's samples until the report returns the record id that names the
+  * WAV. Nothing is captured while the setting is off. */
+ int keep_audio,turn_audio_on,turn_audio_ready,turn_audio_seq;
+ uint64_t turn_audio_next;struct le_voice_turn_audio turn_audio;
  /* The loaded wake model: the id Home Assistant lists/selects, its display
   * phrase, and the owned list of stock plus valid staged models. */
  char wake_model[LE_WAKE_MODEL_NAME_MAX],wake_phrase[64];
@@ -376,6 +386,35 @@ static void text_set(unsigned key,const char *value){char *slot=text_slot(key);i
 static void text_clear_all(void){text_set(TEXT_WAKE_KEY,"");text_set(TEXT_TRANSCRIPT_KEY,"");text_set(TEXT_REPLY_KEY,"");}
 /* agentd's voice_history_generation: every clear of the voice history bumps it (web clear or history_clear). */
 static void history_generation_seen(long long generation){if(S.history_known&&generation!=S.history_generation)text_clear_all();S.history_known=1;S.history_generation=generation;}
+/* Keep audio (#48), HA path only: the samples of one turn, from the 1.5 s
+ * pre-wake window to the end of the command, held in a fixed 30 s ring. The
+ * ring is frozen once the turn ends, because the WAV can only be named after
+ * agentd answers the report with the new record id. */
+static void turn_audio_discard(void){S.turn_audio_on=0;S.turn_audio_ready=0;le_voice_turn_audio_reset(&S.turn_audio);}
+static void turn_audio_begin(uint64_t sample){
+ uint64_t start,end,at;int16_t block[320];
+ turn_audio_discard();
+ if(!S.keep_audio)return;
+ le_voice_turn_audio_reserve(&S.turn_audio,LE_VOICE_TURN_AUDIO_MAX_SAMPLES);
+ S.turn_audio_on=1;
+ /* Seed the pre-wake window from the ring the device already keeps: the
+  * newest 1.5 s ending at the wake, or less before the ring has filled. */
+ start=sample>LE_VOICE_TURN_AUDIO_PREROLL_SAMPLES?sample-LE_VOICE_TURN_AUDIO_PREROLL_SAMPLES:0;
+ if(start<S.ring_first)start=S.ring_first;
+ end=sample<S.ring_end?sample:S.ring_end;
+ if(end<start)end=start;
+ for(at=start;at<end;){size_t n=0;
+  while(at+n<end&&n<NELEM(block)){block[n]=S.ring[(at+n)%RING_SAMPLES];n++;}
+  le_voice_turn_audio_append(&S.turn_audio,block,n);at+=n;}
+ /* Samples before this index are already in the ring snapshot, so the
+  * capture tick does not append the wake window twice. */
+ S.turn_audio_next=end;
+}
+static void turn_audio_frame(uint64_t at,const int16_t *samples){
+ if(!S.turn_audio_on||at+320U<=S.turn_audio_next)return;
+ le_voice_turn_audio_append(&S.turn_audio,samples,320);
+ if(at+320U>S.turn_audio_next)S.turn_audio_next=at+320U;
+}
 /* Open the accumulated turn.  Only a real HA turn (voice_start) does this;
  * announcements and failed starts leave voice_log_open clear.  Steps that do
  * not exist yet stay EMPTY so the report can send null. */
@@ -408,12 +447,14 @@ static void voice_log_step(char *out,size_t size,int32_t ms){if(ms==LE_VOICE_STE
  * pathological text; trim whole UTF-8 characters from the tail until the
  * report fits rather than dropping the turn's report altogether. */
 static size_t voice_log_trim_utf8(char *s){size_t n=strlen(s);if(!n)return 0;n--;while(n&&((unsigned char)s[n]&0xC0)==0x80)n--;return n;}
-static void voice_log_report(const char *result){
+/* Queue the report and return the token that names this turn's kept audio, or
+ * -1 when nothing was queued. */
+static int voice_log_report(const char *result){
  struct voice_log_ha_turn *t=&S.voice_log_turn;
- if(!S.voice_log_open)return;
+ if(!S.voice_log_open)return -1;
  /* A clear during the turn scrubbed the history; the record must not come
   * back.  A generation first learned during the turn is not a clear. */
- if(t->generation_known&&S.history_known&&(unsigned long long)S.history_generation!=t->generation)return;
+ if(t->generation_known&&S.history_known&&(unsigned long long)S.history_generation!=t->generation)return -1;
  /* Opened before the first generation was known: report the one known now so
   * a generation learned mid-turn does not look stale to agentd. */
  unsigned long long generation=t->generation_known?t->generation:(unsigned long long)S.history_generation;
@@ -445,9 +486,11 @@ static void voice_log_report(const char *result){
   if(n>=0&&(size_t)n<sizeof args)break;
   if(raw_r[0])raw_r[voice_log_trim_utf8(raw_r)]=0;
   else if(raw_t[0])raw_t[voice_log_trim_utf8(raw_t)]=0;
-  else{/* Even the metadata does not fit: dropping the report is safer than a torn line. */fprintf(stderr,"esphomed: voice log report too large\n");return;}
+  else{/* Even the metadata does not fit: dropping the report is safer than a torn line. */fprintf(stderr,"esphomed: voice log report too large\n");return -1;}
  }
- if(job(S.agent_path,"voice_log_report",args,VOICE_LOG_REPORT_KIND,0)<0)fprintf(stderr,"esphomed: voice log report could not be queued\n");
+ int token=++S.turn_audio_seq;
+ if(job(S.agent_path,"voice_log_report",args,VOICE_LOG_REPORT_KIND,token)<0){fprintf(stderr,"esphomed: voice log report could not be queued\n");return -1;}
+ return token;
 }
 /* Event types are fixed in each entity's list; the order here is the list order. */
 static const char *const voice_events[]={"wake_word","listening","thinking","replying","finished","stopped"};
@@ -509,7 +552,11 @@ static void duck_paths(void){const char *slash=strrchr(S.bus_path,'/');int dir=s
  if(!slash||dir>200)return;snprintf(S.duck_hold_path,sizeof S.duck_hold_path,"%.*s/duck.hold",dir,S.bus_path);snprintf(S.duck_volume_path,sizeof S.duck_volume_path,"%.*s/duck.volume",dir,S.bus_path);}
 static void turn_clear(const char *result,int notify){int active=S.turn||S.playing,server=S.server_turn;duck_release();if(notify)(void)announce_done(0);playback_stopped();
  /* Report the HA turn while its conversation id and step stamps are live. */
- if(S.voice_log_open)voice_log_report(result);
+ if(S.voice_log_open){int token=voice_log_report(result);
+  /* Only a stored record can name a WAV: a refused, stale or failed report
+   * keeps nothing, and a cancelled or failed turn is not kept either. */
+  if(token>0&&S.turn_audio_on&&!strcmp(result,"success")){S.turn_audio_on=0;S.turn_audio_ready=1;S.turn_audio_seq=token;}
+  else turn_audio_discard();}
  esp_playback_close(&S.playback);S.playing=S.turn=S.continue_turn=S.run_end=S.early_tts=S.announcement=S.pipeline=S.tts_done=S.server_turn=S.server_heard=S.voice_log_open=0;S.next_url[0]=S.tts_url[0]=S.conversation[0]=0;snprintf(S.result,sizeof S.result,"%s",result);S.result_time=time(NULL);
  /* A server-wake stream ends by timeout or HA error; retry after a second so a rejected run cannot spin. */
  if(server)S.server_retry=S.now+1000;
@@ -541,7 +588,7 @@ static int voice_start(uint64_t sample,int continued){unsigned char b[256];struc
     already detected here, so HA must start at STT -- with no HA wake engine the
     run otherwise fails instantly with wake-engine-missing. */
  ep_uint(&w,3,1);voice_audio_settings(&w);if(!continued)ep_string(&w,5,S.wake_phrase);if(send_writer(&S.clients[S.owner],90,&w))return -1;
- S.capture_next=sample>3200?sample-3200:0;if(S.capture_next<S.ring_first)S.capture_next=S.ring_first;S.turn=1;S.turn_deadline=S.now+S.turn_limit;S.continue_turn=S.run_end=S.early_tts=S.tts_done=0;S.tts_url[0]=S.next_url[0]=0;S.announcement=0;S.pipeline=1;S.voice_open=1;voice_log_open_turn(sample,continued);if(!continued)event_send(ACTIVITY_VOICE_KEY,"wake_word");event_send(ACTIVITY_VOICE_KEY,"listening");listening_start();wake_stop();status_write();return 0;
+ S.capture_next=sample>3200?sample-3200:0;if(S.capture_next<S.ring_first)S.capture_next=S.ring_first;S.turn=1;S.turn_deadline=S.now+S.turn_limit;S.continue_turn=S.run_end=S.early_tts=S.tts_done=0;S.tts_url[0]=S.next_url[0]=0;S.announcement=0;S.pipeline=1;S.voice_open=1;voice_log_open_turn(sample,continued);turn_audio_begin(sample);if(!continued)event_send(ACTIVITY_VOICE_KEY,"wake_word");event_send(ACTIVITY_VOICE_KEY,"listening");listening_start();wake_stop();status_write();return 0;
 }
 /* Server-side wake (esphome_server_wake, off by default): open an ESPHome run with
  * USE_VAD|USE_WAKE_WORD and no phrase, then stream the mic continuously so Home
@@ -775,7 +822,7 @@ static void voice_event(const void *p,size_t n){unsigned event=(unsigned)ep_get_
  if(event==4||event==7){char t[TEXT_VALUE_MAX];if(event_data(p,n,"text",t,sizeof t)>0){
   if(S.speech_text)text_set(event==4?TEXT_TRANSCRIPT_KEY:TEXT_REPLY_KEY,t);
   /* The voice log keeps both texts regardless of the sensor setting. */
-  if(S.voice_log_open){char *slot=event==4?S.voice_log_turn.transcript:S.voice_log_turn.response;size_t cap=event==4?sizeof S.voice_log_turn.transcript:sizeof S.voice_log_turn.response,len=strlen(t);if(len>=cap)len=cap-1;memcpy(slot,t,len);slot[len]=0;if(event==4)voice_log_mark(&S.voice_log_turn.transcript_at);}
+  if(S.voice_log_open){char *slot=event==4?S.voice_log_turn.transcript:S.voice_log_turn.response;size_t cap=event==4?sizeof S.voice_log_turn.transcript:sizeof S.voice_log_turn.response,len=strlen(t);if(len>=sizeof t)len=sizeof t-1;if(len>=cap)len=cap-1;memcpy(slot,t,len);slot[len]=0;if(event==4)voice_log_mark(&S.voice_log_turn.transcript_at);}
  }}
  if(event==0){cancel_turn("ha_error");return;}if(event==12)capture_end();if(event==3||event==10)S.server_heard=1;
  if(event==6){if(event_data(p,n,"conversation_id",S.conversation,sizeof S.conversation)<0){cancel_turn("bad_event");return;}if(S.voice_log_open)snprintf(S.voice_log_turn.ha_conversation,sizeof S.voice_log_turn.ha_conversation,"%s",S.conversation);if(event_data(p,n,"continue_conversation",v,sizeof v)<0){cancel_turn("bad_event");return;}S.continue_turn=!strcmp(v,"1");}
@@ -921,12 +968,16 @@ static void stream_tick(struct io *j,int audio){if(j->fd<0)return;
 }
 static void capture_tick(void){if(S.turn!=2||S.owner<0)return;if(mic_muted()){stop_capture("muted");return;}if(S.capture_next<S.ring_first){cancel_turn("capture_overrun");return;}
  /* 20 ms PCM frames, at most four per tick, retaining indexed 200 ms preroll. */
- for(unsigned i=0;i<4&&S.ring_end-S.capture_next>=320;i++){unsigned char pcm[640],b[660];struct ep_writer w={b,sizeof b,0,0};for(unsigned k=0;k<320;k++){uint16_t v=(uint16_t)S.ring[(S.capture_next+k)%RING_SAMPLES];pcm[2*k]=(unsigned char)v;pcm[2*k+1]=(unsigned char)(v>>8);}ep_bytes(&w,1,pcm,sizeof pcm);
- if(send_writer(&S.clients[S.owner],106,&w)){cancel_turn("backpressure");return;}S.capture_next+=320;}
+ for(unsigned i=0;i<4&&S.ring_end-S.capture_next>=320;i++){int16_t frame[320];unsigned char pcm[640],b[660];struct ep_writer w={b,sizeof b,0,0};for(unsigned k=0;k<320;k++){uint16_t v;frame[k]=S.ring[(S.capture_next+k)%RING_SAMPLES];v=(uint16_t)frame[k];pcm[2*k]=(unsigned char)v;pcm[2*k+1]=(unsigned char)(v>>8);}ep_bytes(&w,1,pcm,sizeof pcm);
+ if(send_writer(&S.clients[S.owner],106,&w)){cancel_turn("backpressure");return;}turn_audio_frame(S.capture_next,frame);S.capture_next+=320;}
 }
 static void ble_job_done(struct io *j,int rc){int ok=0;if(rc>0&&j->kind==LE_BLE_JOB_POLL){char *end=memchr(j->rx,'\n',j->rx_n);*end=0;(void)json_get_bool(j->rx,"ok",&ok);if(ok){unsigned char out[2048];size_t m=le_ble_proxy_poll_result(&B,j->rx,j->rx_n,out,sizeof out);if(m&&B.owner>=0)(void)send_msg(&S.clients[B.owner],LE_BLE_PROXY_MSG_RAW_ADVS,out,m);}}io_close(j);}
 static void ble_tick(void){char args[160];for(unsigned n=0;n<3;n++){int k=le_ble_proxy_due(&B,S.now,args,sizeof args);if(!k)break;(void)job(LE_ADAPTER_BLUETOOTH_SOCK,k==LE_BLE_JOB_LEASE?"proxy_scan":"adverts",args,k,0);}}
-static void jobs_tick(void){for(unsigned i=0;i<JOBS;i++){struct io *j=&S.jobs[i];if(j->stage==3&&j->kind==JOB_TIMER){if(S.timer_pending)continue;if(io_connect(j,S.timer_path)<0){io_close(j);continue;}j->stage=1;j->deadline=S.now+500;}if(j->fd<0)continue;int rc=io_tick(j);if(!rc)continue;if(j->kind==VOICE_LOG_REPORT_KIND){int ok=0;if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);if(end)*end=0;(void)json_get_bool(j->rx,"ok",&ok);}if(!ok)fprintf(stderr,"esphomed: voice log report failed\n");io_close(j);continue;}if(j->kind==LE_BLE_JOB_POLL||j->kind==LE_BLE_JOB_LEASE){ble_job_done(j,rc);continue;}if(j->kind==JOB_MIC_BEAMS){if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);if(end)*end=0;}if(S.direction_turn&&(S.turn==1||S.turn==2))direction_result(rc>0?j->rx:NULL);io_close(j);continue;}int ok=0;if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);*end=0;(void)json_get_bool(j->rx,"ok",&ok);}if(ok){
+static void jobs_tick(void){for(unsigned i=0;i<JOBS;i++){struct io *j=&S.jobs[i];if(j->stage==3&&j->kind==JOB_TIMER){if(S.timer_pending)continue;if(io_connect(j,S.timer_path)<0){io_close(j);continue;}j->stage=1;j->deadline=S.now+500;}if(j->fd<0)continue;int rc=io_tick(j);if(!rc)continue;if(j->kind==VOICE_LOG_REPORT_KIND){int ok=0;long long id=0;if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);if(end)*end=0;(void)json_get_bool(j->rx,"ok",&ok);
+  if(ok){const char *data=strstr(j->rx,"\"data\":");if(data&&json_get_int64(data,"id",&id)>0&&id>0){}else id=0;}}
+ if(ok&&id>0&&S.turn_audio_ready&&j->target==S.turn_audio_seq){if(le_voice_turn_audio_count(&S.turn_audio)>0&&le_voice_turn_audio_store(&S.turn_audio,(uint64_t)id)<1)fprintf(stderr,"esphomed: kept turn audio could not be stored\n");turn_audio_discard();}
+ else{if(!ok)fprintf(stderr,"esphomed: voice log report failed\n");if(S.turn_audio_ready&&j->target==S.turn_audio_seq)turn_audio_discard();}io_close(j);continue;}
+if(j->kind==VOICE_LOG_SETTINGS_KIND){int keep=0;if(rc>0&&json_get_bool(j->rx,"keep_audio",&keep)>0)keep=keep!=0;else keep=0;if(keep!=S.keep_audio){S.keep_audio=keep;if(!keep)turn_audio_discard();}io_close(j);continue;}if(j->kind==LE_BLE_JOB_POLL||j->kind==LE_BLE_JOB_LEASE){ble_job_done(j,rc);continue;}if(j->kind==JOB_MIC_BEAMS){if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);if(end)*end=0;}if(S.direction_turn&&(S.turn==1||S.turn==2))direction_result(rc>0?j->rx:NULL);io_close(j);continue;}int ok=0;if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);*end=0;(void)json_get_bool(j->rx,"ok",&ok);}if(ok){
  if(j->kind==1){int muted,volume;if(json_get_bool(j->rx,"muted",&muted)>0&&json_get_int(j->rx,"volume",&volume)>0&&volume>=0&&volume<=100){S.muted=muted;S.volume=volume;S.last_audio_status=S.now;int reply;S.reply_volume=json_get_int(j->rx,"reply_volume",&reply)>0&&reply>=0&&reply<=100?reply:volume;}}
  if(j->kind==2){int playing=0,paused=0;(void)json_get_bool(j->rx,"playing",&playing);(void)json_get_bool(j->rx,"paused",&paused);S.radio_state=paused?3:playing?2:1;}
  if(j->kind==9){S.led_master=j->target;S.led_master_known=1;}
@@ -1062,7 +1113,7 @@ int main(int argc,char **argv){const char *bind_addr="0.0.0.0";unsigned port=605
   char *end;unsigned long p;if(!le_eh_decimal(argv[4]))return 2;p=strtoul(argv[4],&end,10);if(*end||p<1||p>65535)return 2;
   return le_esphome_health(argv[2],argv[3],argv[5],(unsigned)p,argv[6],!strcmp(argv[1],"--process-check"))?0:1;
  }
- memset(&S,0,sizeof S);le_ble_proxy_init(&B);S.owner=-1;S.mdns_fd=-1;S.muted=1;S.privacy=-1;S.radio_state=1;S.active_wake=1;S.restore_volume=66;S.turn_limit=120000;S.lux=S.lux_sent=-1;S.led_r=S.led_g=S.led_b=255;S.led_brightness=100;
+ memset(&S,0,sizeof S);le_ble_proxy_init(&B);S.owner=-1;S.mdns_fd=-1;S.muted=1;S.privacy=-1;S.radio_state=1;S.active_wake=1;S.restore_volume=66;S.turn_limit=120000;S.lux=S.lux_sent=-1;S.led_r=S.led_g=S.led_b=255;S.led_brightness=100;le_voice_turn_audio_init(&S.turn_audio);
  S.config_path=getenv("LE_CONFIG_PATH");if(!S.config_path||!S.config_path[0])S.config_path="/etc/libreecho/web-config.json";S.status_path="/run/libreecho/esphome-status.json";S.control_path="/run/libreecho/esphome-control.sock";S.agent_path=LE_ADAPTER_AGENT_SOCK;S.control_fd=-1;S.audio_path="/run/libreecho/audio.sock";S.wake_path="/run/libreecho/wakeword.sock";S.radio_path="/run/libreecho/radio.sock";S.timer_path="/run/libreecho/timer.sock";S.led_path="/run/libreecho/led.sock";S.mic_path=LE_ADAPTER_MIC_SOCK;S.mdns_path=LE_MDNS_SOCKET;S.bus_path="/run/libreecho-audio/system.pcm";S.privacy_path="/sys/devices/platform/amz_privacy/privacy_state";S.idme_path="/sys/firmware/devicetree/base/idme";S.wake_init_path=WAKE_INIT_DEFAULT;
  for(unsigned i=0;i<CLIENTS;i++)S.clients[i].fd=-1;for(unsigned i=0;i<JOBS;i++)S.jobs[i].fd=-1;S.wake.fd=S.mic.fd=S.timer_cleanup.fd=-1;S.button_fd=-1;esp_playback_init(&S.playback);
  snprintf(S.button_path,sizeof S.button_path,"%s",LE_ADAPTER_BUTTON_EVENT_SOCK);
@@ -1083,7 +1134,7 @@ else if(!strcmp(argv[i],"--audio-socket"))S.audio_path=v;else if(!strcmp(argv[i]
  memset(&a,0,sizeof a);a.sin_family=AF_INET;a.sin_port=htons((uint16_t)port);if(inet_pton(AF_INET,bind_addr,&a.sin_addr)!=1)return 2;
  listener=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);int yes=1;if(listener<0)return 1;(void)setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof yes);if(bind(listener,(struct sockaddr*)&a,sizeof a)||listen(listener,CLIENTS)){close(listener);return 1;}
  {struct stat st;if(fstat(listener,&st)||!le_eh_start((int)getpid(),S.process_start)||!le_eh_boot(S.boot_id)){close(listener);return 1;}snprintf(S.listener_inode,sizeof S.listener_inode,"%llu",(unsigned long long)st.st_ino);S.listener_port=port;}
- signal(SIGINT,sigstop);signal(SIGTERM,sigstop);signal(SIGHUP,sigstop);signal(SIGPIPE,SIG_IGN);S.now=now_ms();
+ signal(SIGINT,sigstop);signal(SIGTERM,sigstop);signal(SIGHUP,sigstop);signal(SIGPIPE,SIG_IGN);S.now=now_ms();S.voice_log_poll=S.now+250;
  /* Without the button socket the satellite still runs; only button events are lost. */
  S.button_fd=button_socket_open(S.button_path);if(S.button_fd<0)fprintf(stderr,"esphomed: button event socket unavailable; hardware button events disabled\n");
  /* timerd outlives this process. Fence replacement events until a retried
@@ -1099,6 +1150,9 @@ else if(!strcmp(argv[i],"--audio-socket"))S.audio_path=v;else if(!strcmp(argv[i]
  for(unsigned i=0;i<CLIENTS;i++)client_tick(i,fds[i+1].revents);
  if(S.button_fd>=0&&(fds[1+CLIENTS].revents&POLLIN))button_tick();
  if(S.now>=S.settings_poll+SETTINGS_POLL_MS){S.settings_poll=S.now;(void)job(S.led_path,"status","{}",10,0);(void)job(S.wake_path,"status","{}",11,0);(void)job(S.agent_path,"voice_history_generation","{}",HISTORY_GENERATION_KIND,0);}
+ /* Keep audio is read on its own cadence: sharing the startup burst above
+  * filled every job slot and dropped timer events arriving at the same tick. */
+ if(S.now>=S.voice_log_poll){S.voice_log_poll=S.now+SETTINGS_POLL_MS;(void)job(S.agent_path,"voice_log_settings","{}",VOICE_LOG_SETTINGS_KIND,0);}
  if(S.now>=S.last_status_poll+250){S.last_status_poll=S.now;privacy_poll();light_poll();(void)job(S.audio_path,"status","{}",1,0);(void)job(S.radio_path,"status","{}",2,0);}
  direction_tick();jobs_tick();wake_restart_tick();ble_tick();led_tick();action_ring_tick();level_tick();if(S.now>=S.wake_retry){if(S.wake.fd<0)(void)io_open(&S.wake,S.wake_path,"subscribe","{}",0);if(S.mic.fd<0)(void)io_open(&S.mic,S.wake_path,"stream_audio","{}",0);S.wake_retry=S.now+1000;}
  stream_tick(&S.mic,1);stream_tick(&S.wake,0);control_tick();capture_tick();
@@ -1121,5 +1175,5 @@ else if(!strcmp(argv[i],"--audio-socket"))S.audio_path=v;else if(!strcmp(argv[i]
  for(unsigned i=0;i<JOBS;i++)if(S.jobs[i].kind!=JOB_TIMER_RETIRED)io_close(&S.jobs[i]);
  uint64_t cleanup_limit=S.now+1500;
  while(S.timer_pending&&S.now<cleanup_limit){jobs_tick();if(S.timer_pending)(void)poll(NULL,0,10);S.now=now_ms();}
- for(unsigned i=0;i<JOBS;i++)io_close(&S.jobs[i]);io_close(&S.timer_cleanup);mbedtls_platform_zeroize(S.psk,sizeof S.psk);return 0;
+ for(unsigned i=0;i<JOBS;i++)io_close(&S.jobs[i]);io_close(&S.timer_cleanup);le_voice_turn_audio_release(&S.turn_audio);mbedtls_platform_zeroize(S.psk,sizeof S.psk);return 0;
 }

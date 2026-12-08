@@ -120,6 +120,7 @@ AGENTD_SOURCES = src/adapter/agentd.c src/adapter/stop_intent.c src/adapter/time
 	src/adapter/voice_pipeline.c src/adapter/voice_stream.c src/adapter/voice_ns.c \
 	src/adapter/voice_whisper.c \
 	src/adapter/voice_history.c \
+	src/adapter/voice_turn_audio.c src/adapter/voice_clip_store.c \
 	src/adapter/listening_ring.c \
 	src/adapter/voice_listening_led.c \
 	src/adapter/spoken_time.c \
@@ -139,7 +140,8 @@ endif
 ESPHOMED_SOURCES = src/adapter/esphomed.c src/adapter/esphome_proto.c src/adapter/esphome_ble_proxy.c \
 	src/adapter/esphome_frame.c src/adapter/esphome_noise.c src/adapter/esphome_playback.c \
 	src/adapter/radio_resample.c src/adapter/mdns_client.c src/adapter/mdns_lease.c \
-	src/adapter/voice_ns.c src/config_store.c src/json.c src/wake_model.c src/wake_model_store.c src/service_env.c
+	src/adapter/voice_ns.c src/config_store.c src/json.c src/wake_model.c src/wake_model_store.c src/service_env.c \
+	src/adapter/voice_turn_audio.c src/adapter/voice_clip_store.c
 ESPHOMED_TEST_TLS_PREFIX ?= $(ESPHOMED_TLS_PREFIX)
 ESPHOMED_CRYPTO_PYTHON ?= python3
 ESPHOMED_AIO_PYTHON ?= python3
@@ -155,7 +157,7 @@ LIVED_SOURCES = src/adapter/lived.c src/adapter/live_session.c \
 LOGD_SOURCES = src/logd.c src/log.c
 TLS_SOURCES = $(if $(and $(strip $(WEB_TLS_LIBS)),$(strip $(RADIOD_TLS_LIBS))),src/tls.c,src/tls_stub.c)
 TLS_AVAILABLE = $(if $(and $(strip $(WEB_TLS_LIBS)),$(strip $(RADIOD_TLS_LIBS))),1,0)
-SOURCES = src/main.c src/http_server.c src/inherited_fds.c $(TLS_SOURCES) src/api.c src/sound_store.c src/news.c src/provision.c src/update_identity.c src/diagnostic_export.c src/boot_control.c src/feature_provenance.c src/authority_provenance.c src/factory_reset.c src/auth.c src/backend.c src/backend_mock.c src/backend_linux.c src/config_store.c src/event_bus.c src/json.c src/log.c src/service_env.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/adapter/wyoming_client.c src/adapter/voice_stream.c src/wake_model.c src/wake_model_store.c src/peers.c src/adapter/mdns_client.c src/adapter/mdns_lease.c src/peer_auth.c src/peer_link.c src/peer_group.c src/peer_settings.c src/peer_announce.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c $(RADIO_API_SOURCE)
+SOURCES = src/main.c src/http_server.c src/inherited_fds.c $(TLS_SOURCES) src/api.c src/sound_store.c src/news.c src/provision.c src/update_identity.c src/diagnostic_export.c src/boot_control.c src/feature_provenance.c src/authority_provenance.c src/factory_reset.c src/auth.c src/backend.c src/backend_mock.c src/backend_linux.c src/config_store.c src/event_bus.c src/json.c src/log.c src/service_env.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/adapter/wyoming_client.c src/adapter/voice_stream.c src/wake_model.c src/wake_model_store.c src/peers.c src/adapter/mdns_client.c src/adapter/mdns_lease.c src/peer_auth.c src/peer_link.c src/peer_group.c src/peer_settings.c src/peer_announce.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c src/adapter/voice_turn_audio.c $(RADIO_API_SOURCE)
 OBJECTS = $(SOURCES:src/%.c=$(BUILD)/%.o)
 CONFIG_IMPORT_RADIO_OBJECTS = $(filter-out $(BUILD)/main.o $(BUILD)/http_server.o $(BUILD)/api.o,$(OBJECTS))
 # A target that provides api_radio.c already contributes its object above.
@@ -719,11 +721,11 @@ $(BUILD)/test-wake-health: tests/test_wake_health.c src/json.c src/log.c src/ser
 		-ffunction-sections -fdata-sections -Wl,--gc-sections \
 		-Isrc -Isrc/adapter $^ -o $@
 
-$(BUILD)/test-noise-playback: tests/test_noise_playback.c src/api.c src/wake_model.c src/wake_model_store.c src/json.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c
+$(BUILD)/test-noise-playback: tests/test_noise_playback.c src/api.c src/wake_model.c src/wake_model_store.c src/json.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c src/adapter/voice_turn_audio.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CSTD) $(WARN) \
 		-ffunction-sections -fdata-sections -Wl,--gc-sections \
-		-Isrc -Isrc/adapter tests/test_noise_playback.c src/json.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c -lm -o $@
+		-Isrc -Isrc/adapter tests/test_noise_playback.c src/json.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c src/adapter/voice_turn_audio.c -lm -o $@
 
 $(BUILD)/test-wake-health-api: tests/test_wake_health_api.c \
 	$(filter-out $(BUILD)/main.o $(BUILD)/http_server.o,$(OBJECTS))
@@ -1166,7 +1168,7 @@ $(BUILD)/test-voice-pipeline-noise: tests/test_voice_pipeline_noise.c \
 		src/adapter/voice_ns.c src/adapter/voice_whisper.c src/adapter/voice_listening_led.c \
 		src/adapter/listening_ring.c \
 		src/adapter/adapter_client.c src/adapter/adapter_server.c \
-		src/json.c src/log.c
+		src/json.c src/log.c src/adapter/voice_turn_audio.c src/adapter/voice_clip_store.c
 	@mkdir -p $(BUILD)
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc -Isrc/adapter $^ -lpthread -lm -o $@
@@ -1324,11 +1326,12 @@ $(BUILD)/test-agentd: tests/test_agentd.c src/adapter/adapter_client.c \
 $(BUILD)/test-agentd-voice-history-race: \
 		tests/test_agentd_voice_history_race.c \
 		src/adapter/adapter_client.c src/adapter/adapter_server.c \
-		src/log.c $(BUILD)/libreecho-agentd $(BUILD)/mock-llm-curl
+		src/adapter/voice_stream.c src/log.c $(BUILD)/libreecho-agentd \
+		$(BUILD)/mock-llm-curl
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc tests/test_agentd_voice_history_race.c \
 		src/adapter/adapter_client.c src/adapter/adapter_server.c \
-		src/log.c -lpthread -o $@
+		src/adapter/voice_stream.c src/log.c -lpthread -o $@
 
 $(BUILD)/test-stop-intent: tests/test_stop_intent.c src/adapter/stop_intent.c
 	@mkdir -p $(BUILD)
@@ -1355,7 +1358,7 @@ $(BUILD)/test-voice-pipeline: tests/test_voice_pipeline.c \
 		src/adapter/voice_whisper.c \
 		src/adapter/voice_listening_led.c src/adapter/listening_ring.c \
 		src/adapter/adapter_client.c \
-		src/json.c $(BUILD)/libreecho-sttd $(BUILD)/mock-voice-source
+		src/json.c src/adapter/voice_turn_audio.c src/adapter/voice_clip_store.c $(BUILD)/libreecho-sttd $(BUILD)/mock-voice-source
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc tests/test_voice_pipeline.c \
 		src/adapter/voice_pipeline.c src/adapter/voice_stream.c \
@@ -1363,19 +1366,19 @@ $(BUILD)/test-voice-pipeline: tests/test_voice_pipeline.c \
 		src/adapter/voice_whisper.c \
 		src/adapter/voice_listening_led.c src/adapter/listening_ring.c \
 		src/adapter/adapter_client.c \
-		src/json.c src/log.c -lpthread -lm -o $@
+		src/log.c src/json.c src/adapter/voice_turn_audio.c src/adapter/voice_clip_store.c -lpthread -lm -o $@
 
 $(BUILD)/test-voice-pipeline-stop-window: tests/test_voice_pipeline_stop_window.c \
 		src/adapter/voice_pipeline.c src/adapter/voice_stream.c \
 		src/adapter/voice_ns.c src/adapter/voice_whisper.c \
 		src/adapter/voice_listening_led.c src/adapter/listening_ring.c src/adapter/adapter_client.c \
-		src/adapter/adapter_server.c src/json.c $(BUILD)/libreecho-sttd
+		src/adapter/adapter_server.c src/json.c src/adapter/voice_turn_audio.c src/adapter/voice_clip_store.c $(BUILD)/libreecho-sttd
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc tests/test_voice_pipeline_stop_window.c \
 		src/adapter/voice_pipeline.c src/adapter/voice_stream.c \
 		src/adapter/voice_ns.c src/adapter/voice_whisper.c \
 		src/adapter/voice_listening_led.c src/adapter/listening_ring.c src/adapter/adapter_client.c \
-		src/adapter/adapter_server.c src/json.c src/log.c -lpthread -lm -o $@
+		src/adapter/adapter_server.c src/json.c src/log.c src/adapter/voice_turn_audio.c src/adapter/voice_clip_store.c -lpthread -lm -o $@
 
 $(BUILD)/test-voice-whisper: tests/test_voice_whisper.c \
 		src/adapter/voice_whisper.c
@@ -1399,27 +1402,27 @@ $(BUILD)/test-config-import-linux: tests/test_config_import_linux.c \
 		src/adapter/timer_schedule.c -o $@
 
 $(BUILD)/test-voice-pipeline-restart: tests/test_voice_pipeline_restart.c \
-	src/api.c src/wake_model.c src/wake_model_store.c src/backend.c src/json.c src/config_store.c src/adapter/wyoming_client.c src/service_env.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c
+	src/api.c src/wake_model.c src/wake_model_store.c src/backend.c src/json.c src/config_store.c src/adapter/wyoming_client.c src/service_env.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c src/adapter/voice_turn_audio.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -ffunction-sections -fdata-sections -Wl,--gc-sections \
-		-Isrc -Isrc/adapter $< src/backend.c src/json.c src/config_store.c src/adapter/wyoming_client.c src/service_env.c src/adapter/voice_clip_store.c -o $@
+		-Isrc -Isrc/adapter $< src/backend.c src/json.c src/config_store.c src/adapter/wyoming_client.c src/service_env.c src/adapter/voice_clip_store.c src/adapter/voice_turn_audio.c -o $@
 
 $(BUILD)/test-voice-pipeline-env-isolation: tests/test_voice_pipeline_env_isolation.c \
-	src/api.c src/wake_model.c src/wake_model_store.c src/backend.c src/json.c src/config_store.c src/adapter/wyoming_client.c src/service_env.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c
+	src/api.c src/wake_model.c src/wake_model_store.c src/backend.c src/json.c src/config_store.c src/adapter/wyoming_client.c src/service_env.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c src/adapter/voice_turn_audio.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -ffunction-sections -fdata-sections -Wl,--gc-sections \
-		-Isrc -Isrc/adapter $< src/backend.c src/json.c src/config_store.c src/adapter/wyoming_client.c src/service_env.c src/adapter/voice_clip_store.c -o $@
+		-Isrc -Isrc/adapter $< src/backend.c src/json.c src/config_store.c src/adapter/wyoming_client.c src/service_env.c src/adapter/voice_clip_store.c src/adapter/voice_turn_audio.c -o $@
 
 $(BUILD)/test-home-assistant-discovery: tests/test_home_assistant_discovery_lifecycle.c \
 	src/api.c src/wake_model.c src/wake_model_store.c src/backend.c src/json.c src/config_store.c src/adapter/wyoming_client.c \
-	src/service_env.c src/adapter/timer_schedule.c
+	src/service_env.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c src/adapter/voice_turn_audio.c
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -ffunction-sections -fdata-sections -Wl,--gc-sections \
 		-Isrc -Isrc/adapter $< src/backend.c src/json.c src/config_store.c \
-		src/service_env.c src/adapter/wyoming_client.c src/adapter/voice_clip_store.c -o $@
+		src/service_env.c src/adapter/wyoming_client.c src/adapter/voice_clip_store.c src/adapter/voice_turn_audio.c -o $@
 
 $(BUILD)/test-voice-listening-feedback: \
 		tests/test_voice_listening_feedback.c \

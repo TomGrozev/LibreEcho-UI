@@ -7,6 +7,7 @@
 #include "voice_listening_led.h"
 #include "voice_ns.h"
 #include "voice_whisper.h"
+#include "voice_turn_audio.h"
 #include "../json.h"
 
 #include <fcntl.h>
@@ -105,6 +106,16 @@ struct le_voice_pipeline {
     int noise_suppression;
     int noise_suppression_reset;
     struct le_voice_ns ns;
+    /* Optional turn recording for the voice log (#48). Off by default; the
+     * buffer is allocated on the first enable and then kept. The callback and
+     * pointer are shared under mutex, the active flag belongs to the capture
+     * thread. */
+    int keep_audio;
+    struct le_voice_turn_audio *turn_audio;
+    le_voice_pipeline_turn_audio_fn turn_audio_callback;
+    void *turn_audio_context;
+    int turn_audio_active;
+    uint64_t turn_audio_wake_ms;
 };
 
 static uint64_t monotonic_milliseconds(void)
@@ -381,6 +392,76 @@ static int ring_write_from(struct le_voice_pipeline *pipeline, int fd,
     return 0;
 }
 
+/* Copy a range of the capture ring into the turn recorder. The ring is the
+ * capture thread's; callers run there. */
+static void turn_audio_append_ring(struct le_voice_pipeline *pipeline,
+                                   uint64_t first_sample, uint64_t end_sample)
+{
+    int16_t buffer[1024];
+
+    if (first_sample < pipeline->ring_first_sample)
+        first_sample = pipeline->ring_first_sample;
+    while (first_sample < end_sample) {
+        size_t count = (size_t)(end_sample - first_sample);
+        size_t index;
+
+        if (count > sizeof(buffer) / sizeof(buffer[0]))
+            count = sizeof(buffer) / sizeof(buffer[0]);
+        for (index = 0; index < count; ++index)
+            buffer[index] =
+                pipeline->pcm_ring[(first_sample + index) % PCM_RING_SAMPLES];
+        (void)le_voice_turn_audio_append(pipeline->turn_audio, buffer, count);
+        first_sample += count;
+    }
+}
+
+/* Begin a recorded turn: seed the recorder with the pre-wake window and then
+ * keep appending live frames until close_recognition. Called on the capture
+ * thread after emit_turn_begin, so nothing is allocated unless Keep audio was
+ * already on. */
+static void begin_turn_audio(struct le_voice_pipeline *pipeline,
+                             const struct le_voice_wake *wake)
+{
+    uint64_t end_sample;
+    uint64_t first_sample;
+    int keep;
+
+    pthread_mutex_lock(&pipeline->mutex);
+    keep = pipeline->keep_audio && pipeline->turn_audio;
+    pthread_mutex_unlock(&pipeline->mutex);
+    pipeline->turn_audio_active = 0;
+    if (!keep)
+        return;
+    (void)le_voice_turn_audio_reserve(pipeline->turn_audio,
+                                      LE_VOICE_TURN_AUDIO_MAX_SAMPLES);
+    end_sample = pipeline->ring_first_sample + pipeline->ring_count;
+    first_sample = wake->detection_sample >
+                           LE_VOICE_TURN_AUDIO_PREROLL_SAMPLES
+                       ? wake->detection_sample -
+                             LE_VOICE_TURN_AUDIO_PREROLL_SAMPLES
+                       : 0;
+    turn_audio_append_ring(pipeline, first_sample, end_sample);
+    pipeline->turn_audio_wake_ms = wake->detected_ms;
+    pipeline->turn_audio_active = 1;
+}
+
+static void finish_turn_audio(struct le_voice_pipeline *pipeline)
+{
+    le_voice_pipeline_turn_audio_fn callback;
+    void *context;
+
+    if (!pipeline->turn_audio_active)
+        return;
+    pipeline->turn_audio_active = 0;
+    pthread_mutex_lock(&pipeline->mutex);
+    callback = pipeline->turn_audio_callback;
+    context = pipeline->turn_audio_context;
+    pthread_mutex_unlock(&pipeline->mutex);
+    if (callback)
+        callback(context, pipeline->turn_audio,
+                 pipeline->turn_audio_wake_ms);
+}
+
 /*
  * Classify the request audio held in the ring from the detection sample to
  * the newest captured sample. Runs on the capture worker, the only writer of
@@ -449,8 +530,10 @@ static int start_recognition(struct le_voice_pipeline *pipeline,
      * captures per-turn context (the voice-history generation) ahead of any
      * clear that might land mid-turn. A stop window is not a turn.
      */
-    if (!stop_window)
+    if (!stop_window) {
         emit_turn_begin(pipeline, wake);
+        begin_turn_audio(pipeline, wake);
+    }
     fd = subscribe(pipeline->stt_socket, "recognize_stream");
 
     /* Non-blocking: while sttd is busy transcribing it stops reading, and a
@@ -505,6 +588,7 @@ static void close_recognition(struct le_voice_pipeline *pipeline,
     pthread_mutex_unlock(&pipeline->mutex);
     if (!stop_window) {
         le_voice_listening_feedback_set(0);
+        finish_turn_audio(pipeline);
         /* Only a capture that was actually open ends audibly; the idle and
            shutdown calls, and a hidden stop window, must not chime. */
         if (was_listening)
@@ -713,6 +797,7 @@ static void *capture_worker(void *opaque)
         }
         if (descriptors[1].revents & POLLIN) {
             struct le_voice_stream_frame frame;
+            int keep;
 
             if (le_voice_stream_read_frame(audio_fd, &frame) != 1) {
                 close_connection(pipeline, &audio_fd, 0);
@@ -725,6 +810,7 @@ static void *capture_worker(void *opaque)
                 suppress = pipeline->noise_suppression;
                 reset = pipeline->noise_suppression_reset;
                 pipeline->noise_suppression_reset = 0;
+                keep = pipeline->keep_audio && pipeline->turn_audio;
                 pthread_mutex_unlock(&pipeline->mutex);
                 /* A gap in the sample index is a new stream: start over. */
                 if (reset || (pipeline->ring_count &&
@@ -737,6 +823,10 @@ static void *capture_worker(void *opaque)
                                         frame.sample_count);
             }
             ring_append(pipeline, &frame);
+            if (pipeline->turn_audio_active && keep)
+                (void)le_voice_turn_audio_append(pipeline->turn_audio,
+                                                 frame.samples,
+                                                 frame.sample_count);
             if (stt_fd >= 0 &&
                 frame.first_sample + frame.sample_count >
                     detection_sample) {
@@ -1156,6 +1246,36 @@ void le_voice_pipeline_set_noise_suppression(
     pthread_mutex_unlock(&pipeline->mutex);
 }
 
+void le_voice_pipeline_set_keep_audio(
+    struct le_voice_pipeline *pipeline, int enabled)
+{
+    if (!pipeline)
+        return;
+    pthread_mutex_lock(&pipeline->mutex);
+    if (enabled && !pipeline->turn_audio) {
+        pipeline->turn_audio = calloc(1, sizeof(*pipeline->turn_audio));
+        if (pipeline->turn_audio)
+            le_voice_turn_audio_init(pipeline->turn_audio);
+    }
+    pipeline->keep_audio =
+        enabled && pipeline->turn_audio ? 1 : 0;
+    pthread_mutex_unlock(&pipeline->mutex);
+    if (!pipeline->keep_audio && pipeline->turn_audio)
+        le_voice_turn_audio_reset(pipeline->turn_audio);
+}
+
+void le_voice_pipeline_set_turn_audio_callback(
+    struct le_voice_pipeline *pipeline,
+    le_voice_pipeline_turn_audio_fn callback, void *context)
+{
+    if (!pipeline)
+        return;
+    pthread_mutex_lock(&pipeline->mutex);
+    pipeline->turn_audio_callback = callback;
+    pipeline->turn_audio_context = context;
+    pthread_mutex_unlock(&pipeline->mutex);
+}
+
 void le_voice_pipeline_set_whisper_detection(
     struct le_voice_pipeline *pipeline, int enabled)
 {
@@ -1202,5 +1322,9 @@ void le_voice_pipeline_stop(struct le_voice_pipeline *pipeline)
     pthread_join(pipeline->dispatch_thread, NULL);
     pthread_cond_destroy(&pipeline->dispatch_ready);
     pthread_mutex_destroy(&pipeline->mutex);
+    if (pipeline->turn_audio) {
+        le_voice_turn_audio_release(pipeline->turn_audio);
+        free(pipeline->turn_audio);
+    }
     free(pipeline);
 }

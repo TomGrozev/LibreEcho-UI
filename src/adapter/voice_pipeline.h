@@ -103,6 +103,15 @@ typedef void (*le_voice_pipeline_outcome_fn)(
 typedef void (*le_voice_pipeline_turn_begin_fn)(
     void *context, const struct le_voice_wake *wake);
 
+struct le_voice_turn_audio;
+
+/* Reports the captured audio of a finished turn when Keep audio is on. The
+ * audio covers the pre-wake window through the end of the command; wake_ms is
+ * the wake that opened the turn. The pointer is only valid for the duration of
+ * the callback. */
+typedef void (*le_voice_pipeline_turn_audio_fn)(
+    void *context, const struct le_voice_turn_audio *audio, uint64_t wake_ms);
+
 struct le_voice_pipeline *le_voice_pipeline_start(
     const char *wake_socket, const char *stt_socket,
     le_voice_pipeline_transcript_fn transcript, void *context);
@@ -141,6 +150,18 @@ void le_voice_pipeline_set_stop_listen(
  * recognition. Off by default; safe to call at any time. */
 void le_voice_pipeline_set_noise_suppression(
     struct le_voice_pipeline *pipeline, int enabled);
+
+/* Keep the audio of each turn. Off by default and allocation-free until
+ * enabled; the capture buffer is released only when the pipeline stops.
+ * Enabling after a turn started applies to the next turn. */
+void le_voice_pipeline_set_keep_audio(
+    struct le_voice_pipeline *pipeline, int enabled);
+
+/* Register the finished-turn audio sink. Safe before any wake; NULL disables
+ * reporting. */
+void le_voice_pipeline_set_turn_audio_callback(
+    struct le_voice_pipeline *pipeline,
+    le_voice_pipeline_turn_audio_fn callback, void *context);
 
 /* Enable or disable per-turn whisper classification. Off by default; the
  * classification runs on the capture worker over the request audio. */

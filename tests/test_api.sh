@@ -675,4 +675,48 @@ curl -fsS -X POST "$URL/api/v1/voice/clips/clear" -H "$CSRF" | jq -e '.data.remo
 curl -fsS "$URL/api/v1/voice/clips" | jq -e '.data.count == 0' >/dev/null
 [ "$(stat -c %a "$voice_dir/settings")" = 600 ] || { echo "voice clip settings are not mode 0600" >&2; exit 1; }
 curl -fsS -X PUT "$URL/api/v1/voice/clips" -H "$CSRF" -H 'Content-Type: application/json' --data '{"near_miss_enabled":false}' | jq -e '.data.near_miss_enabled == false' >/dev/null
+# Voice log (#48): Keep audio is off by default with fixed RAM bounds, a write
+# needs CSRF and exactly one boolean, and the collection filters are validated
+# before they ever reach agentd.
+audio_dir="${LIBREECHO_VOICE_LOG_AUDIO_DIR:?voice log audio directory is not set}"
+rm -rf "$audio_dir"
+mkdir -p "$audio_dir"
+curl -fsS "$URL/api/v1/assistant/voice-log" | jq -e '.ok and .data.keep_audio == false and .data.audio_count == 0 and .data.audio_bytes == 0 and .data.max_count == 10 and .data.max_bytes == 8388608 and .data.max_samples == 480000 and .data.sample_rate == 16000' >/dev/null
+code=$(curl -sS -o /tmp/le-voice-log-nocsrf.out -w '%{http_code}' -X PUT "$URL/api/v1/assistant/voice-log" -H 'Content-Type: application/json' --data '{"keep_audio":true}')
+[ "$code" = 403 ]
+for body in '{"keep_audio":"yes"}' '{"keep_audio":true,"other":1}' '{}' '[]'; do
+    code=$(curl -sS -o /tmp/le-voice-log-invalid.out -w '%{http_code}' -X PUT "$URL/api/v1/assistant/voice-log" -H "$CSRF" -H 'Content-Type: application/json' --data "$body")
+    [ "$code" = 400 ] || { echo "voice log accepted an invalid body ($body: $code)" >&2; exit 1; }
+done
+curl -fsS -X PUT "$URL/api/v1/assistant/voice-log" -H "$CSRF" -H 'Content-Type: application/json' --data '{"keep_audio":true}' | jq -e '.ok and .data.keep_audio == true and .data.max_count == 10' >/dev/null
+curl -fsS "$URL/api/v1/assistant/voice-log" | jq -e '.data.keep_audio == true' >/dev/null
+curl -fsS -X PUT "$URL/api/v1/assistant/voice-log" -H "$CSRF" -H 'Content-Type: application/json' --data '{"keep_audio":false}' >/dev/null
+for query in 'path=bogus' 'wakes=bogus' 'status=bogus' 'offset=-1'; do
+    code=$(curl -sS -o /tmp/le-history-filter.out -w '%{http_code}' "$URL/api/v1/assistant/history?$query")
+    [ "$code" = 400 ] || { echo "history filter $query was not rejected ($code)" >&2; exit 1; }
+done
+curl -fsS "$URL/api/v1/assistant/history?path=local&wakes=all&status=completed" | jq -e '.ok and .data.total == 1 and .data.turns[0].id == 4242' >/dev/null
+# Stand in for agentd's writer: a canonical 44-byte WAV under the record id.
+python3 - "$audio_dir" <<'PY'
+import struct, sys
+with open(sys.argv[1] + "/turn-0000000042-0000.wav", "wb") as f:
+    f.write(b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " +
+            struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16) +
+            b"data" + struct.pack("<I", 0))
+PY
+code=$(curl -sS -o /tmp/le-turn-audio-missing.out -w '%{http_code}' "$URL/api/v1/assistant/history/999/audio")
+[ "$code" = 404 ] || { echo "missing turn audio did not return 404 ($code)" >&2; exit 1; }
+code=$(curl -sS -o /tmp/le-turn-audio-traversal.out -w '%{http_code}' "$URL/api/v1/assistant/history/..%2Fsettings/audio")
+[ "$code" = 404 ] || { echo "traversal-shaped turn audio id did not return 404 ($code)" >&2; exit 1; }
+curl -fsS -D /tmp/le-turn-audio.headers -o /tmp/le-turn-audio.wav "$URL/api/v1/assistant/history/42/audio"
+grep -qi '^content-type: audio/wav' /tmp/le-turn-audio.headers
+grep -qi '^cache-control: no-store' /tmp/le-turn-audio.headers
+grep -qi '^content-disposition: inline; filename="turn-0000000042-0000.wav"' /tmp/le-turn-audio.headers
+[ "$(grep -ci '^content-length: 44' /tmp/le-turn-audio.headers)" = 1 ] || { echo "turn audio Content-Length is wrong" >&2; exit 1; }
+[ "$(wc -c </tmp/le-turn-audio.wav | tr -d ' ')" = 44 ] || { echo "turn audio download size mismatch" >&2; exit 1; }
+[ "$(head -c 4 /tmp/le-turn-audio.wav)" = RIFF ] || { echo "turn audio download is not a WAV" >&2; exit 1; }
+curl -fsS "$URL/api/v1/assistant/voice-log" | jq -e '.data.audio_count == 1 and .data.audio_bytes == 44' >/dev/null
+code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE "$URL/api/v1/assistant/history" -H "$CSRF" -H 'Content-Type: application/json' --data '{}')
+[ "$code" = 200 ] || { echo "history delete failed ($code)" >&2; exit 1; }
+[ ! -e "$audio_dir/turn-0000000042-0000.wav" ] || { echo "history delete kept turn audio" >&2; exit 1; }
 echo 'api: ok'

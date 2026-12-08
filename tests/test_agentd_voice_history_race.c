@@ -23,6 +23,7 @@
  */
 
 #include "adapter/adapter.h"
+#include "adapter/voice_stream.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -141,11 +142,16 @@ static int mock_server(char mode, const char *wake_path,
     char event[LE_ADAPTER_MSG_MAX];
     char data[512];
     char release;
+    int16_t speech[160];
+    unsigned int frame;
     int wake_listener, stt_listener, timer_listener;
     int wake, audio, stt;
     int length;
 
     signal(SIGPIPE, SIG_IGN);
+    memset(speech, 0, sizeof(speech));
+    for (frame = 0; frame < 160; ++frame)
+        speech[frame] = 1200;
     wake_listener = le_adapter_listen(wake_path);
     if (wake_listener < 0)
         return 1;
@@ -163,6 +169,17 @@ static int mock_server(char mode, const char *wake_path,
                            "\"frame_header_bytes\":24,\"sample_indexed\":true}");
     if (wake < 0 || audio < 0)
         return 1;
+    /* A kept turn needs audio before the wake (the pre-wake window) and during
+       capture, so the daemon stores a WAV that starts before the wake. The
+       short wait lets the daemon apply the persisted Keep audio setting to
+       the pipeline before the first turn begins. */
+    if (mode == 'A') {
+        millisleep(300);
+        for (frame = 0; frame < 10; ++frame)
+            if (le_voice_stream_write_frame(audio, (uint64_t)frame * 160U,
+                                            speech, 160, 0) < 0)
+                return 1;
+    }
     length = le_adapter_format_event(
         event, sizeof(event), "wake_detected",
         "{\"detection_sample\":640,\"score\":0.8,\"vad_score\":1.0,"
@@ -182,7 +199,12 @@ static int mock_server(char mode, const char *wake_path,
     if (read(release_fd, &release, 1) != 1)
         return 1;
     close(release_fd);
-    if (mode == 't' || mode == 'T') {
+    if (mode == 'A')
+        for (frame = 10; frame < 14; ++frame)
+            if (le_voice_stream_write_frame(audio, (uint64_t)frame * 160U,
+                                            speech, 160, 0) < 0)
+                return 1;
+    if (mode == 't' || mode == 'T' || mode == 'A') {
         snprintf(data, sizeof(data),
                  "{\"text\":\"%s\",\"final\":true,\"endpoint\":true,"
                  "\"audio_ms\":200,\"processing_ms\":10,\"total_ms\":210}",
@@ -226,6 +248,7 @@ int main(void)
     char history_generation_path[384];
     char history_generation_backup_path[400];
     char audio_socket[256];
+    char audio_dir[256];
     char wake_socket[256];
     char stt_socket[256];
     char timer_socket[256];
@@ -263,10 +286,12 @@ int main(void)
     snprintf(capture_path, sizeof(capture_path), "%s/curl.conf", directory);
     snprintf(audio_socket, sizeof(audio_socket),
              "%s/audio.sock", directory);
+    snprintf(audio_dir, sizeof(audio_dir), "%s/audio", directory);
     snprintf(wake_socket, sizeof(wake_socket), "%s/wake.sock", directory);
     snprintf(stt_socket, sizeof(stt_socket), "%s/stt.sock", directory);
     snprintf(timer_socket, sizeof(timer_socket), "%s/timer.sock", directory);
     CHECK(setenv("LE_TEST_CURL_CAPTURE", capture_path, 1) == 0);
+    CHECK(setenv("LIBREECHO_VOICE_LOG_AUDIO_DIR", audio_dir, 1) == 0);
     CHECK(setenv("LE_AGENT_AUTH_POLL_MIN_SECONDS", "0", 1) == 0);
 
     for (m = 0; m < sizeof(cases) / sizeof(cases[0]); ++m) {
@@ -407,6 +432,190 @@ int main(void)
         mock_child = -1;
     }
 
+    /*
+     * Keep audio end to end: the setting persists, the finished turn's WAV is
+     * stored under its record id, the collection filters narrow by path and
+     * the clear action removes both the record and the kept WAV.
+     */
+    {
+        int ready_pipe[2] = { -1, -1 };
+        int release_pipe[2] = { -1, -1 };
+        char ready;
+        char args[64];
+        char config_text[4096];
+        size_t config_length;
+        unsigned long long entry_id;
+        const char *value;
+        FILE *config;
+
+        unlink(socket_path);
+        unlink(wake_socket);
+        unlink(stt_socket);
+        unlink(timer_socket);
+        unlink(config_path);
+        config = fopen(config_path, "w");
+        CHECK(config != NULL);
+        CHECK(fputs("{\"version\":1,\"keep_audio\":true}\n", config) >= 0);
+        CHECK(fclose(config) == 0);
+        CHECK(pipe(ready_pipe) == 0);
+        CHECK(pipe(release_pipe) == 0);
+        mock_child = fork();
+        CHECK(mock_child >= 0);
+        if (mock_child == 0) {
+            close(ready_pipe[0]);
+            close(release_pipe[1]);
+            _exit(mock_server('A', wake_socket, stt_socket, timer_socket,
+                              ready_pipe[1], release_pipe[0]));
+        }
+        close(ready_pipe[1]);
+        ready_pipe[1] = -1;
+        close(release_pipe[0]);
+        release_pipe[0] = -1;
+        for (i = 0; i < 300 &&
+             (access(wake_socket, F_OK) != 0 ||
+              access(stt_socket, F_OK) != 0); ++i)
+            nanosleep(&delay, NULL);
+        CHECK(access(wake_socket, F_OK) == 0);
+        CHECK(access(stt_socket, F_OK) == 0);
+        agentd_child = fork();
+        CHECK(agentd_child >= 0);
+        if (agentd_child == 0) {
+            execl("./build/libreecho-agentd", "./build/libreecho-agentd",
+                  "--socket", socket_path,
+                  "--config", config_path,
+                  "--credentials", credentials_path,
+                  "--curl", "./build/mock-llm-curl",
+                  "--audio-socket", audio_socket,
+                  "--tts-socket", audio_socket,
+                  "--wake-socket", wake_socket,
+                  "--stt-socket", stt_socket,
+                  "--timer-socket", timer_socket,
+                  (char *)NULL);
+            _exit(127);
+        }
+        for (i = 0; i < 300 && access(socket_path, F_OK) != 0; ++i)
+            nanosleep(&delay, NULL);
+        CHECK(access(socket_path, F_OK) == 0);
+        CHECK(call(socket_path, "auth_start", NULL,
+                   response, sizeof(response)) == 0);
+        CHECK(call(socket_path, "auth_poll", NULL,
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"authenticated\":true") != NULL);
+        CHECK(call(socket_path, "configure", "{\"enabled\":true}",
+                   response, sizeof(response)) == 0);
+
+        /* Loaded from agent.json and applied to the running pipeline. No turn
+           has finished yet, so no WAV exists. */
+        CHECK(call(socket_path, "voice_log_settings", NULL,
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"keep_audio\":true") != NULL);
+        CHECK(strstr(response, "\"audio_count\":0") != NULL);
+        CHECK(strstr(response, "\"max_count\":10") != NULL);
+        CHECK(strstr(response, "\"max_bytes\":8388608") != NULL);
+        CHECK(strstr(response, "\"max_samples\":480000") != NULL);
+        CHECK(strstr(response, "\"sample_rate\":16000") != NULL);
+
+        CHECK(read(ready_pipe[0], &ready, 1) == 1);
+        close(ready_pipe[0]);
+        ready_pipe[0] = -1;
+        CHECK(write(release_pipe[1], "g", 1) == 1);
+        close(release_pipe[1]);
+        release_pipe[1] = -1;
+        for (i = 0; i < 500; ++i) {
+            int poll_result = call(socket_path, "voice_history", NULL,
+                                   response, sizeof(response));
+
+            if (poll_result != 0) {
+                fprintf(stderr, "voice_history rejected: %s\n", response);
+                CHECK(poll_result == 0);
+            }
+            if (strstr(response, "\"total\":1") != NULL)
+                break;
+            nanosleep(&delay, NULL);
+        }
+        CHECK(i < 500);
+        value = strstr(response, "\"id\":");
+        CHECK(value != NULL);
+        entry_id = strtoull(value + 5, NULL, 10);
+        CHECK(entry_id > 0);
+        snprintf(args, sizeof(args), "{\"id\":%llu}", entry_id);
+        CHECK(call(socket_path, "voice_history_entry", args,
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"audio\":true") != NULL);
+
+        CHECK(call(socket_path, "voice_log_settings", NULL,
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"audio_count\":1") != NULL);
+        value = strstr(response, "\"audio_bytes\":");
+        CHECK(value != NULL);
+        CHECK(strtoull(value + 14, NULL, 10) > 0);
+
+        /* PUT persists and applies; turning the setting off keeps the files
+           until Clear. */
+        CHECK(call(socket_path, "voice_log_settings",
+                   "{\"keep_audio\":false}",
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"keep_audio\":false") != NULL);
+        CHECK(strstr(response, "\"audio_count\":1") != NULL);
+        config = fopen(config_path, "r");
+        CHECK(config != NULL);
+        config_length = fread(config_text, 1, sizeof(config_text) - 1U, config);
+        fclose(config);
+        CHECK(config_length < sizeof(config_text));
+        config_text[config_length] = '\0';
+        CHECK(strstr(config_text, "\"keep_audio\":false") != NULL);
+        CHECK(call(socket_path, "voice_log_settings",
+                   "{\"keep_audio\":true}",
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"keep_audio\":true") != NULL);
+        config = fopen(config_path, "r");
+        CHECK(config != NULL);
+        config_length = fread(config_text, 1, sizeof(config_text) - 1U, config);
+        fclose(config);
+        CHECK(config_length < sizeof(config_text));
+        config_text[config_length] = '\0';
+        CHECK(strstr(config_text, "\"keep_audio\":true") != NULL);
+
+        /* Filters: path narrows, an explicit unknown value is refused, and
+           wakes=all keeps the default-visible page unchanged here. */
+        CHECK(call(socket_path, "voice_history",
+                   "{\"path\":\"home_assistant\"}",
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"total\":0") != NULL);
+        CHECK(call(socket_path, "voice_history", "{\"path\":\"local\"}",
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"total\":1") != NULL);
+        CHECK(call(socket_path, "voice_history", "{\"path\":\"bogus\"}",
+                   response, sizeof(response)) != 0);
+        CHECK(strstr(response,
+                     "path must be local or home_assistant") != NULL);
+        CHECK(call(socket_path, "voice_history", "{\"status\":\"bogus\"}",
+                   response, sizeof(response)) != 0);
+        CHECK(strstr(response,
+                     "status is not a known turn status") != NULL);
+        CHECK(call(socket_path, "voice_history", "{\"wakes\":\"all\"}",
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"total\":1") != NULL);
+
+        /* Clear removes everything, kept WAVs included. */
+        CHECK(call(socket_path, "voice_history_clear", NULL,
+                   response, sizeof(response)) == 0);
+        CHECK(call(socket_path, "voice_log_settings", NULL,
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"audio_count\":0") != NULL);
+        CHECK(call(socket_path, "voice_history", NULL,
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"total\":0") != NULL);
+
+        kill(agentd_child, SIGTERM);
+        CHECK(waitpid(agentd_child, NULL, 0) == agentd_child);
+        agentd_child = -1;
+        kill(mock_child, SIGTERM);
+        waitpid(mock_child, NULL, 0);
+        mock_child = -1;
+    }
+
+    puts("agentd voice log: keep audio persisted, stored and cleared; filters narrow");
     puts("agentd voice history clear race: cleared in-flight turn stayed "
          "clear while an uncleared turn was kept");
 

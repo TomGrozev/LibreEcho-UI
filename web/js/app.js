@@ -1,8 +1,8 @@
 'use strict';
 const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
 const state={page:'Overview',csrf:'',token:sessionStorage.getItem('libreecho-token')||'',username:sessionStorage.getItem('libreecho-username')||'',authMode:'development-disabled',timer:null,data:{},busy:false,features:{simulation:false},renderGeneration:0,timerViewReady:false};
-const items=[['Overview','home'],['Device','device'],['Users','shield'],['Audio','audio'],['Timers','info'],['Nursery','mic'],['Wake Word','mic'],['Simulation','mic'],['LED & Buttons','sun'],['Network','wifi'],['Bluetooth','bluetooth'],['Privacy','shield'],['Integrations','puzzle'],['System','gear'],['Logs','log'],['About','info']];
-const descriptions={Timers:'View and manage timers and alarms',Overview:'Your LibreEcho at a glance',Device:'Identity, hardware and power controls',Users:'Manage local accounts and access',Audio:'Playback, microphone and volume controls',Nursery:'Listen in on the room and play settling sounds','Wake Word':'Configure local wake-word detection',Simulation:'Speak test phrases into the microphone path','LED & Buttons':'Customise light-ring behaviour and controls',Network:'Wi-Fi, addressing and connectivity',Bluetooth:'Scan, pair and manage nearby devices',Privacy:'Local processing and data retention controls',Integrations:'Connect services and home automation',System:'Updates, backup and advanced settings',Logs:'Diagnostics and troubleshooting',About:'Project, licences and version information'};
+const items=[['Overview','home'],['Device','device'],['Users','shield'],['Audio','audio'],['Timers','info'],['Nursery','mic'],['Wake Word','mic'],['Voice log','log'],['Simulation','mic'],['LED & Buttons','sun'],['Network','wifi'],['Bluetooth','bluetooth'],['Privacy','shield'],['Integrations','puzzle'],['System','gear'],['Logs','log'],['About','info']];
+const descriptions={Timers:'View and manage timers and alarms',Overview:'Your LibreEcho at a glance',Device:'Identity, hardware and power controls',Users:'Manage local accounts and access',Audio:'Playback, microphone and volume controls',Nursery:'Listen in on the room and play settling sounds','Wake Word':'Configure local wake-word detection','Voice log':'What the device heard and did',Simulation:'Speak test phrases into the microphone path','LED & Buttons':'Customise light-ring behaviour and controls',Network:'Wi-Fi, addressing and connectivity',Bluetooth:'Scan, pair and manage nearby devices',Privacy:'Local processing and data retention controls',Integrations:'Connect services and home automation',System:'Updates, backup and advanced settings',Logs:'Diagnostics and troubleshooting',About:'Project, licences and version information'};
 /* A product image may add pages of its own: web/js/target.js, which a target
    overlays, sets LIBREECHO_TARGET_PAGES to [{name, icon, after, description,
    render}].  Each page goes into the menu after the page it names and draws
@@ -1359,13 +1359,13 @@ async function simulationPage(){const generation=state.renderGeneration,page=sta
    </div>
    ${panel('History',`<div class="button-row"><span class="muted" id="sim-count-runs">0 of ${SIM_HISTORY_MAX}</span>`+
      action('Download JSON','sim-download')+action('Clear','sim-clear')+`</div><div id="sim-history"></div>`,'sim-history-panel')}
-   ${voiceHistoryPanel()}
+   ${panel('Voice log',`<p class="muted">Recent voice turns now live on the <a href="/voice-log" id="sim-voice-log-link">Voice log</a> page, with filters, turn detail and kept audio.</p>`)}
    ${specSection()}`;
  const preset=$('#sim-preset'),text=$('#sim-text');
  preset.onchange=()=>{ if(preset.value!=='custom') text.value=SIM_PHRASES[+preset.value][1]; };
  text.oninput=()=>{ preset.value='custom'; };
  simRender();
- bindVoiceHistory();
+ const voiceLogLink=$('#sim-voice-log-link');if(voiceLogLink)voiceLogLink.onclick=e=>{e.preventDefault();showPage('Voice log')};
  $('#sim-download').onclick=()=>{
   const blob=new Blob([JSON.stringify({exported:new Date().toISOString(),
     device:location.host,max_utterance_ms:cap,runs:simHistory()},null,2)],
@@ -2319,7 +2319,7 @@ $('#add-alarm').onclick=()=>{
  content.querySelectorAll('[data-cancel-alarm]').forEach(b=>{b.onclick=()=>del('/alarms/'+b.dataset.cancelAlarm,'Alarm cancelled')});
 content.querySelectorAll('[data-cancel-reminder]').forEach(b=>{b.onclick=()=>del('/timers/'+b.dataset.cancelReminder,'Reminder cancelled')});
  scheduleTimerRefresh()}
-async function render(){(state.renderGeneration=(state.renderGeneration||0)+1);const generation=state.renderGeneration,page=state.page;clearTimeout(state.timer);clearTimeout(state.lampTimer);clearTimeout(state.doaTimer);content.innerHTML='<div class="panel loading">'+tr('status.loading','Loading device state…')+'</div>';try{if(state.page==='Overview')await overview();else if(state.page==='Device')await devicePage();else if(state.page==='Users')await usersPage();else if(state.page==='Audio')await audioPage();else if(state.page==='Timers')await timersPage();else if(state.page==='Nursery')await nurseryPage();else if(state.page==='Wake Word')await wakePage();else if(state.page==='Simulation')await simulationPage();else if(state.page==='LED & Buttons')await ledPage();else if(state.page==='Network')await networkPage();else if(state.page==='Bluetooth')await bluetoothPage();else if(state.page==='Privacy')await privacyPage();else if(state.page==='Integrations'){installIntegrationsExtras();await integrationsPage()}else if(state.page==='System')await systemPage();else if(state.page==='Logs')await logsPage();else if(targetPage(state.page))await targetPage(state.page).render();else await aboutPage()}catch(e){if(generation!==state.renderGeneration||page!==state.page)return;if(document.body.classList.contains('auth-pending'))markStartupUnavailable();errorView(e)}if(generation!==state.renderGeneration||page!==state.page)return;applyCssVars(content);if(state.page==='Overview')state.timer=setTimeout(refreshOverview,5000);else if(state.page==='Audio'||state.page==='LED & Buttons')state.lampTimer=setTimeout(refreshMuteLamp,5000)}
+async function render(){(state.renderGeneration=(state.renderGeneration||0)+1);const generation=state.renderGeneration,page=state.page;clearTimeout(state.timer);clearTimeout(state.lampTimer);clearTimeout(state.doaTimer);content.innerHTML='<div class="panel loading">'+tr('status.loading','Loading device state…')+'</div>';try{if(state.page==='Overview')await overview();else if(state.page==='Device')await devicePage();else if(state.page==='Users')await usersPage();else if(state.page==='Audio')await audioPage();else if(state.page==='Timers')await timersPage();else if(state.page==='Nursery')await nurseryPage();else if(state.page==='Wake Word')await wakePage();else if(state.page==='Voice log')await voiceLogPage();else if(state.page==='Simulation')await simulationPage();else if(state.page==='LED & Buttons')await ledPage();else if(state.page==='Network')await networkPage();else if(state.page==='Bluetooth')await bluetoothPage();else if(state.page==='Privacy')await privacyPage();else if(state.page==='Integrations'){installIntegrationsExtras();await integrationsPage()}else if(state.page==='System')await systemPage();else if(state.page==='Logs')await logsPage();else if(targetPage(state.page))await targetPage(state.page).render();else await aboutPage()}catch(e){if(generation!==state.renderGeneration||page!==state.page)return;if(document.body.classList.contains('auth-pending'))markStartupUnavailable();errorView(e)}if(generation!==state.renderGeneration||page!==state.page)return;applyCssVars(content);if(state.page==='Overview')state.timer=setTimeout(refreshOverview,5000);else if(state.page==='Audio'||state.page==='LED & Buttons')state.lampTimer=setTimeout(refreshMuteLamp,5000)}
 function showPage(name,updateRoute=true){let corrected=false;if(!descriptions[name]||!navItems().some(([n])=>n===name)){name='Overview';corrected=true}if(state.page==='Nursery'&&name!=='Nursery')stopBabyStream();state.page=name;const path='/'+pageSlug(name);
  /* A route to a page that is not in the menu is not a route. Replace it, so a
     reload or a back button does not land on it again. */
@@ -2521,12 +2521,23 @@ function bindRecovery(){
  const stop=$('#recovery-stop');
  if(stop)stop.onclick=()=>post('/network/recovery/stop',{},'Recovery access point stopped');
 }
-/* Recent voice: a short, private, newest-first ring kept on the device. The
-   transcript and reply are fetched only when a turn is opened, and every
-   collection/detail/clear request is generation-scoped so a late response can
-   never overwrite a newer page or a cleared list. */
-const VOICE_HISTORY_MAX=10;
-let voiceHistorySeq=0;
+/* Voice log (#48): agentd's RAM voice history as a page. One record per turn,
+   newest first, from both the local and Home Assistant paths. The ring holds 50
+   records, so the list is fetched page by page; a turn's transcript, reply,
+   scores and audio are fetched only when the owner opens that row. The 5 s
+   refresh re-renders only when the turn list changed and otherwise leaves the
+   open row and its audio alone. It never opens a row by itself, and a row the
+   filters removed takes its detail with it. */
+const VOICE_LOG_REFRESH_MS=5000;
+const VOICE_LOG_MAX_RECORDS=50;
+const VOICE_LOG_STATUSES=['completed','stt_failed','assistant_failed','tts_failed','cancelled','timed_out','rejected','self_wake'];
+const VOICE_LOG_PATHS=[['','All paths'],['home_assistant','Home Assistant'],['local','Local']];
+const VOICE_LOG_STEPS=[['wake_ms','Wake'],['capture_start_ms','Capture started'],['second_stage_ms','Second-stage check'],['end_of_speech_ms','End of speech'],['transcript_ms','Transcript ready'],['first_reply_audio_ms','First reply audio'],['end_of_playback_ms','End of playback']];
+let voiceLogSeq=0;
+let voiceLogOpen=new Map();
+let voiceLogFilter={path:'',status:'',wakes:false};
+let voiceLogAudioUrls=new Map();
+let voiceLogListSignature=null;
 /* The canonical ring (voice_history.c) serializes each turn's moment as an ISO
    8601 `timestamp` with a numeric offset, e.g. "2026-09-30T21:00:12+00:00";
    the pre-0.14 latency alias used `at_ms` (epoch milliseconds) and the local
@@ -2545,58 +2556,260 @@ function voiceTurnStamp(t){
  return Number.isFinite(parsed)?parsed:NaN;
 }
 function voiceTurnTime(t){const v=voiceTurnStamp(t);return Number.isFinite(v)&&v>0?new Date(v).toLocaleTimeString():'—'}
-function voiceTurnPreview(t){return String(t.preview||t.transcript_preview||'').slice(0,80)}
-function voiceTurnStatus(t){return String(t.status||'complete')}
 /* Only the canonical terminal success status reads as success; every other
    status (stt_failed, assistant_failed, tts_failed, timed_out) is a failure and
    a cancelled turn is neutral -- an unrecognised status must never be styled
    green just because it does not match a failure regex. */
 function voiceTurnStatusClass(status){return status==='completed'?'ok':(status==='cancelled'?'neutral':'error')}
-function voiceHistoryRows(turns){
- const list=Array.isArray(turns)?turns.slice():[];
- list.sort((a,b)=>{const av=voiceTurnStamp(a),bv=voiceTurnStamp(b);return (Number.isFinite(bv)?bv:0)-(Number.isFinite(av)?av:0)});
- return list.slice(0,VOICE_HISTORY_MAX);
+function voiceLogPath(offset){
+ let query='offset='+encodeURIComponent(String(offset));
+ if(voiceLogFilter.path)query+='&path='+encodeURIComponent(voiceLogFilter.path);
+ if(voiceLogFilter.status)query+='&status='+encodeURIComponent(voiceLogFilter.status);
+ if(voiceLogFilter.wakes)query+='&wakes=all';
+ return '/assistant/history?'+query;
 }
-function voiceHistoryPanel(){
- return panel('Recent voice',
-  `<p class="muted">Newest first. This is a short, private ring of the last ${VOICE_HISTORY_MAX} voice turns kept on the device; the transcript and reply are fetched only when you open a turn.</p>`+
-  `<div class="button-row">${action('Refresh','voice-refresh')}${action('Clear','voice-clear','danger-btn')}</div>`+
-  `<div id="voice-history" class="voice-history" role="list"><p class="muted">Loading recent voice turns…</p></div>`,'voice-history-panel');
+/* Walk next_offset until it reaches 0. The cap is a guard against a broken
+   pager, not a page size: the ring itself holds 50 records. */
+async function voiceLogFetch(){
+ const turns=[];let offset=0,total=null;
+ for(let page=0;page<VOICE_LOG_MAX_RECORDS&&turns.length<VOICE_LOG_MAX_RECORDS;page++){
+  const data=await api(voiceLogPath(offset));
+  const batch=Array.isArray(data&&data.turns)?data.turns:[];
+  if(page===0){const reported=Number(data&&data.total);total=Number.isFinite(reported)&&reported>=0?reported:null}
+  for(const turn of batch){if(turns.length>=VOICE_LOG_MAX_RECORDS)break;turns.push(turn)}
+  const next=Number(data&&data.next_offset);
+  if(!Number.isFinite(next)||next<=0||next===offset)break;
+  offset=next;
+ }
+ return {turns,total:total===null?turns.length:total};
 }
-async function voiceHistoryLoad(){
- const generation=++voiceHistorySeq,renderGen=state.renderGeneration;
- let h;
- try{h=await api('/assistant/history')}
- catch(e){if(generation!==voiceHistorySeq||state.renderGeneration!==renderGen)return;const b=$('#voice-history');if(b)b.innerHTML=`<p class="error-text">${esc(e.message)}</p>`;return}
- if(generation!==voiceHistorySeq||state.renderGeneration!==renderGen)return;
- const b=$('#voice-history');if(!b)return;
- const turns=voiceHistoryRows(h&&h.turns);
- b.innerHTML=turns.length?turns.map(t=>{const id=esc(t.id);return `<div class="voice-turn" role="listitem" data-id="${id}"><div class="voice-turn-head"><time>${esc(voiceTurnTime(t))}</time><span class="status ${voiceTurnStatusClass(voiceTurnStatus(t))}">${esc(voiceTurnStatus(t))}</span><button class="secondary-btn voice-detail" data-id="${id}">Details</button></div><p class="voice-preview">${esc(voiceTurnPreview(t))||'<span class="muted">No transcript</span>'}</p><div class="voice-detail-body" hidden></div></div>`}).join(''):'<p class="muted">No voice turns recorded yet.</p>';
- $$('.voice-detail',b).forEach(btn=>btn.onclick=()=>voiceHistoryDetail(btn.dataset.id,btn));
+function voiceLogTotalText(data){
+ const shown=Array.isArray(data&&data.turns)?data.turns.length:0;
+ const reported=Number(data&&data.total),total=Number.isFinite(reported)&&reported>=0?reported:shown;
+ return `${total} turn${total===1?'':'s'}${total>shown?` · showing the newest ${shown}`:''}`;
 }
-async function voiceHistoryDetail(id,btn){
- const box=btn&&btn.closest?btn.closest('.voice-turn'):null,body=box&&box.querySelector?box.querySelector('.voice-detail-body'):null;
+function voiceLogStepTime(value){
+ if(value===null||value===undefined||value==='')return '—';
+ const n=Number(value);
+ return Number.isFinite(n)?`${n} ms`:'—';
+}
+function voiceLogScore(value){const n=Number(value);return Number.isFinite(n)?n.toFixed(2):'—'}
+function voiceLogScorePair(value,threshold){return `${voiceLogScore(value)} / ${voiceLogScore(threshold)}`}
+function voiceLogPathLabel(path){return path==='home_assistant'?'Home Assistant':'Local'}
+function voiceLogDetailHtml(d){
+ const steps=d&&d.steps?d.steps:{},scores=d&&d.scores?d.scores:{},id=esc(d&&d.id);
+ const timeline=VOICE_LOG_STEPS.map(([key,label])=>`<li class="${steps[key]===null||steps[key]===undefined?'voice-step-empty':''}"><span class="voice-step-label">${esc(label)}</span><span class="voice-step-time">${esc(voiceLogStepTime(steps[key]))}</span></li>`).join('');
+ const audio=d&&d.audio===true
+  ?`<audio controls preload="none" data-voice-audio="${id}"></audio><a class="secondary-btn action-link" data-voice-download="${id}" href="/api/v1/assistant/history/${encodeURIComponent(String(d.id))}/audio" download="turn-${id}.wav">Download WAV</a><p class="muted voice-detail-note">Kept in RAM only; it disappears on reboot or Clear.</p>`
+  :'<p class="muted voice-detail-note">Audio not kept for this turn.</p>';
+ return `<div class="voice-detail">`+
+  `<div class="voice-detail-top">`+
+   `<section><h4>Timeline</h4><ol class="voice-timeline">${timeline}</ol></section>`+
+   `<section><h4>Scores</h4><dl class="facts">`+
+    (d&&d.status?`<dt>Status</dt><dd>${esc(String(d.status))}</dd>`:'')+
+    `<dt>Wake score</dt><dd>${esc(voiceLogScorePair(scores.first_stage,scores.first_stage_threshold))}</dd>`+
+    `<dt>Second stage</dt><dd>${esc(voiceLogScorePair(scores.second_stage,scores.second_stage_threshold))} · ${esc(String(scores.second_stage_verdict||'none'))}</dd>`+
+    `<dt>Speaker</dt><dd>${esc(String(scores.speaker||'Unknown'))} · ${esc(voiceLogScorePair(scores.speaker_score,scores.speaker_threshold))} · ${esc(String(scores.speaker_outcome||'unknown'))}</dd>`+
+    (scores.playback_active?'<dt>During playback</dt><dd>Yes</dd>':'')+
+   `</dl></section>`+
+  `</div>`+
+  `<div class="voice-detail-words">`+
+   `<section><h4>Transcript</h4><p class="voice-log-text">${esc((d&&d.transcript)||'—')}</p></section>`+
+   `<section><h4>Reply</h4><p class="voice-log-text">${esc((d&&d.response)||'—')}</p></section>`+
+  `</div>`+
+  `<div class="voice-detail-audio"><h4>Audio</h4>${audio}</div>`+
+ `</div>`;
+}
+function voiceLogReleaseAudio(){
+ for(const url of voiceLogAudioUrls.values()){try{URL.revokeObjectURL(url)}catch(_){}}
+ voiceLogAudioUrls.clear();
+}
+/* The audio route is session-authorized, and an <audio> element cannot send the
+   bearer token, so it is fetched like the wake-clip player and handed to the
+   element as a blob URL. */
+async function voiceLogAttachAudio(id,body){
+ const player=body&&body.querySelector?body.querySelector('[data-voice-audio]'):null;
+ if(!player)return;
+ const key=String(id);
+ try{
+  let url=voiceLogAudioUrls.get(key);
+  if(!url){
+   const headers=state.token?{'Authorization':'Bearer '+state.token}:{};
+   const response=await fetch('/api/v1/assistant/history/'+encodeURIComponent(key)+'/audio',{headers});
+   if(!response.ok)throw new Error(`Audio could not be loaded (${response.status})`);
+   url=URL.createObjectURL(await response.blob());
+   voiceLogAudioUrls.set(key,url);
+  }
+  if(player.isConnected===false)return;
+  player.src=url;player.setAttribute('data-blob-url',url);
+  const link=body.querySelector('[data-voice-download]');
+  if(link)link.href=url;
+ }catch(error){
+  const box=body.querySelector('.voice-detail-audio');
+  if(box)box.innerHTML=`<h4>Audio</h4><p class="error-text">${esc(error.message)}</p>`;
+ }
+}
+async function voiceLogDetailInto(id,body,generation,seq){
  if(!body)return;
- const generation=voiceHistorySeq,renderGen=state.renderGeneration;
- body.hidden=false;body.innerHTML='<p class="muted">Loading…</p>';
- let d;
- try{d=await api('/assistant/history/'+encodeURIComponent(id))}
- catch(e){if(generation===voiceHistorySeq&&state.renderGeneration===renderGen&&body.isConnected!==false)body.innerHTML=`<p class="error-text">${esc(e.message)}</p>`;return}
- if(generation!==voiceHistorySeq||state.renderGeneration!==renderGen||body.isConnected===false)return;
- body.innerHTML=`<dl class="facts"><dt>Transcript</dt><dd>${esc(d.transcript||'—')}</dd><dt>Response</dt><dd>${esc(d.response||'—')}</dd><dt>Status</dt><dd>${esc(d.status||'complete')}</dd></dl>`;
+ try{
+  const d=await api('/assistant/history/'+encodeURIComponent(String(id)));
+  if(generation!==state.renderGeneration||seq!==voiceLogSeq||body.isConnected===false)return;
+  body.innerHTML=voiceLogDetailHtml(d);
+  if(d&&d.audio===true)await voiceLogAttachAudio(id,body);
+ }catch(error){
+  if(generation===state.renderGeneration&&seq===voiceLogSeq&&body.isConnected!==false)body.innerHTML=`<p class="error-text">${esc(error.message)}</p>`;
+ }
 }
-async function voiceHistoryClear(){
- const renderGen=state.renderGeneration;voiceHistorySeq++;   /* invalidate in-flight loads and details */
- try{await api('/assistant/history',{method:'DELETE'})}
- catch(e){toast(e.message,true);return}
- if(state.renderGeneration!==renderGen)return;
- const b=$('#voice-history');if(b)b.innerHTML='<p class="muted">No voice turns recorded yet.</p>';
- toast('Recent voice cleared');
+function voiceLogRowHtml(turn){
+ const id=String(turn.id),open=voiceLogOpen.has(id),status=String(turn.status||'completed');
+ const preview=String(turn.transcript_preview??turn.transcript??'');
+ const speaker=turn.scores&&turn.scores.speaker?String(turn.scores.speaker):'';
+ return `<div class="voice-turn voice-log-row" role="listitem" data-id="${esc(id)}">`+
+  `<button type="button" class="voice-log-open" data-id="${esc(id)}" aria-expanded="${open?'true':'false'}">`+
+   `<span class="voice-log-line">`+
+    `<time>${esc(voiceTurnTime(turn))}</time>`+
+    `<span class="voice-log-path">${esc(voiceLogPathLabel(turn.path))}</span>`+
+    `<span class="status ${voiceTurnStatusClass(status)}">${esc(status)}</span>`+
+    `<span class="voice-log-speaker${speaker?'':' muted'}">${esc(speaker||'Unknown speaker')}</span>`+
+    `<span class="voice-log-chevron" aria-hidden="true"></span>`+
+   `</span>`+
+   `<span class="voice-preview">${esc(preview)||'<span class="muted">No transcript</span>'}</span>`+
+  `</button>`+
+  `<div class="voice-detail-body"${open?'':' hidden'}>${open?'<p class="muted">Loading…</p>':''}</div>`+
+ `</div>`;
 }
-function bindVoiceHistory(){
- const refresh=$('#voice-refresh');if(refresh)refresh.onclick=()=>voiceHistoryLoad();
- const clear=$('#voice-clear');if(clear)clear.onclick=()=>voiceHistoryClear();
- voiceHistoryLoad();
+function voiceLogBindRows(generation,seq){
+ const list=$('#voice-log-list');if(!list)return;
+ $$('.voice-log-row',list).forEach(row=>{
+  const button=row.querySelector('.voice-log-open');
+  if(!button)return;
+  const id=String(button.dataset.id);
+  button.onclick=()=>voiceLogToggle(id,row,generation);
+  if(voiceLogOpen.has(id))voiceLogDetailInto(id,row.querySelector('.voice-detail-body'),generation,seq);
+ });
+}
+async function voiceLogToggle(id,row,generation){
+ const body=row&&row.querySelector?row.querySelector('.voice-detail-body'):null;
+ if(!body)return;
+ const button=row.querySelector('.voice-log-open');
+ if(voiceLogOpen.has(id)){
+  voiceLogOpen.delete(id);
+  body.hidden=true;body.innerHTML='';
+  if(button)button.setAttribute('aria-expanded','false');
+  return;
+ }
+ voiceLogOpen.set(id,true);
+ body.hidden=false;
+ if(button)button.setAttribute('aria-expanded','true');
+ body.innerHTML='<p class="muted">Loading…</p>';
+ await voiceLogDetailInto(id,body,generation,voiceLogSeq);
+}
+function voiceLogTurnsSignature(turns){
+ return turns.map(turn=>[turn.id,turn.timestamp,turn.status,turn.path,
+  turn.transcript_preview,turn.scores&&turn.scores.speaker].join('\u0001')).join('\u0002');
+}
+function voiceLogAudioPlaying(){
+ const list=$('#voice-log-list');
+ return !!(list&&$$('audio',list).some(audio=>audio&&audio.paused===false));
+}
+function voiceLogRenderList(data,generation,seq){
+ const total=$('#voice-log-total');if(total)total.textContent=voiceLogTotalText(data);
+ const list=$('#voice-log-list');if(!list)return;
+ const turns=Array.isArray(data&&data.turns)?data.turns:[];
+ const signature=voiceLogTurnsSignature(turns);
+ /* A rebuild replaces every row and its detail, which stops a playing clip.
+    Leave the list alone while the data is unchanged or a clip is playing. */
+ if(signature===voiceLogListSignature)return;
+ if(voiceLogAudioPlaying())return;
+ voiceLogListSignature=signature;
+ const present=new Set(turns.map(t=>String(t.id)));
+ for(const id of Array.from(voiceLogOpen.keys()))if(!present.has(id))voiceLogOpen.delete(id);
+ list.innerHTML=turns.length?turns.map(voiceLogRowHtml).join(''):'<p class="muted">No turns match these filters.</p>';
+ voiceLogBindRows(generation,seq);
+}
+function voiceLogStatsText(settings){
+ if(!settings)return 'Unavailable';
+ const count=Number(settings.audio_count)||0,maxCount=Number(settings.max_count)||0,used=Number(settings.audio_bytes)||0,maxBytes=Number(settings.max_bytes)||0;
+ return `${count}/${maxCount} clips, ${bytes(used)} of ${bytes(maxBytes)}`;
+}
+async function voiceLogClear(generation){
+ if(state.busy)return;
+ if(!confirm('Delete every voice log record and all kept audio? This cannot be undone.'))return;
+ setBusy(true);
+ try{await api('/assistant/history',{method:'DELETE'});toast('Voice log and kept audio cleared')}
+ catch(error){toast(error.message,true);return}
+ finally{setBusy(false)}
+ if(generation!==state.renderGeneration||state.page!=='Voice log')return;
+ await voiceLogReload(generation);
+}
+function voiceLogStale(seq,generation){return seq!==voiceLogSeq||generation!==state.renderGeneration||state.page!=='Voice log'}
+async function voiceLogLoad(generation,seq){
+ const data=await voiceLogFetch();
+ if(voiceLogStale(seq,generation))return;
+ voiceLogRenderList(data,generation,seq);
+}
+async function voiceLogReload(generation=state.renderGeneration){
+ if(generation!==state.renderGeneration||state.page!=='Voice log')return;
+ const seq=++voiceLogSeq,list=$('#voice-log-list');
+ voiceLogListSignature=null;
+ if(list)list.innerHTML='<p class="muted">Loading…</p>';
+ try{await voiceLogLoad(generation,seq)}
+ catch(error){if(!voiceLogStale(seq,generation)){const box=$('#voice-log-list');if(box)box.innerHTML=`<p class="error-text">${esc(error.message)}</p>`}}
+ finally{if(!voiceLogStale(seq,generation))scheduleVoiceLogRefresh(generation)}
+}
+async function voiceLogRefresh(generation=state.renderGeneration){
+ if(generation!==state.renderGeneration||state.page!=='Voice log')return;
+ const seq=++voiceLogSeq;
+ try{await voiceLogLoad(generation,seq)}
+ catch(error){if(!voiceLogStale(seq,generation)){const box=$('#voice-log-list');if(box)box.innerHTML=`<p class="error-text">${esc(error.message)}</p>`}}
+ finally{if(!voiceLogStale(seq,generation))scheduleVoiceLogRefresh(generation)}
+}
+function scheduleVoiceLogRefresh(generation=state.renderGeneration){
+ clearTimeout(state.timer);
+ state.timer=setTimeout(()=>{if(state.page==='Voice log'&&generation===state.renderGeneration)return voiceLogRefresh(generation)},VOICE_LOG_REFRESH_MS);
+}
+function voiceLogBindFilters(generation){
+ const path=$('#voice-log-path');
+ if(path)path.onchange=()=>{voiceLogFilter.path=path.value;return voiceLogReload(generation)};
+ const status=$('#voice-log-status');
+ if(status)status.onchange=()=>{voiceLogFilter.status=status.value;return voiceLogReload(generation)};
+ const wakes=$('#voice-log-wakes');
+ if(wakes)wakes.onchange=()=>{voiceLogFilter.wakes=wakes.checked;return voiceLogReload(generation)};
+}
+async function voiceLogPage(){
+ const generation=state.renderGeneration;
+ voiceLogOpen=new Map();
+ voiceLogFilter={path:'',status:'',wakes:false};
+ const seq=++voiceLogSeq;
+ voiceLogReleaseAudio();
+ voiceLogListSignature=null;
+ let data;
+ try{data=await voiceLogFetch()}
+ catch(error){
+  if(generation!==state.renderGeneration||state.page!=='Voice log')return;
+  errorView(error);
+  return;
+ }
+ if(voiceLogStale(seq,generation))return;
+ content.innerHTML=`<section class="panel setting-panel voice-log-panel">`+
+  `<div class="voice-log-head">`+
+   `<h3>Recent turns</h3>`+
+   `<p class="muted voice-log-count" id="voice-log-total">${esc(voiceLogTotalText(data))}</p>`+
+   `<button type="button" class="danger-btn voice-log-clear" id="voice-log-clear">Clear log</button>`+
+  `</div>`+
+  `<div class="voice-log-filters" role="group" aria-label="Filter turns">`+
+   `<label class="field"><span>Path</span><select id="voice-log-path">${VOICE_LOG_PATHS.map(([value,label])=>opt(value,label,voiceLogFilter.path)).join('')}</select></label>`+
+   `<label class="field"><span>Status</span><select id="voice-log-status">${opt('','All statuses',voiceLogFilter.status)+VOICE_LOG_STATUSES.map(name=>opt(name,name,voiceLogFilter.status)).join('')}</select></label>`+
+   toggle('Show all wakes',voiceLogFilter.wakes,'voice-log-wakes')+
+  `</div>`+
+  `<div id="voice-log-list" class="voice-log-list" role="list">${data.turns.length?data.turns.map(voiceLogRowHtml).join(''):'<p class="muted">No turns match these filters.</p>'}</div>`+
+ `</section>`;
+ voiceLogListSignature=voiceLogTurnsSignature(data.turns);
+ voiceLogBindFilters(generation);
+ const clear=$('#voice-log-clear');
+ if(clear)clear.onclick=()=>voiceLogClear(generation);
+ voiceLogBindRows(generation,seq);
+ scheduleVoiceLogRefresh(generation);
 }
 if(location.hash.length>1){const legacy=decodeURIComponent(location.hash.slice(1));if(items.some(([n])=>pageSlug(n)===legacy)||pageAliases[legacy])history.replaceState(null,'','/'+legacy);}
 api('/config').then(async c=>{state.csrf=c.csrf_token;await ensureAuth(c);return Promise.all([api('/status'),api('/device'),api('/system/update').catch(()=>({supported:false,check_status:'not-checked'})),api('/system/features').catch(()=>({simulation:false}))])}).then(async([s,d,ota,features])=>{applyFeatures(features);updateVersionDisplay(d,ota);setDeviceName(d);/* The widget is shell state, so a deep link gets it from this response rather than from a second request or from a later visit to Overview. */renderSidebarStatus(s);await showPage(pageFromLocation(),false);document.body.classList.remove('auth-pending')}).catch(error=>{if(state.authMode==='users'||state.authMode==='bearer-token')redirectToLogin();else{markStartupUnavailable();document.body.classList.remove('auth-pending');errorView(error)}});

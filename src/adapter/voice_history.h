@@ -203,17 +203,36 @@ const char *le_voice_turn_status_name(int status);
 const char *le_voice_turn_status_reason(int status);
 int le_voice_turn_status_valid(int status);
 
-/* Paged collection, newest first. offset is the number of newest records
- * already returned. Fills whole records (metadata plus bounded transcript and
- * reply previews) until the next one would not fit; *next_offset is 0 when the
- * last record was returned. Returns the body length or -1 when even one record
- * cannot fit. */
+/* Filter for the paged collection. path and status are an enum value or -1
+ * for "any". An explicit status always wins; otherwise wakes_all selects
+ * whether rejected wakes and self-wakes are included (they are hidden by
+ * default). */
+struct le_voice_history_filter {
+    int path;      /* enum le_voice_log_path, or -1 */
+    int status;    /* enum le_voice_turn_status, or -1 */
+    int wakes_all;
+};
+
+/* Paged collection, newest first. offset is the number of newest matching
+ * records already returned. Fills whole records (metadata plus bounded
+ * transcript and reply previews) until the next one would not fit;
+ * *next_offset is 0 when the last matching record was returned. Returns the
+ * body length or -1 when even one record cannot fit. A NULL filter keeps every
+ * record, matching the unfiltered page. */
 int le_voice_history_serialize_page(const struct le_voice_history *history,
                                     unsigned offset, char *out, size_t size,
                                     unsigned *next_offset);
+int le_voice_history_serialize_filtered_page(
+    const struct le_voice_history *history, unsigned offset,
+    const struct le_voice_history_filter *filter, char *out, size_t size,
+    unsigned *next_offset);
 /* -1 when the id is unknown, -2 when the buffer cannot hold the bounded
  * record. */
 int le_voice_history_serialize_entry(const struct le_voice_history *history,
                                      uint64_t id, char *out, size_t size);
+/* Detail entry plus "audio":true|false; audio < 0 omits the field. */
+int le_voice_history_serialize_entry_audio(const struct le_voice_history *history,
+                                           uint64_t id, int audio, char *out,
+                                           size_t size);
 
 #endif

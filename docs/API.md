@@ -1206,6 +1206,50 @@ on the last page. Transcripts and replies are RAM only. The detail entry at
 `GET /api/v1/assistant/history/{id}` is the same turn object with `transcript`
 and `response` in place of the two preview keys.
 
+Three optional filters narrow the collection. Each value is validated before
+the request reaches `agentd`; an unknown or empty value returns `400` with the
+JSON error envelope.
+
+- `path=local|home_assistant`
+- `status=completed|stt_failed|assistant_failed|tts_failed|cancelled|timed_out|rejected|self_wake`
+- `wakes=all` includes rejected wakes and self-wakes, which are hidden by
+  default. An explicit `status=` overrides that default hide.
+
+`total` and `next_offset` describe the filtered collection, so a filter that
+matches nothing returns `total: 0` and `next_offset: 0`.
+
+#### GET /api/v1/assistant/history/{id}/audio
+
+Streams the kept WAV for one turn as `audio/wav`, with `Content-Length`,
+`Content-Disposition: inline; filename="turn-<10 digits>-0000.wav"` and
+`Cache-Control: no-store`. The route is session-authorized like every other
+API read. The id must be a positive decimal integer of at most 20 digits; an
+unknown id, a non-numeric id or a traversal-shaped id returns `404` with the
+JSON error envelope. Audio exists only when Keep audio was on when the turn
+was recorded, and only for the newest 10 turns.
+
+#### GET /api/v1/assistant/voice-log
+
+Reports the Keep audio setting and the current turn-audio store:
+`keep_audio`, `audio_count`, `audio_bytes`, `max_count` (10), `max_bytes`
+(8388608), `max_samples` (480000) and `sample_rate` (16000).
+
+#### PUT /api/v1/assistant/voice-log
+
+Turns Keep audio on or off. Requires `X-LibreEcho-CSRF` (`403` without it) and
+accepts exactly one top-level boolean:
+
+```json
+{ "keep_audio": true }
+```
+
+A non-boolean value, an extra key, an empty object or a non-object body returns
+`400`. The response is the settings snapshot from
+`GET /api/v1/assistant/voice-log`, so a writer sees the new state and the
+current store counts. Kept audio is 16 kHz mono WAV in RAM only (tmpfs under
+`/run`), starting 1.5 s before the wake and capped at 30 s, the newest 10
+turns and 8 MiB. A reboot or a history Clear removes it.
+
 The JSON below is the **legacy latency shape**, still served unchanged at
 `GET /api/v1/assistant/latency`:
 
@@ -3692,11 +3736,21 @@ recovery routes included) bypasses the management auth/CSRF gate.
 
 ### Voice history
 - `GET /api/v1/assistant/history` -> `voice_history` collection (capacity 50,
-  `history_generation`, `transcript_preview`/`response_preview`).
+  `history_generation`, `transcript_preview`/`response_preview`) with the
+  `path`, `status` and `wakes` filters; rejected and self-wakes are hidden
+  unless `wakes=all` or an explicit `status` is given.
 - `GET /api/v1/assistant/history/{id}` -> `voice_history_entry` (bounded full
-  `transcript`/`response`); a non-numeric or unknown id is `404`.
-- `DELETE /api/v1/assistant/history` -> `voice_history_clear` (requires CSRF).
-- `POST /api/v1/assistant/history/clear` -> `history_clear` (clears both rings).
+  `transcript`/`response`, plus `audio` when the detail was requested); a
+  non-numeric or unknown id is `404`.
+- `GET /api/v1/assistant/history/{id}/audio` -> the kept `audio/wav` body, or
+  `404` when no audio was kept for that id.
+- `DELETE /api/v1/assistant/history` -> `voice_history_clear` (requires CSRF);
+  it also removes every kept turn WAV.
+- `POST /api/v1/assistant/history/clear` -> `history_clear` (clears both rings
+  and the kept turn audio).
+- `GET`/`PUT /api/v1/assistant/voice-log` -> `voice_log_settings`: the Keep
+  audio switch and store bounds; PUT takes only `{"keep_audio":bool}` and
+  requires CSRF.
 - `GET /api/v1/assistant/latency` -> the unchanged legacy latency history
   (twelve timing-only records) the Simulation page depends on.
 

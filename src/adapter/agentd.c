@@ -7,6 +7,7 @@
 #include "llm_store.h"
 #include "voice_pipeline.h"
 #include "voice_history.h"
+#include "voice_turn_audio.h"
 #include "voice_playback.h"
 #include "voice_whisper.h"
 #include "timer_intent.h"
@@ -100,6 +101,12 @@ struct agent_config {
      * without the wake word having been said.
      */
     int stop_without_wake;
+    /*
+     * Keep audio for the voice log: the opt-in debug setting that keeps the
+     * audio of a turn from the pre-wake window to the end of the command in
+     * RAM only. Off by default; enabling allocates the capture ring once.
+     */
+    int keep_audio;
 };
 
 struct agent_state {
@@ -208,6 +215,19 @@ struct agent_state {
     char stop_text[128];
     int stop_engine_on_device;
     uint64_t stop_engine_checked_ms;
+    /*
+     * The audio of the turn that just closed, held until its record id exists.
+     * The pipeline callback runs on the capture thread and can beat the
+     * dispatch thread that stores the record, so the samples are copied into
+     * this fixed buffer and written when either side learns the other.
+     * Allocated once when Keep audio is enabled, never per turn.
+     */
+    pthread_mutex_t turn_audio_mutex;
+    int16_t *pending_turn_audio;
+    size_t pending_turn_audio_samples;
+    uint64_t pending_turn_audio_wake_ms;
+    uint64_t pending_turn_audio_record_id;
+    uint64_t pending_turn_audio_record_wake_ms;
 };
 
 static volatile sig_atomic_t running = 1;
@@ -296,6 +316,9 @@ static const char *auth_state_name(enum auth_state state)
 
 static void build_turn_prompt(struct agent_state *state, char *out,
                               size_t size);
+static void clear_turn_audio(struct agent_state *state);
+static int agent_apply_keep_audio(struct agent_state *state, int enabled);
+static int voice_status_from_name(const char *name);
 static int save_history_state(const struct agent_state *state,
                               unsigned long long generation,
                               const struct turn_record *records,
@@ -395,12 +418,13 @@ static int save_config(const struct agent_state *state)
         "\"latitude\":\"%s\",\"longitude\":\"%s\","
         "\"weather_provider\":\"%s\","
         "\"clock_format\":\"%s\","
-        "\"stop_without_wake\":%s}\n",
+        "\"stop_without_wake\":%s,\"keep_audio\":%s}\n",
         state->config.enabled ? "true" : "false", state->config.provider,
         model, prompt, location, state->config.latitude,
         state->config.longitude, state->config.weather_provider,
         state->config.clock_format,
-        state->config.stop_without_wake ? "true" : "false");
+        state->config.stop_without_wake ? "true" : "false",
+        state->config.keep_audio ? "true" : "false");
     return length > 0 && length < (int)sizeof(json)
         ? config_write_atomic(state->config_path, json, (size_t)length)
         : -1;
@@ -420,6 +444,8 @@ static void load_config(struct agent_state *state)
         state->config.enabled = enabled;
     if (json_get_bool(json, "stop_without_wake", &enabled) > 0)
         state->config.stop_without_wake = enabled;
+    if (json_get_bool(json, "keep_audio", &enabled) > 0)
+        state->config.keep_audio = enabled;
     (void)json_get_string(json, "model", state->config.model,
                           sizeof(state->config.model));
     (void)json_get_string(json, "prompt", state->config.prompt,
@@ -998,6 +1024,9 @@ static int command_history_clear(struct agent_state *state, int client_fd,
     le_voice_history_clear(&state->voice_history);
     state->turn_history_id = 0;
     pthread_mutex_unlock(&state->metrics_mutex);
+    /* A reboot-clear removes the kept WAVs too, and any turn still in flight
+       cannot write them back. */
+    clear_turn_audio(state);
     return respond(client_fd, id, 1, "{}");
 }
 
@@ -1011,20 +1040,54 @@ static int command_history_clear(struct agent_state *state, int client_fd,
 static int command_voice_history(struct agent_state *state, const char *args,
                                  int client_fd, unsigned long id)
 {
+    struct le_voice_history_filter filter = { -1, -1, 0 };
     char body[LE_ADAPTER_MSG_MAX];
+    char value[32];
     long long requested = 0;
     unsigned offset = 0;
     unsigned next_offset = 0;
+    int parsed;
     int length;
 
-    if (args && json_get_int64(args, "offset", &requested) > 0) {
-        if (requested < 0 || (unsigned long long)requested > UINT_MAX)
-            return respond(client_fd, id, 0, "offset is out of range");
-        offset = (unsigned)requested;
+    if (args) {
+        parsed = json_get_string(args, "path", value, sizeof(value));
+        if (parsed < 0)
+            return respond(client_fd, id, 0, "path must be a string");
+        if (parsed > 0) {
+            if (!strcmp(value, "local"))
+                filter.path = LE_VOICE_PATH_LOCAL;
+            else if (!strcmp(value, "home_assistant"))
+                filter.path = LE_VOICE_PATH_HOME_ASSISTANT;
+            else
+                return respond(client_fd, id, 0,
+                               "path must be local or home_assistant");
+        }
+        parsed = json_get_string(args, "status", value, sizeof(value));
+        if (parsed < 0)
+            return respond(client_fd, id, 0, "status must be a string");
+        if (parsed > 0) {
+            filter.status = voice_status_from_name(value);
+            if (filter.status < 0)
+                return respond(client_fd, id, 0,
+                               "status is not a known turn status");
+        }
+        parsed = json_get_string(args, "wakes", value, sizeof(value));
+        if (parsed < 0)
+            return respond(client_fd, id, 0, "wakes must be a string");
+        if (parsed > 0) {
+            if (strcmp(value, "all"))
+                return respond(client_fd, id, 0, "wakes must be all");
+            filter.wakes_all = 1;
+        }
+        if (json_get_int64(args, "offset", &requested) > 0) {
+            if (requested < 0 || (unsigned long long)requested > UINT_MAX)
+                return respond(client_fd, id, 0, "offset is out of range");
+            offset = (unsigned)requested;
+        }
     }
     pthread_mutex_lock(&state->metrics_mutex);
-    length = le_voice_history_serialize_page(
-        &state->voice_history, offset, body,
+    length = le_voice_history_serialize_filtered_page(
+        &state->voice_history, offset, &filter, body,
         sizeof(body) - 128U, &next_offset);
     pthread_mutex_unlock(&state->metrics_mutex);
     if (length < 0)
@@ -1086,6 +1149,20 @@ static int ha_voice_status(const char *name)
     if (!strcmp(name, "tts_failed"))
         return LE_VOICE_TURN_TTS_FAILED;
     return LE_VOICE_TURN_NONE;
+}
+
+/* The whole published status vocabulary, for the collection filter. The enum
+ * is contiguous from COMPLETED to SELF_WAKE; a new status must join that span
+ * or this loop misses it. */
+static int voice_status_from_name(const char *name)
+{
+    int status;
+
+    for (status = LE_VOICE_TURN_COMPLETED;
+         status <= LE_VOICE_TURN_SELF_WAKE; ++status)
+        if (!strcmp(le_voice_turn_status_name(status), name))
+            return status;
+    return -1;
 }
 
 /*
@@ -1209,18 +1286,74 @@ static int command_voice_history_entry(struct agent_state *state,
 {
     char body[LE_ADAPTER_MSG_MAX];
     long long requested;
+    int audio;
     int length;
 
     if (!args || json_get_int64(args, "id", &requested) < 1 || requested <= 0)
         return respond(client_fd, id, 0, "id is required");
+    /* The kept WAV is the truth: a cleared or pruned file reports no audio. */
+    audio = le_voice_turn_audio_exists(le_voice_turn_audio_directory(),
+                                       (uint64_t)requested) ? 1 : 0;
     pthread_mutex_lock(&state->metrics_mutex);
-    length = le_voice_history_serialize_entry(
-        &state->voice_history, (uint64_t)requested, body, sizeof(body));
+    length = le_voice_history_serialize_entry_audio(
+        &state->voice_history, (uint64_t)requested, audio, body, sizeof(body));
     pthread_mutex_unlock(&state->metrics_mutex);
     if (length == -1)
         return respond(client_fd, id, 0, "history entry not found");
     if (length < 0)
         return respond(client_fd, id, 0, "history entry too large");
+    return respond(client_fd, id, 1, body);
+}
+
+/* Remove kept turn audio and whatever the handshake still holds. Serialised
+ * on turn_audio_mutex so a completing turn cannot write behind the clear. */
+static void clear_turn_audio(struct agent_state *state)
+{
+    pthread_mutex_lock(&state->turn_audio_mutex);
+    state->pending_turn_audio_samples = 0;
+    state->pending_turn_audio_wake_ms = 0;
+    state->pending_turn_audio_record_id = 0;
+    state->pending_turn_audio_record_wake_ms = 0;
+    (void)le_voice_turn_audio_clear(le_voice_turn_audio_directory());
+    pthread_mutex_unlock(&state->turn_audio_mutex);
+}
+
+/* Voice-log settings: no args reads, {"keep_audio":bool} persists and applies
+ * to the running pipeline. The stats are the kept files, not the setting. */
+static int command_voice_log_settings(struct agent_state *state,
+                                      const char *args, int client_fd,
+                                      unsigned long id)
+{
+    struct le_voice_turn_audio_stats stats;
+    char body[256];
+    int boolean;
+    int parsed;
+    int length;
+
+    parsed = json_get_bool(args, "keep_audio", &boolean);
+    if (parsed < 0)
+        return respond(client_fd, id, 0, "keep_audio must be a boolean");
+    if (parsed > 0) {
+        if (agent_apply_keep_audio(state, boolean) < 0)
+            return respond(client_fd, id, 0, "unable to enable keep audio");
+        if (save_config(state) < 0)
+            return respond(client_fd, id, 0,
+                           "unable to save agent configuration");
+    }
+    if (le_voice_turn_audio_stats(le_voice_turn_audio_directory(),
+                                  &stats) < 0)
+        return respond(client_fd, id, 0, "unable to read kept turn audio");
+    length = snprintf(
+        body, sizeof(body),
+        "{\"keep_audio\":%s,\"audio_count\":%u,\"audio_bytes\":%llu,"
+        "\"max_count\":%u,\"max_bytes\":%u,\"max_samples\":%u,"
+        "\"sample_rate\":%u}",
+        state->config.keep_audio ? "true" : "false", stats.count,
+        stats.bytes, LE_VOICE_TURN_AUDIO_MAX_COUNT,
+        LE_VOICE_TURN_AUDIO_MAX_BYTES, LE_VOICE_TURN_AUDIO_MAX_SAMPLES,
+        LE_VOICE_TURN_AUDIO_SAMPLE_RATE);
+    if (length <= 0 || length >= (int)sizeof(body))
+        return respond(client_fd, id, 0, "voice log settings too large");
     return respond(client_fd, id, 1, body);
 }
 
@@ -1231,6 +1364,7 @@ static int command_voice_history_clear(struct agent_state *state, int client_fd,
     le_voice_history_clear(&state->voice_history);
     state->turn_history_id = 0;
     pthread_mutex_unlock(&state->metrics_mutex);
+    clear_turn_audio(state);
     return respond(client_fd, id, 1, "{}");
 }
 
@@ -2262,6 +2396,122 @@ static int32_t step_from_u64(uint64_t ms)
     return ms > (uint64_t)INT32_MAX ? INT32_MAX : (int32_t)ms;
 }
 
+/*
+ * Pending turn audio. The pipeline reports a turn's audio on the capture
+ * thread at the same moment the dispatch thread stores the record, so either
+ * side can arrive first. The samples are held in a fixed buffer allocated once
+ * with Keep audio and handed over by whichever side completes the pair.
+ * turn_audio_mutex may nest inside metrics_mutex, never the reverse.
+ */
+/* Caller holds turn_audio_mutex. */
+static void turn_audio_reset_pending(struct agent_state *state)
+{
+    state->pending_turn_audio_samples = 0;
+    state->pending_turn_audio_wake_ms = 0;
+    state->pending_turn_audio_record_id = 0;
+    state->pending_turn_audio_record_wake_ms = 0;
+}
+
+static void turn_audio_discard_pending(struct agent_state *state)
+{
+    pthread_mutex_lock(&state->turn_audio_mutex);
+    turn_audio_reset_pending(state);
+    pthread_mutex_unlock(&state->turn_audio_mutex);
+}
+
+/* A record is stored: attach audio already waiting for it, otherwise leave the
+ * id for the pipeline callback. wake_ms keeps a late record from adopting the
+ * audio of a newer turn. */
+static void turn_audio_attach_record(struct agent_state *state,
+                                     uint64_t record_id, uint64_t wake_ms)
+{
+    if (!record_id)
+        return;
+    pthread_mutex_lock(&state->turn_audio_mutex);
+    if (state->pending_turn_audio_samples && state->pending_turn_audio &&
+        !(state->pending_turn_audio_wake_ms && wake_ms &&
+          state->pending_turn_audio_wake_ms > wake_ms)) {
+        (void)le_voice_turn_audio_store_samples(
+            le_voice_turn_audio_directory(), record_id,
+            state->pending_turn_audio, state->pending_turn_audio_samples);
+        turn_audio_reset_pending(state);
+    } else {
+        state->pending_turn_audio_record_id = record_id;
+        state->pending_turn_audio_record_wake_ms = wake_ms;
+    }
+    pthread_mutex_unlock(&state->turn_audio_mutex);
+}
+
+/* Finished-turn audio from the pipeline. Runs on the capture thread. */
+static void voice_turn_audio(void *context,
+                             const struct le_voice_turn_audio *audio,
+                             uint64_t wake_ms)
+{
+    struct agent_state *state = context;
+    uint64_t record_id;
+    int store_now;
+    size_t copied = 0;
+
+    if (!audio)
+        return;
+    pthread_mutex_lock(&state->turn_audio_mutex);
+    if (!state->pending_turn_audio) {
+        pthread_mutex_unlock(&state->turn_audio_mutex);
+        return;
+    }
+    record_id = state->pending_turn_audio_record_id;
+    /* A record older than this audio belongs to an earlier turn: do not let
+     * its id claim the newer samples. */
+    store_now = record_id &&
+        !(state->pending_turn_audio_record_wake_ms && wake_ms &&
+          state->pending_turn_audio_record_wake_ms > wake_ms);
+    if (store_now) {
+        (void)le_voice_turn_audio_store(audio, record_id);
+        state->pending_turn_audio_samples = 0;
+        state->pending_turn_audio_wake_ms = 0;
+    } else {
+        copied = le_voice_turn_audio_snapshot(
+            audio, state->pending_turn_audio, LE_VOICE_TURN_AUDIO_MAX_SAMPLES);
+        state->pending_turn_audio_samples = copied;
+        state->pending_turn_audio_wake_ms = copied ? wake_ms : 0;
+    }
+    state->pending_turn_audio_record_id = 0;
+    state->pending_turn_audio_record_wake_ms = 0;
+    pthread_mutex_unlock(&state->turn_audio_mutex);
+}
+
+/* Enable or disable Keep audio on the running pipeline and reserve the
+ * handover buffer. Off allocates and writes nothing. */
+static int agent_apply_keep_audio(struct agent_state *state, int enabled)
+{
+    if (enabled) {
+        if (!state->pending_turn_audio) {
+            int16_t *buffer = malloc(
+                sizeof(*buffer) * (size_t)LE_VOICE_TURN_AUDIO_MAX_SAMPLES);
+
+            if (!buffer)
+                return -1;
+            pthread_mutex_lock(&state->turn_audio_mutex);
+            if (!state->pending_turn_audio) {
+                state->pending_turn_audio = buffer;
+                buffer = NULL;
+            }
+            pthread_mutex_unlock(&state->turn_audio_mutex);
+            free(buffer);
+        }
+        le_voice_pipeline_set_keep_audio(state->voice_pipeline, 1);
+    } else {
+        le_voice_pipeline_set_keep_audio(state->voice_pipeline, 0);
+        pthread_mutex_lock(&state->turn_audio_mutex);
+        free(state->pending_turn_audio);
+        state->pending_turn_audio = NULL;
+        turn_audio_reset_pending(state);
+        pthread_mutex_unlock(&state->turn_audio_mutex);
+    }
+    state->config.keep_audio = enabled ? 1 : 0;
+    return 0;
+}
+
 /* A wake opens a conversation; its follow-ups reuse the id and advance the
  * index.  The id guard means a follow-up only reuses the conversation after
  * a wake opened one, so a stray follow-up still stands alone. */
@@ -2354,8 +2604,15 @@ static void record_voice_turn(struct agent_state *state, int status,
     }
     added = le_voice_history_add(&state->voice_history, generation, &record);
     state->turn_history_generation = generation;
-    state->turn_history_id = added == 1
-        ? le_voice_history_at(&state->voice_history, 0)->id : 0;
+    if (added == 1) {
+        uint64_t record_id =
+            le_voice_history_at(&state->voice_history, 0)->id;
+
+        state->turn_history_id = record_id;
+        turn_audio_attach_record(state, record_id, state->turn_wake_ms);
+    } else {
+        state->turn_history_id = 0;
+    }
     /* The turn ends here unless a reply plays, in which case the playback
        thread sets the remaining steps and clears it; the next wake also
        replaces turn_wake_ms, so a turn whose reply never plays is harmless. */
@@ -2390,6 +2647,9 @@ static void voice_turn_begin(void *context, const struct le_voice_wake *wake)
     state->turn_wake_valid = 1;
     state->turn_end_of_playback_ms = 0;
     state->turn_playback_end_recorded = 0;
+    /* A new turn owns fresh audio and a fresh record: whatever was still
+     * waiting belongs to a turn that never completed. */
+    turn_audio_discard_pending(state);
     state->turn_history_generation =
         le_voice_history_generation(&state->voice_history);
     state->turn_history_id = 0;
@@ -2406,6 +2666,7 @@ static void voice_outcome(void *context,
 {
     struct agent_state *state = context;
     struct le_voice_turn_record record;
+    int added;
 
     memset(&record, 0, sizeof(record));
     empty_steps(&record.steps);
@@ -2429,9 +2690,18 @@ static void voice_outcome(void *context,
      * that landed while the turn was in flight must keep its failure out of
      * the freshly cleared ring.
      */
-    (void)le_voice_history_add(
+    added = le_voice_history_add(
         &state->voice_history,
         state->turn_history_generation, &record);
+    if (added == 1) {
+        uint64_t record_id =
+            le_voice_history_at(&state->voice_history, 0)->id;
+
+        state->turn_history_id = record_id;
+        turn_audio_attach_record(state, record_id, state->turn_wake_ms);
+    } else {
+        state->turn_history_id = 0;
+    }
     state->turn_wake_valid = 0;
     pthread_mutex_unlock(&state->metrics_mutex);
     le_log_info("agentd: voice turn %s before transcript follow_up=%s",
@@ -3045,6 +3315,8 @@ static void handle_client(struct agent_state *state, int client_fd)
         (void)command_logout(state, client_fd, id);
     else if (!strcmp(command, "configure"))
         (void)command_configure(state, args, client_fd, id);
+    else if (!strcmp(command, "voice_log_settings"))
+        (void)command_voice_log_settings(state, args, client_fd, id);
     else if (!strcmp(command, "respond"))
         (void)command_respond(state, args, client_fd, id);
     else
@@ -3225,13 +3497,20 @@ int main(int argc, char **argv)
         pthread_mutex_destroy(&state.control_mutex);
         return 1;
     }
+    if (pthread_mutex_init(&state.turn_audio_mutex, NULL) != 0) {
+        pthread_mutex_destroy(&state.metrics_mutex);
+        pthread_mutex_destroy(&state.control_mutex);
+        return 1;
+    }
     if (pthread_mutex_init(&client_mutex, NULL) != 0) {
+        pthread_mutex_destroy(&state.turn_audio_mutex);
         pthread_mutex_destroy(&state.metrics_mutex);
         pthread_mutex_destroy(&state.control_mutex);
         return 1;
     }
     if (sem_init(&client_slots, 0, LE_AGENT_CLIENT_WORKERS) != 0) {
         pthread_mutex_destroy(&client_mutex);
+        pthread_mutex_destroy(&state.turn_audio_mutex);
         pthread_mutex_destroy(&state.metrics_mutex);
         pthread_mutex_destroy(&state.control_mutex);
         return 1;
@@ -3258,6 +3537,15 @@ int main(int argc, char **argv)
         state.voice_pipeline, voice_outcome, &state);
     le_voice_pipeline_set_turn_begin_callback(
         state.voice_pipeline, voice_turn_begin, &state);
+    /* Register the sink before enabling capture so no finished turn is lost. */
+    le_voice_pipeline_set_turn_audio_callback(
+        state.voice_pipeline, voice_turn_audio, &state);
+    if (agent_apply_keep_audio(&state, state.config.keep_audio) < 0) {
+        le_log_warn("agentd: keep audio unavailable (out of memory)");
+        state.config.keep_audio = 0;
+    }
+    if (state.config.keep_audio)
+        le_log_info("agentd: voice log keeps turn audio");
     if (pthread_mutex_init(&state.stop_mutex, NULL) == 0) {
         if (pthread_cond_init(&state.stop_ready, NULL) == 0) {
             if (pthread_create(&state.stop_thread, NULL,
@@ -3377,6 +3665,9 @@ int main(int argc, char **argv)
     le_voice_playback_stop(&state.playback);
     le_llm_credentials_clear(&state.credentials);
     memset(&state.auth, 0, sizeof(state.auth));
+    free(state.pending_turn_audio);
+    state.pending_turn_audio = NULL;
+    pthread_mutex_destroy(&state.turn_audio_mutex);
     pthread_mutex_destroy(&state.metrics_mutex);
     pthread_mutex_destroy(&state.control_mutex);
     return running ? 1 : 0;
@@ -3384,6 +3675,8 @@ int main(int argc, char **argv)
 fail_mutex:
     sem_destroy(&client_slots);
     pthread_mutex_destroy(&client_mutex);
+    free(state.pending_turn_audio);
+    pthread_mutex_destroy(&state.turn_audio_mutex);
     pthread_mutex_destroy(&state.metrics_mutex);
     pthread_mutex_destroy(&state.control_mutex);
     return 1;
