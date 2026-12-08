@@ -1194,12 +1194,17 @@ audio leaves the device only during an active conversation. The request requires
 > "Feature-batch additions (0.14)" for `{id}`, `DELETE` and the preserved
 > latency alias at `GET /api/v1/assistant/latency`.
 
-Returns the canonical private voice-turn ring from `agentd`: at most `capacity`
-(10) newest records with `history_generation`, `count`, `preview_chars` and
-per-turn `id`, `timestamp`, `status`, `transcript_preview`, `response_preview`,
-truncation flags, stored lengths, timings and a fixed `error` reason. Transcripts
-and replies are RAM only. The JSON below is the **legacy latency shape**, still
-served unchanged at `GET /api/v1/assistant/latency`:
+Returns one page of the canonical private voice-turn store from `agentd`,
+newest first: `capacity` (50), `text_window` (10), `total`, `offset`,
+`next_offset`, `history_generation` and whole `turns` with `id`,
+`conversation_id`, `turn_index`, `kind`, `path`, `status`, `steps`, `scores`,
+bounded transcript and reply previews, and a fixed `error` reason. Only the
+newest `text_window` turns keep their text. Pass `?offset=N` (the number of
+newest turns already returned, 0 when omitted) to continue; `next_offset` is 0
+on the last page. Transcripts and replies are RAM only.
+
+The JSON below is the **legacy latency shape**, still served unchanged at
+`GET /api/v1/assistant/latency`:
 
 ```json
 {

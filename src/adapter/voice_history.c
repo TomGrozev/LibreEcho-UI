@@ -16,7 +16,15 @@ void le_voice_history_init(struct le_voice_history *history)
         return;
     memset(history, 0, sizeof(*history));
     history->next_id = 1;
+    history->next_conversation_id = 1;
     history->generation = 1;
+}
+
+uint64_t le_voice_history_new_conversation(struct le_voice_history *history)
+{
+    /* Stub: the build allocates from next_conversation_id. */
+    (void)history;
+    return 0;
 }
 
 unsigned long long le_voice_history_generation(
@@ -75,7 +83,7 @@ const struct le_voice_turn_record *le_voice_history_find(
 int le_voice_turn_status_valid(int status)
 {
     return status >= LE_VOICE_TURN_COMPLETED &&
-           status <= LE_VOICE_TURN_TIMED_OUT;
+           status <= LE_VOICE_TURN_SELF_WAKE;
 }
 
 const char *le_voice_turn_status_name(int status)
@@ -87,6 +95,8 @@ const char *le_voice_turn_status_name(int status)
     case LE_VOICE_TURN_TTS_FAILED: return "tts_failed";
     case LE_VOICE_TURN_CANCELLED: return "cancelled";
     case LE_VOICE_TURN_TIMED_OUT: return "timed_out";
+    case LE_VOICE_TURN_REJECTED: return "rejected";
+    case LE_VOICE_TURN_SELF_WAKE: return "self_wake";
     default: return "unknown";
     }
 }
@@ -99,6 +109,8 @@ const char *le_voice_turn_status_reason(int status)
     case LE_VOICE_TURN_TTS_FAILED: return "speech playback failed";
     case LE_VOICE_TURN_CANCELLED: return "cancelled";
     case LE_VOICE_TURN_TIMED_OUT: return "timed out";
+    case LE_VOICE_TURN_REJECTED: return "rejected";
+    case LE_VOICE_TURN_SELF_WAKE: return "the reply was heard as a wake";
     default: return NULL;
     }
 }
@@ -254,6 +266,13 @@ int le_voice_history_add(struct le_voice_history *history,
     slot->id = history->next_id;
     if (++history->next_id == 0)
         history->next_id = 1;
+    slot->conversation_id = record->conversation_id;
+    slot->turn_index = record->turn_index;
+    slot->kind = record->kind;
+    slot->path = record->path;
+    /* Steps start empty; the caller fills each stage it measured. */
+    slot->steps = record->steps;
+    slot->scores = record->scores;
     snprintf(slot->request_id, sizeof(slot->request_id), "%s",
              record->request_id);
     if (record->timestamp[0])
@@ -280,13 +299,36 @@ int le_voice_history_add(struct le_voice_history *history,
         if (reason)
             snprintf(slot->reason, sizeof(slot->reason), "%s", reason);
     }
-    slot->stt_ms = record->stt_ms;
-    slot->assistant_ms = record->assistant_ms;
-    slot->tts_ms = record->tts_ms;
     history->next = (history->next + 1U) % LE_VOICE_HISTORY_CAPACITY;
     if (history->count < LE_VOICE_HISTORY_CAPACITY)
         ++history->count;
+    /* Only the newest ten turns keep text; anything older keeps metadata. */
+    {
+        unsigned i;
+
+        for (i = LE_VOICE_HISTORY_TEXT_WINDOW; i < history->count; ++i) {
+            struct le_voice_turn_record *old =
+                &history->records[(history->next + LE_VOICE_HISTORY_CAPACITY -
+                                   1U - i) % LE_VOICE_HISTORY_CAPACITY];
+
+            memset(old->transcript, 0, sizeof(old->transcript));
+            memset(old->response, 0, sizeof(old->response));
+        }
+    }
     return 1;
+}
+
+int le_voice_history_set_step(struct le_voice_history *history,
+                              unsigned long long generation, uint64_t id,
+                              int step, int32_t ms)
+{
+    /* Stub: the build walks the ring and honours the generation. */
+    (void)history;
+    (void)generation;
+    (void)id;
+    (void)step;
+    (void)ms;
+    return 0;
 }
 
 int le_voice_history_set_status(struct le_voice_history *history,
@@ -393,97 +435,59 @@ static int escape_into(char *destination, size_t size, const char *source,
     return append_escaped(destination, size, &used, source, max_input);
 }
 
-static int serialize_with_preview(const struct le_voice_history *history,
-                                  char *out, size_t size, unsigned preview)
+int le_voice_history_serialize_page(const struct le_voice_history *history,
+                                    unsigned offset, char *out, size_t size,
+                                    unsigned *next_offset)
 {
-    size_t used;
-    unsigned i;
-    int written;
-
-    if (!history || !out || size == 0U)
-        return -1;
-    written = snprintf(
-        out, size,
-        "{\"history_generation\":%llu,\"capacity\":%u,\"count\":%u,"
-        "\"preview_chars\":%u,\"turns\":[",
-        history->generation, LE_VOICE_HISTORY_CAPACITY, history->count,
-        preview);
-    if (written < 0 || (size_t)written >= size)
-        return -1;
-    used = (size_t)written;
-    for (i = 0; i < history->count; ++i) {
-        const struct le_voice_turn_record *record =
-            le_voice_history_at(history, i);
-        char stamp[LE_VOICE_HISTORY_TIMESTAMP_MAX * 2U + 1U];
-        char transcript[LE_VOICE_HISTORY_PREVIEW_CHARS * 2U + 1U];
-        char response[LE_VOICE_HISTORY_PREVIEW_CHARS * 2U + 1U];
-        const char *reason;
-        char error[LE_VOICE_HISTORY_REASON_MAX * 2U + 2U];
-
-        if (!record)
-            return -1;
-        transcript[0] = '\0';
-        response[0] = '\0';
-        if (escape_into(stamp, sizeof(stamp), record->timestamp, 0) < 0 ||
-            (preview && escape_into(transcript, sizeof(transcript),
-                                    record->transcript, preview) < 0) ||
-            (preview && escape_into(response, sizeof(response),
-                                    record->response, preview) < 0))
-            return -1;
-        reason = record->status == LE_VOICE_TURN_COMPLETED
-            ? NULL : le_voice_turn_status_reason(record->status);
-        if (reason) {
-            if (escape_into(error + 1, sizeof(error) - 1U, reason, 0) < 0)
-                return -1;
-            error[0] = '\"';
-            strcat(error, "\"");
-        } else {
-            snprintf(error, sizeof(error), "null");
-        }
-        written = snprintf(
-            out + used, size - used,
-            "%s{\"id\":%llu,\"timestamp\":\"%s\",\"status\":\"%s\","
-            "\"transcript_preview\":\"%s\",\"response_preview\":\"%s\","
-            "\"transcript_truncated\":%s,\"response_truncated\":%s,"
-            "\"transcript_length\":%u,\"response_length\":%u,"
-            "\"stt_ms\":%u,\"assistant_ms\":%u,\"tts_ms\":%u,"
-            "\"error\":%s}",
-            i ? "," : "", (unsigned long long)record->id, stamp,
-            le_voice_turn_status_name(record->status), transcript, response,
-            record->transcript_truncated ? "true" : "false",
-            record->response_truncated ? "true" : "false",
-            (unsigned)strlen(record->transcript),
-            (unsigned)strlen(record->response),
-            (unsigned)record->stt_ms, (unsigned)record->assistant_ms,
-            (unsigned)record->tts_ms, error);
-        if (written < 0 || (size_t)written >= size - used)
-            return -1;
-        used += (size_t)written;
-    }
-    written = snprintf(out + used, size - used, "]}");
-    if (written < 0 || (size_t)written >= size - used)
-        return -1;
-    used += (size_t)written;
-    return (int)used;
+    /* Stub: the build walks the ring newest-first and fills whole records. */
+    (void)history;
+    (void)offset;
+    (void)out;
+    (void)size;
+    if (next_offset)
+        *next_offset = 0;
+    return -1;
 }
 
-int le_voice_history_serialize(const struct le_voice_history *history,
-                               char *out, size_t size)
+static const char *turn_kind_name(int kind)
 {
-    int length;
+    switch (kind) {
+    case LE_VOICE_TURN_FOLLOW_UP: return "follow_up";
+    case LE_VOICE_TURN_BARGE_IN: return "barge_in";
+    default: return "wake";
+    }
+}
 
-    /*
-     * Ten records can share the bounded adapter/HTTP message. A preview is
-     * included when the worst-case-escaped whole response still fits; when the
-     * text is unusually escape-heavy the collection degrades to metadata only
-     * (preview_chars 0) rather than dropping a record. The full bounded text of
-     * any record is always available from le_voice_history_serialize_entry().
-     */
-    length = serialize_with_preview(history, out, size,
-                                    LE_VOICE_HISTORY_PREVIEW_CHARS);
-    if (length < 0)
-        length = serialize_with_preview(history, out, size, 0);
-    return length;
+static const char *turn_path_name(int path)
+{
+    return path == LE_VOICE_PATH_HOME_ASSISTANT ? "home_assistant" : "local";
+}
+
+static const char *verdict_name(int verdict)
+{
+    switch (verdict) {
+    case LE_VOICE_VERDICT_PASS: return "pass";
+    case LE_VOICE_VERDICT_REJECT: return "reject";
+    default: return "none";
+    }
+}
+
+static const char *speaker_outcome_name(int outcome)
+{
+    switch (outcome) {
+    case LE_VOICE_SPEAKER_UNCERTAIN: return "uncertain";
+    case LE_VOICE_SPEAKER_KNOWN: return "known";
+    default: return "unknown";
+    }
+}
+
+/* "null" for a stage that was never measured, otherwise its millisecond value. */
+static void format_step(char *out, size_t size, int32_t ms)
+{
+    if (ms == LE_VOICE_STEP_EMPTY)
+        snprintf(out, size, "null");
+    else
+        snprintf(out, size, "%d", (int)ms);
 }
 
 int le_voice_history_serialize_entry(const struct le_voice_history *history,
@@ -491,8 +495,13 @@ int le_voice_history_serialize_entry(const struct le_voice_history *history,
 {
     const struct le_voice_turn_record *record;
     char stamp[LE_VOICE_HISTORY_TIMESTAMP_MAX * 2U + 1U];
+    char request_id[LE_VOICE_HISTORY_REQUEST_ID_MAX * 2U + 1U];
+    char speaker[LE_VOICE_HISTORY_SPEAKER_MAX * 2U + 1U];
     char transcript[LE_VOICE_HISTORY_DETAIL_TRANSCRIPT_CHARS * 2U + 1U];
     char response[LE_VOICE_HISTORY_DETAIL_RESPONSE_CHARS * 2U + 1U];
+    char wake_ms[16], capture_start_ms[16], second_stage_ms[16];
+    char end_of_speech_ms[16], transcript_ms[16];
+    char first_reply_audio_ms[16], end_of_playback_ms[16];
     const char *reason;
     char error[LE_VOICE_HISTORY_REASON_MAX * 2U + 2U];
     int transcript_truncated;
@@ -505,11 +514,26 @@ int le_voice_history_serialize_entry(const struct le_voice_history *history,
     if (!record)
         return -1;
     if (escape_into(stamp, sizeof(stamp), record->timestamp, 0) < 0 ||
+        escape_into(request_id, sizeof(request_id), record->request_id, 0) < 0 ||
+        escape_into(speaker, sizeof(speaker), record->scores.speaker, 0) < 0 ||
         escape_into(transcript, sizeof(transcript), record->transcript,
                     LE_VOICE_HISTORY_DETAIL_TRANSCRIPT_CHARS) < 0 ||
         escape_into(response, sizeof(response), record->response,
                     LE_VOICE_HISTORY_DETAIL_RESPONSE_CHARS) < 0)
         return -2;
+    format_step(wake_ms, sizeof(wake_ms), record->steps.wake_ms);
+    format_step(capture_start_ms, sizeof(capture_start_ms),
+                record->steps.capture_start_ms);
+    format_step(second_stage_ms, sizeof(second_stage_ms),
+                record->steps.second_stage_ms);
+    format_step(end_of_speech_ms, sizeof(end_of_speech_ms),
+                record->steps.end_of_speech_ms);
+    format_step(transcript_ms, sizeof(transcript_ms),
+                record->steps.transcript_ms);
+    format_step(first_reply_audio_ms, sizeof(first_reply_audio_ms),
+                record->steps.first_reply_audio_ms);
+    format_step(end_of_playback_ms, sizeof(end_of_playback_ms),
+                record->steps.end_of_playback_ms);
     transcript_truncated = record->transcript_truncated ||
         strlen(record->transcript) > LE_VOICE_HISTORY_DETAIL_TRANSCRIPT_CHARS;
     response_truncated = record->response_truncated ||
@@ -526,20 +550,39 @@ int le_voice_history_serialize_entry(const struct le_voice_history *history,
     }
     written = snprintf(
         out, size,
-        "{\"id\":%llu,\"timestamp\":\"%s\",\"status\":\"%s\","
+        "{\"id\":%llu,\"conversation_id\":%llu,\"turn_index\":%u,"
+        "\"kind\":\"%s\",\"path\":\"%s\",\"request_id\":\"%s\","
+        "\"timestamp\":\"%s\",\"status\":\"%s\","
         "\"transcript\":\"%s\",\"response\":\"%s\","
         "\"transcript_truncated\":%s,\"response_truncated\":%s,"
         "\"transcript_length\":%u,\"response_length\":%u,"
-        "\"stt_ms\":%u,\"assistant_ms\":%u,\"tts_ms\":%u,"
+        "\"steps\":{\"wake_ms\":%s,\"capture_start_ms\":%s,"
+        "\"second_stage_ms\":%s,\"end_of_speech_ms\":%s,"
+        "\"transcript_ms\":%s,\"first_reply_audio_ms\":%s,"
+        "\"end_of_playback_ms\":%s},"
+        "\"scores\":{\"first_stage\":%.3f,\"first_stage_threshold\":%.3f,"
+        "\"second_stage\":%.3f,\"second_stage_threshold\":%.3f,"
+        "\"second_stage_verdict\":\"%s\",\"speaker\":\"%s\","
+        "\"speaker_score\":%.3f,\"speaker_threshold\":%.3f,"
+        "\"speaker_outcome\":\"%s\",\"playback_active\":%s},"
         "\"error\":%s,\"history_generation\":%llu}",
-        (unsigned long long)record->id, stamp,
-        le_voice_turn_status_name(record->status), transcript, response,
+        (unsigned long long)record->id,
+        (unsigned long long)record->conversation_id, record->turn_index,
+        turn_kind_name(record->kind), turn_path_name(record->path), request_id,
+        stamp, le_voice_turn_status_name(record->status), transcript, response,
         transcript_truncated ? "true" : "false",
         response_truncated ? "true" : "false",
         (unsigned)strlen(record->transcript),
         (unsigned)strlen(record->response),
-        (unsigned)record->stt_ms, (unsigned)record->assistant_ms,
-        (unsigned)record->tts_ms, error, history->generation);
+        wake_ms, capture_start_ms, second_stage_ms, end_of_speech_ms,
+        transcript_ms, first_reply_audio_ms, end_of_playback_ms,
+        record->scores.first_stage, record->scores.first_stage_threshold,
+        record->scores.second_stage, record->scores.second_stage_threshold,
+        verdict_name(record->scores.second_stage_verdict), speaker,
+        record->scores.speaker_score, record->scores.speaker_threshold,
+        speaker_outcome_name(record->scores.speaker_outcome),
+        record->scores.playback_active ? "true" : "false",
+        error, history->generation);
     if (written < 0 || (size_t)written >= size)
         return -2;
     return written;

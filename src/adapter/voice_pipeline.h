@@ -7,8 +7,20 @@
 
 struct le_voice_pipeline;
 
+#define LE_VOICE_WAKE_MODEL_MAX 48U
+/* The first-stage wake that opened a turn, carried to the turn-begin hook and
+ * then to the pipeline's transcript/outcome callbacks. */
+struct le_voice_wake {
+    uint64_t detection_sample;
+    float score;
+    float vad_score;
+    int playback_active;
+    char model[LE_VOICE_WAKE_MODEL_MAX];
+};
+
 struct le_voice_pipeline_turn {
     uint64_t detection_sample;
+    struct le_voice_wake wake;
     uint64_t transcript_received_ms;
     uint64_t stt_audio_ms;
     uint64_t stt_processing_ms;
@@ -78,8 +90,8 @@ typedef void (*le_voice_pipeline_outcome_fn)(
  * in flight. Without this a clear during recognition is only observed when the
  * delayed terminal event arrives, and a cleared in-flight turn reappears.
  */
-typedef void (*le_voice_pipeline_turn_begin_fn)(void *context,
-                                                uint64_t detection_sample);
+typedef void (*le_voice_pipeline_turn_begin_fn)(
+    void *context, const struct le_voice_wake *wake);
 
 struct le_voice_pipeline *le_voice_pipeline_start(
     const char *wake_socket, const char *stt_socket,

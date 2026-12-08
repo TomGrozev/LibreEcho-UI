@@ -10,6 +10,7 @@
 #include "esphome_playback.h"
 #include "mdns_client.h"
 #include "voice_ns.h"
+#include "voice_history.h"
 #include "adapter.h"
 #include "../config_store.h"
 #include "../json.h"
@@ -355,6 +356,19 @@ static void text_set(unsigned key,const char *value){char *slot=text_slot(key);i
 static void text_clear_all(void){text_set(TEXT_WAKE_KEY,"");text_set(TEXT_TRANSCRIPT_KEY,"");text_set(TEXT_REPLY_KEY,"");}
 /* agentd's voice_history_generation: every clear of the voice history bumps it (web clear or history_clear). */
 static void history_generation_seen(long long generation){if(S.history_known&&generation!=S.history_generation)text_clear_all();S.history_known=1;S.history_generation=generation;}
+/* One Home Assistant turn as the voice log needs it: the wake time, capture
+ * start, HA run id and the two texts.  The build fills it in voice_start(),
+ * capture_end() and the HA STT/reply events, then sends voice_log_report to
+ * agentd; nothing calls it yet, so the skeleton stays small. */
+struct voice_log_ha_turn {
+ uint64_t wake_sample;
+ uint64_t wake_ms;
+ int32_t capture_start_ms;
+ char run_id[LE_VOICE_HISTORY_REQUEST_ID_MAX];
+ char transcript[LE_VOICE_HISTORY_TRANSCRIPT_MAX];
+ char response[LE_VOICE_HISTORY_RESPONSE_MAX];
+};
+static void voice_log_report(const struct voice_log_ha_turn *turn){(void)turn;}
 /* Event types are fixed in each entity's list; the order here is the list order. */
 static const char *const voice_events[]={"wake_word","listening","thinking","replying","finished","stopped"};
 static const char *const playback_events[]={"started","stopped"};

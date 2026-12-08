@@ -231,8 +231,20 @@
     "tags": [
      "Assistant"
     ],
-    "summary": "Read the bounded voice-turn history collection (voice_history)",
-    "description": "Returns the canonical private voice-turn ring from agentd: at most capacity (10) newest records with history_generation, count and preview_chars, and per-turn id, timestamp, status, transcript_preview, response_preview, truncation flags, stored lengths, timings and a fixed error reason. Transcripts and replies are RAM-only; text is cut on UTF-8 codepoint boundaries. Full text comes from GET /assistant/history/{id}. Clients discard cached rows when history_generation changes.",
+    "summary": "Read one page of the voice-turn history (voice_history)",
+    "description": "Returns a page of the canonical private voice-turn store from agentd, newest first: capacity (50), text_window (10), total, offset, next_offset, history_generation and whole turns with ids, conversation, kind, path, status, steps, scores, bounded transcript and reply previews, and a fixed error reason. Only the newest text_window turns keep text. Pass offset to continue; next_offset is 0 on the last page. Transcripts and replies are RAM-only and cut on UTF-8 codepoint boundaries. Full text comes from GET /assistant/history/{id}. Clients discard cached rows when history_generation changes.",
+    "parameters": [
+     {
+      "name": "offset",
+      "in": "query",
+      "required": false,
+      "description": "Number of newest turns already returned; 0 when omitted.",
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    ],
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"

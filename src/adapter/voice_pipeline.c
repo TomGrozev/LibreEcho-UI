@@ -164,7 +164,7 @@ static void emit_outcome(struct le_voice_pipeline *pipeline, int status,
  * pipeline mutex so it may take its own locks.
  */
 static void emit_turn_begin(struct le_voice_pipeline *pipeline,
-                            uint64_t detection_sample)
+                            const struct le_voice_wake *wake)
 {
     le_voice_pipeline_turn_begin_fn callback;
     void *context;
@@ -174,7 +174,7 @@ static void emit_turn_begin(struct le_voice_pipeline *pipeline,
     context = pipeline->turn_begin_context;
     pthread_mutex_unlock(&pipeline->mutex);
     if (callback)
-        callback(context, detection_sample);
+        callback(context, wake);
 }
 
 static int write_all(int fd, const void *buffer, size_t size)
@@ -304,6 +304,28 @@ static unsigned long long json_unsigned(const char *json,
     return value;
 }
 
+static float json_float(const char *json, const char *key, int *found)
+{
+    char needle[96];
+    const char *position;
+    char *end;
+    double value;
+
+    *found = 0;
+    if (snprintf(needle, sizeof(needle), "\"%s\"", key) >=
+        (int)sizeof(needle))
+        return 0.0f;
+    position = strstr(json, needle);
+    if (!position || !(position = strchr(position + strlen(needle), ':')))
+        return 0.0f;
+    errno = 0;
+    value = strtod(position + 1, &end);
+    if (errno || end == position + 1)
+        return 0.0f;
+    *found = 1;
+    return (float)value;
+}
+
 static void ring_append(struct le_voice_pipeline *pipeline,
                         const struct le_voice_stream_frame *frame)
 {
@@ -414,8 +436,9 @@ static int queue_transcript(
 }
 
 static int start_recognition(struct le_voice_pipeline *pipeline,
-                             uint64_t detection_sample, int stop_window)
+                             const struct le_voice_wake *wake, int stop_window)
 {
+    uint64_t detection_sample = wake->detection_sample;
     int fd;
 
     /*
@@ -424,7 +447,7 @@ static int start_recognition(struct le_voice_pipeline *pipeline,
      * clear that might land mid-turn. A stop window is not a turn.
      */
     if (!stop_window)
-        emit_turn_begin(pipeline, detection_sample);
+        emit_turn_begin(pipeline, wake);
     fd = subscribe(pipeline->stt_socket, "recognize_stream");
 
     /* Non-blocking: while sttd is busy transcribing it stops reading, and a
@@ -526,10 +549,11 @@ static int handle_stop_line(struct le_voice_pipeline *pipeline,
 
 static int handle_stt_line(struct le_voice_pipeline *pipeline,
                            int stt_fd, const char *line,
-                           uint64_t detection_sample, int follow_up)
+                           const struct le_voice_wake *wake, int follow_up)
 {
     struct le_voice_pipeline_turn turn;
     char text[TRANSCRIPT_MAX];
+    uint64_t detection_sample = wake->detection_sample;
     int found;
 
     (void)stt_fd;
@@ -539,6 +563,7 @@ static int handle_stt_line(struct le_voice_pipeline *pipeline,
         return -1;
     memset(&turn, 0, sizeof(turn));
     turn.detection_sample = detection_sample;
+    turn.wake = *wake;
     turn.transcript_received_ms = monotonic_milliseconds();
     turn.stt_audio_ms = json_unsigned(
         line, "audio_ms", &found);
@@ -604,6 +629,7 @@ static void *capture_worker(void *opaque)
     int audio_fd = -1;
     int stt_fd = -1;
     uint64_t detection_sample = 0;
+    struct le_voice_wake wake;
     int recognition_follow_up = 0;
     uint64_t recognition_started_ms = 0;
     uint64_t recognition_audio_ms = 0;
@@ -614,6 +640,7 @@ static void *capture_worker(void *opaque)
     uint64_t stop_window_not_before_ms = 0;
     int stop_window_overlap = 0;
 
+    memset(&wake, 0, sizeof(wake));
     while (pipeline_running(pipeline)) {
         struct pollfd descriptors[3];
         int poll_result;
@@ -738,6 +765,19 @@ static void *capture_worker(void *opaque)
                 line, "detection_sample", &found);
             if (!found)
                 continue;
+            memset(&wake, 0, sizeof(wake));
+            wake.detection_sample = sample;
+            wake.score = json_float(line, "score", &found);
+            wake.vad_score = json_float(line, "vad_score", &found);
+            {
+                int playback_active = 0;
+
+                if (json_get_bool(line, "playback_active",
+                                  &playback_active) > 0)
+                    wake.playback_active = playback_active ? 1 : 0;
+            }
+            (void)json_get_string(line, "model", wake.model,
+                                  sizeof(wake.model));
             pthread_mutex_lock(&pipeline->mutex);
             ++pipeline->metrics.wake_events;
             if (pipeline->dispatching ||
@@ -762,8 +802,7 @@ static void *capture_worker(void *opaque)
             recognition_audio_ms = 0;
             recognition_processing_ms = 0;
             recognition_total_ms = 0;
-            stt_fd = start_recognition(
-                pipeline, detection_sample, 0);
+            stt_fd = start_recognition(pipeline, &wake, 0);
             if (stt_fd < 0) {
                 pthread_mutex_lock(&pipeline->mutex);
                 ++pipeline->metrics.dropped_turns;
@@ -806,7 +845,7 @@ static void *capture_worker(void *opaque)
                 continue;
             }
             result = handle_stt_line(
-                pipeline, stt_fd, line, detection_sample,
+                pipeline, stt_fd, line, &wake,
                 recognition_follow_up);
             if (result == 1) {
                 recognition_active = 0;   /* transcript dispatched */
@@ -880,8 +919,9 @@ static void *capture_worker(void *opaque)
                 recognition_audio_ms = 0;
                 recognition_processing_ms = 0;
                 recognition_total_ms = 0;
-                stt_fd = start_recognition(
-                    pipeline, detection_sample, 0);
+                memset(&wake, 0, sizeof(wake));
+                wake.detection_sample = detection_sample;
+                stt_fd = start_recognition(pipeline, &wake, 0);
                 if (stt_fd < 0) {
                     pthread_mutex_lock(&pipeline->mutex);
                     ++pipeline->metrics.dropped_turns;
@@ -920,7 +960,9 @@ static void *capture_worker(void *opaque)
             if (start_stop) {
                 stop_window_overlap = 0;
                 recognition_active = 0;
-                stt_fd = start_recognition(pipeline, detection_sample, 1);
+                memset(&wake, 0, sizeof(wake));
+                wake.detection_sample = detection_sample;
+                stt_fd = start_recognition(pipeline, &wake, 1);
                 stop_window_started_ms = now;
                 if (stt_fd < 0)
                     stop_window_not_before_ms = now + STOP_RETRY_MS;
