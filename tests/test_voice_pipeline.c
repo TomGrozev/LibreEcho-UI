@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "adapter/voice_pipeline.h"
+#include "adapter/voice_turn_audio.h"
 
 #include <pthread.h>
 #include <signal.h>
@@ -30,7 +31,24 @@ struct result_state {
     int begin_called;
     int called;
     int follow_up_result;
+    int audio_called;
+    size_t audio_samples;
+    uint64_t audio_wake_ms;
+    int audio_truncated;
 };
+
+static void turn_audio(void *context, const struct le_voice_turn_audio *audio,
+                       uint64_t wake_ms)
+{
+    struct result_state *state = context;
+
+    pthread_mutex_lock(&state->mutex);
+    ++state->audio_called;
+    state->audio_samples = le_voice_turn_audio_count(audio);
+    state->audio_truncated = le_voice_turn_audio_truncated(audio);
+    state->audio_wake_ms = wake_ms;
+    pthread_mutex_unlock(&state->mutex);
+}
 
 static void turn_begin(void *context, const struct le_voice_wake *wake)
 {
@@ -108,6 +126,10 @@ int main(void)
         wake_socket, stt_socket, transcript, &state);
     CHECK(pipeline != NULL);
     le_voice_pipeline_set_turn_begin_callback(pipeline, turn_begin, &state);
+    /* Keep audio on: every finished turn must hand its captured audio to the
+       registered sink; the callback must run on the capture thread. */
+    le_voice_pipeline_set_turn_audio_callback(pipeline, turn_audio, &state);
+    le_voice_pipeline_set_keep_audio(pipeline, 1);
     /* Whisper detection is opt-in. Enabled here, the capture worker must
        still deliver the turns; the mock request is voiced, so no turn may be
        flagged whispered. */
@@ -122,6 +144,18 @@ int main(void)
         called = state.called;
         pthread_mutex_unlock(&state.mutex);
         if (called >= 2)
+            break;
+        nanosleep(&delay, NULL);
+    }
+    /* Turn audio is reported when the recognition stream closes, which can
+       trail the transcript callback, so wait for both sinks. */
+    for (attempt = 0; attempt < 500; ++attempt) {
+        int audio_called;
+
+        pthread_mutex_lock(&state.mutex);
+        audio_called = state.audio_called;
+        pthread_mutex_unlock(&state.mutex);
+        if (audio_called >= 2)
             break;
         nanosleep(&delay, NULL);
     }
@@ -186,12 +220,38 @@ int main(void)
         CHECK(!strcmp(first_model, "mock"));
         CHECK(first_begin);
         CHECK(state.turn.endpoint_ms >= state.turn.begin_ms);
+        /* Both turns (wake and follow-up) reported captured audio; the turn
+           records carry the follow-up flag. */
+        CHECK(state.audio_called >= 2);
+        CHECK(state.audio_samples > 0);
+        CHECK(!state.audio_truncated);
     }
     le_voice_pipeline_get_metrics(pipeline, &metrics);
     CHECK(metrics.wake_events == 1);
     CHECK(metrics.follow_up_listens == 1);
     CHECK(metrics.completed_transcripts == 2);
     CHECK(metrics.last_stt_audio_ms >= 200);
+    /* The capture ring is bounded: an oversized append keeps the newest
+       samples and flags the truncation instead of growing memory. */
+    {
+        struct le_voice_turn_audio ring;
+        int16_t block[400];
+        int16_t snapshot[320];
+        size_t i;
+        size_t copied;
+
+        le_voice_turn_audio_init(&ring);
+        CHECK(le_voice_turn_audio_reserve(&ring, 320) == 320);
+        for (i = 0; i < 400; ++i)
+            block[i] = (int16_t)i;
+        CHECK(le_voice_turn_audio_append(&ring, block, 400) == 320);
+        CHECK(le_voice_turn_audio_truncated(&ring) == 1);
+        CHECK(le_voice_turn_audio_count(&ring) == 320);
+        copied = le_voice_turn_audio_snapshot(&ring, snapshot, 320);
+        CHECK(copied == 320);
+        CHECK(snapshot[0] == 80 && snapshot[319] == 399);
+        le_voice_turn_audio_release(&ring);
+    }
     puts("voice pipeline: indexed wake audio to streaming STT: ok");
 
 cleanup:

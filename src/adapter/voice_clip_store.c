@@ -300,71 +300,41 @@ int le_voice_clip_clear(const char *directory)
     return removed;
 }
 
-int le_voice_clip_write(const char *directory, const char *kind,
-                        const int16_t *samples, size_t count, long long now)
+static int kind_valid(const char *kind)
 {
-    static struct le_voice_clip_entry entries[LE_VOICE_CLIP_LIST_MAX];
-    unsigned long long new_bytes;
-    unsigned total = 0;
-    unsigned attempt;
-    int listed, i, fd = -1;
-    char id[LE_VOICE_CLIP_ID_MAX], final_name[LE_VOICE_CLIP_ID_MAX + CLIP_EXTENSION_BYTES + 1U];
+    size_t length, i;
+
+    if (!kind)
+        return 0;
+    length = strlen(kind);
+    if (length == 0 || length >= LE_VOICE_CLIP_KIND_MAX)
+        return 0;
+    for (i = 0; i < length; ++i) {
+        if (kind[i] < 'a' || kind[i] > 'z')
+            return 0;
+    }
+    return 1;
+}
+
+static int clip_write_file(const char *directory, const char *id,
+                           const int16_t *samples, size_t count)
+{
+    char final_name[LE_VOICE_CLIP_ID_MAX + CLIP_EXTENSION_BYTES + 1U];
     char final_path[CLIP_DIRECTORY_MAX + LE_VOICE_CLIP_ID_MAX + 8U];
     char temp_path[CLIP_DIRECTORY_MAX + LE_VOICE_CLIP_ID_MAX + 16U];
     unsigned char header[CLIP_WAV_HEADER_BYTES];
-    size_t kind_length;
+    int fd;
 
-    if (!kind || !samples || count == 0 || count > LE_VOICE_CLIP_MAX_SAMPLES)
+    if (clip_name_from(id, final_name, sizeof(final_name)) != 0 ||
+        path_join(final_path, sizeof(final_path), directory, final_name) != 0 ||
+        snprintf(temp_path, sizeof(temp_path), "%s/.%s.tmp", directory, id) >=
+            (int)sizeof(temp_path))
         return -1;
-    kind_length = strlen(kind);
-    if (kind_length == 0 || kind_length >= LE_VOICE_CLIP_KIND_MAX)
-        return -1;
-    for (i = 0; i < (int)kind_length; ++i) {
-        if (kind[i] < 'a' || kind[i] > 'z')
-            return -1;
-    }
-    if (now < 0 || now > 9999999999LL || ensure_directory(directory) != 0)
-        return -1;
-
-    new_bytes = CLIP_WAV_HEADER_BYTES + (unsigned long long)count * 2ULL;
-    if (new_bytes > LE_VOICE_CLIP_MAX_BYTES)
-        return -1;
-
-    /* Retention first: evict oldest-first until the new clip fits both bounds. */
-    listed = le_voice_clip_list(directory, entries, LE_VOICE_CLIP_LIST_MAX, &total);
-    if (listed < 0)
-        return -1;
-    i = 0;
-    while (i < listed &&
-           ((unsigned)(listed - i) >= LE_VOICE_CLIP_MAX_COUNT ||
-            (unsigned long long)total + new_bytes > LE_VOICE_CLIP_MAX_BYTES)) {
-        if (le_voice_clip_delete(directory, entries[i].id) == 1) {
-            total -= (unsigned)entries[i].bytes;
-        }
-        ++i;
-    }
-
-    for (attempt = 0; attempt < 10000U && fd < 0; ++attempt) {
-        struct stat info;
-
-        clip_sequence = (clip_sequence + 1U) % 10000U;
-        if (snprintf(id, sizeof(id), "%s-%010lld-%04u", kind, now,
-                     clip_sequence) < 0)
-            return -1;
-        if (clip_name_from(id, final_name, sizeof(final_name)) != 0 ||
-            path_join(final_path, sizeof(final_path), directory, final_name) != 0 ||
-            snprintf(temp_path, sizeof(temp_path), "%s/.%s.tmp", directory, id) >=
-                (int)sizeof(temp_path))
-            return -1;
-        if (lstat(final_path, &info) == 0)
-            continue;
-        fd = open(temp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd < 0 && errno != EEXIST)
-            return -1;
-    }
+    (void)unlink(temp_path);
+    fd = open(temp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+              0600);
     if (fd < 0)
         return -1;
-
     le_voice_clip_wav_header(header, count);
     if (write_all(fd, header, sizeof(header)) != 0 ||
         write_all(fd, samples, count * sizeof(samples[0])) != 0 ||
@@ -378,6 +348,120 @@ int le_voice_clip_write(const char *directory, const char *kind,
         return -1;
     }
     return 1;
+}
+
+/* Shared write path. `id` is either NULL (generate a chronological id from
+ * `now`) or a caller-chosen canonical id. Retention prunes only files of the
+ * same kind, so the near-miss store and the turn-audio store cannot evict each
+ * other even if they ever share a directory. */
+static int clip_write_bounded(const char *directory, const char *kind,
+                              const char *id, const int16_t *samples,
+                              size_t count, long long now,
+                              unsigned max_samples, unsigned max_count,
+                              unsigned max_bytes)
+{
+    static struct le_voice_clip_entry entries[LE_VOICE_CLIP_LIST_MAX];
+    char chosen[LE_VOICE_CLIP_ID_MAX];
+    unsigned long long new_bytes;
+    unsigned same_count = 0, same_bytes = 0;
+    int listed;
+    int i;
+    int result;
+
+    if (!kind_valid(kind) || !samples || count == 0 || count > max_samples ||
+        max_count == 0 || max_bytes == 0 ||
+        now < 0 || now > 9999999999LL || ensure_directory(directory) != 0)
+        return -1;
+    new_bytes = CLIP_WAV_HEADER_BYTES + (unsigned long long)count * 2ULL;
+    if (new_bytes > max_bytes)
+        return -1;
+    listed = le_voice_clip_list(directory, entries, LE_VOICE_CLIP_LIST_MAX,
+                                &same_bytes);
+    if (listed < 0)
+        return -1;
+    for (i = 0; i < listed; ++i) {
+        if (!strcmp(entries[i].kind, kind))
+            ++same_count;
+    }
+    /* same_bytes is only used as a live tally below; start it from the
+     * same-kind total, not the store total. */
+    same_bytes = 0;
+    for (i = 0; i < listed; ++i) {
+        if (!strcmp(entries[i].kind, kind))
+            same_bytes += (unsigned)entries[i].bytes;
+    }
+    i = 0;
+    while (i < listed &&
+           (same_count >= max_count ||
+            (unsigned long long)same_bytes + new_bytes > max_bytes)) {
+        if (!strcmp(entries[i].kind, kind) &&
+            le_voice_clip_delete(directory, entries[i].id) == 1) {
+            same_bytes -= (unsigned)entries[i].bytes;
+            --same_count;
+        }
+        ++i;
+    }
+
+    if (id) {
+        if (!parse_id(id, NULL, NULL, NULL) ||
+            snprintf(chosen, sizeof(chosen), "%s", id) >= (int)sizeof(chosen))
+            return -1;
+    } else {
+        unsigned attempt;
+
+        chosen[0] = '\0';
+        for (attempt = 0; attempt < 10000U && !chosen[0]; ++attempt) {
+            char final_name[LE_VOICE_CLIP_ID_MAX + CLIP_EXTENSION_BYTES + 1U];
+            char final_path[CLIP_DIRECTORY_MAX + LE_VOICE_CLIP_ID_MAX + 8U];
+            struct stat info;
+
+            clip_sequence = (clip_sequence + 1U) % 10000U;
+            if (snprintf(chosen, sizeof(chosen), "%s-%010lld-%04u", kind, now,
+                         clip_sequence) < 0)
+                return -1;
+            if (clip_name_from(chosen, final_name, sizeof(final_name)) != 0 ||
+                path_join(final_path, sizeof(final_path), directory,
+                          final_name) != 0)
+                return -1;
+            if (lstat(final_path, &info) == 0)
+                chosen[0] = '\0';
+        }
+        if (!chosen[0])
+            return -1;
+    }
+    result = clip_write_file(directory, chosen, samples, count);
+    return result == 1 ? 1 : -1;
+}
+
+int le_voice_clip_write_bounded(const char *directory, const char *kind,
+                                const int16_t *samples, size_t count,
+                                long long now, unsigned max_samples,
+                                unsigned max_count, unsigned max_bytes)
+{
+    return clip_write_bounded(directory, kind, NULL, samples, count, now,
+                              max_samples, max_count, max_bytes);
+}
+
+int le_voice_clip_write_named(const char *directory, const char *id,
+                              const int16_t *samples, size_t count,
+                              unsigned max_samples, unsigned max_count,
+                              unsigned max_bytes)
+{
+    char kind[LE_VOICE_CLIP_KIND_MAX];
+
+    if (!parse_id(id, kind, NULL, NULL))
+        return -1;
+    return clip_write_bounded(directory, kind, id, samples, count, 0,
+                              max_samples, max_count, max_bytes);
+}
+
+int le_voice_clip_write(const char *directory, const char *kind,
+                        const int16_t *samples, size_t count, long long now)
+{
+    return le_voice_clip_write_bounded(directory, kind, samples, count, now,
+                                       LE_VOICE_CLIP_MAX_SAMPLES,
+                                       LE_VOICE_CLIP_MAX_COUNT,
+                                       LE_VOICE_CLIP_MAX_BYTES);
 }
 
 void le_voice_clip_wav_header(unsigned char header[44], size_t count)

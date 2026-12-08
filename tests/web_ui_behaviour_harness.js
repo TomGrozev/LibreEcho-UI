@@ -1,7 +1,8 @@
 /*
  * Behavioural cover for browser code that is worth running rather than grepping:
- * the Simulation page's radio barge-in pair, and the System page's update-size
- * row.
+ * the Simulation page's radio barge-in pair, the System page's update-size row,
+ * the Voice log page (filters, detail fetch, refresh without auto-open and
+ * Clear) and the Keep audio switch on the Privacy page.
  *
  * web/js/app.js is a browser script with no exports, so it is loaded whole
  * into this process with a minimal DOM shim: top-level function declarations
@@ -138,6 +139,336 @@ function check(name, cond, detail) {
 }
 const history = () => JSON.parse(globalThis.localStorage.getItem('libreecho-simulation-history') || '[]');
 const posted = (d, path) => d.calls.some(c => c.startsWith('POST ' + path));
+
+/* ---- voice log page --------------------------------------------------- */
+/* app.js keeps its page container in a const captured when the script loads,
+   so the page is loaded a second time in its own vm context with a recording
+   DOM. That leaves the first context's globals untouched and lets the checks
+   read the HTML the page actually writes. */
+function makeCtxEl(id) {
+    return {
+        id, innerHTML: '', textContent: '', value: '', checked: false,
+        hidden: false, disabled: false, isConnected: true, dataset: {},
+        onclick: null, onchange: null, oninput: null,
+        classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+        setAttribute(name, value) { this[name] = String(value); },
+        getAttribute(name) { return this[name] === undefined ? null : this[name]; },
+        querySelector: () => null, querySelectorAll: () => [],
+        addEventListener() {}, appendChild() {}, remove() {}, focus() {}
+    };
+}
+function parseQuery(query) {
+    const out = {};
+    for (const part of query.split('&')) {
+        if (!part) continue;
+        const eq = part.indexOf('=');
+        out[decodeURIComponent(part.slice(0, eq))] = decodeURIComponent(part.slice(eq + 1));
+    }
+    return out;
+}
+function voiceLogStamp(id) {
+    return new Date(Date.UTC(2026, 8, 30, 21, 0, id)).toISOString().replace(/\.000Z$/, '+00:00');
+}
+function voiceLogTurns() {
+    return [
+        { id: 12, timestamp: voiceLogStamp(12), path: 'local', status: 'completed',
+          transcript_preview: 'turn on the lamp', scores: { speaker: 'Alice' } },
+        { id: 11, timestamp: voiceLogStamp(11), path: 'home_assistant', status: 'completed',
+          transcript_preview: 'pause the music', scores: { speaker: 'Alice' } },
+        { id: 10, timestamp: voiceLogStamp(10), path: 'local', status: 'rejected',
+          transcript_preview: '', scores: { speaker: '' } },
+        { id: 9, timestamp: voiceLogStamp(9), path: 'local', status: 'self_wake',
+          transcript_preview: '', scores: { speaker: '' } },
+        { id: 8, timestamp: voiceLogStamp(8), path: 'home_assistant', status: 'stt_failed',
+          transcript_preview: '', scores: { speaker: '' } }
+    ];
+}
+function voiceLogDetails() {
+    return {
+        12: {
+            id: 12, status: 'completed', path: 'local', kind: 'wake', timestamp: voiceLogStamp(12), audio: true,
+            steps: {
+                wake_ms: 0, capture_start_ms: 120, second_stage_ms: 340, end_of_speech_ms: 900,
+                transcript_ms: 1200, first_reply_audio_ms: 1800, end_of_playback_ms: 4200
+            },
+            scores: {
+                first_stage: 0.82, first_stage_threshold: 0.6,
+                second_stage: 0.71, second_stage_threshold: 0.55, second_stage_verdict: 'pass',
+                speaker: 'Alice', speaker_score: 0.66, speaker_threshold: 0.5,
+                speaker_outcome: 'known', playback_active: false
+            },
+            transcript: '<b>hello</b> turn on the lamp', response: 'hi & bye'
+        },
+        11: {
+            id: 11, status: 'completed', path: 'home_assistant', timestamp: voiceLogStamp(11), audio: false,
+            steps: {}, scores: {}, transcript: 'pause the music', response: 'paused'
+        }
+    };
+}
+function voiceLogSettingsFixture(device) {
+    return {
+        keep_audio: device.keep, audio_count: device.audioCount, audio_bytes: 65536,
+        max_count: 10, max_bytes: 8388608, max_samples: 480000, sample_rate: 16000
+    };
+}
+function voiceLogHarness() {
+    const elements = new Map();
+    const documentEl = makeCtxEl('document');
+    const contentEl = makeCtxEl('content');
+    const bodyEl = makeCtxEl('body');
+    const toastEl = makeCtxEl('toast');
+    const listEl = makeCtxEl('voice-log-list');
+    const settingsEl = makeCtxEl('privacy-voice-log-panel');
+    elements.set('content', contentEl);
+    elements.set('toast', toastEl);
+    elements.set('voice-log-list', listEl);
+    listEl.dataset.ready = '';
+    listEl.rows = [];
+    let listHtml = '';
+
+    function makeRow(id, open) {
+        const button = makeCtxEl('open-' + id);
+        button.dataset = { id };
+        button.ariaExpanded = open ? 'true' : 'false';
+        button.setAttribute = (name, value) => { if (name === 'aria-expanded') button.ariaExpanded = String(value); };
+        const player = makeCtxEl('player-' + id);
+        const link = makeCtxEl('link-' + id);
+        const audioBox = makeCtxEl('audio-' + id);
+        const detail = makeCtxEl('detail-' + id);
+        detail.hidden = !open;
+        detail.querySelector = selector =>
+            selector === '[data-voice-audio]' ? (detail.innerHTML.includes('data-voice-audio') ? player : null)
+            : selector === '[data-voice-download]' ? (detail.innerHTML.includes('data-voice-download') ? link : null)
+            : selector === '.voice-detail-audio' ? audioBox : null;
+        return {
+            dataset: { id }, body: detail, button, player, link,
+            querySelector: selector => selector === '.voice-log-open' ? button
+                : selector === '.voice-detail-body' ? detail : null
+        };
+    }
+    function rebuildRows(html) {
+        listHtml = html;
+        listEl.rows = html.split('class="voice-turn voice-log-row"').slice(1).map(block => {
+            const id = /data-id="(\d+)"/.exec(block)[1];
+            return makeRow(id, /aria-expanded="true"/.test(block));
+        });
+    }
+    Object.defineProperty(listEl, 'innerHTML', {
+        get() { return listHtml; },
+        set(value) { rebuildRows(String(value)); }
+    });
+    listEl.querySelectorAll = selector => selector === '.voice-log-row' ? listEl.rows : [];
+    documentEl.querySelector = selector => {
+        if (selector === '#content') return contentEl;
+        if (selector === '#toast') return toastEl;
+        if (selector === 'body') return bodyEl;
+        if (selector.startsWith('#')) {
+            const id = selector.slice(1);
+            if (!elements.has(id)) elements.set(id, makeCtxEl(id));
+            return elements.get(id);
+        }
+        return makeCtxEl(selector);
+    };
+    documentEl.querySelectorAll = () => [];
+    documentEl.createElement = tag => makeCtxEl(tag);
+    documentEl.body = bodyEl;
+    documentEl.activeElement = null;
+    documentEl.title = '';
+
+    const device = {
+        calls: [], detailCalls: {}, keep: false, audioCount: 2,
+        turns: voiceLogTurns(), details: voiceLogDetails()
+    };
+    device.api = async (path, options) => {
+        const method = (options && options.method) || 'GET';
+        device.calls.push(method + ' ' + path + (options && options.body ? ' ' + options.body : ''));
+        if (path.startsWith('/assistant/history?')) {
+            const q = parseQuery(path.slice(path.indexOf('?') + 1));
+            let rows = device.turns.slice();
+            if (q.path) rows = rows.filter(turn => turn.path === q.path);
+            if (q.status) rows = rows.filter(turn => turn.status === q.status);
+            else if (q.wakes !== 'all') rows = rows.filter(turn => turn.status !== 'rejected' && turn.status !== 'self_wake');
+            return { total: rows.length, next_offset: 0, turns: rows };
+        }
+        const detail = /^\/assistant\/history\/(\d+)$/.exec(path);
+        if (detail && method === 'GET') {
+            device.detailCalls[detail[1]] = (device.detailCalls[detail[1]] || 0) + 1;
+            return device.details[detail[1]];
+        }
+        if (path === '/assistant/voice-log') {
+            if (method === 'PUT') device.keep = !!JSON.parse(options.body).keep_audio;
+            return voiceLogSettingsFixture(device);
+        }
+        if (path === '/assistant/history' && method === 'DELETE') {
+            device.turns = [];
+            device.audioCount = 0;
+            return {};
+        }
+        throw new Error('unexpected path ' + path);
+    };
+
+    const queued = [];
+    const audioFetches = [];
+    const context = vm.createContext({
+        console,
+        document: documentEl,
+        window: { addEventListener() {}, LeI18n: null },
+        location: { pathname: '/', hash: '', host: 'fake-device', replace() {} },
+        history: { pushState() {}, replaceState() {} },
+        localStorage: storage(), sessionStorage: storage(),
+        confirm: () => false,
+        fetch: async url => {
+            audioFetches.push(String(url));
+            return { ok: true, status: 200, blob: async () => ({ size: 1 }) };
+        },
+        URL: { createObjectURL: () => 'blob:voice-audio', revokeObjectURL() {} },
+        setTimeout: (fn, delay) => { queued.push({ fn, delay, dead: false }); return queued.length; },
+        clearTimeout: id => { const timer = queued[id - 1]; if (timer) timer.dead = true; },
+        performance: { now: () => 0 },
+        api: async () => { throw new Error('no device in this harness'); }
+    });
+    vm.runInContext(fs.readFileSync('web/js/app.js', 'utf8'), context, { filename: 'app.js' });
+    vm.runInContext(fs.readFileSync('web/js/privacy-ui.js', 'utf8'), context, { filename: 'privacy-ui.js' });
+    context.api = device.api;
+
+    const historyGets = () => device.calls.filter(call => call.startsWith('GET /assistant/history?'));
+    return {
+        context, device, elements, contentEl, listEl, settingsEl, audioFetches, historyGets,
+        element: id => documentEl.querySelector('#' + id),
+        rows: () => listEl.rows,
+        row: id => listEl.rows.find(row => row.dataset.id === id),
+        listHtml: () => listHtml,
+        lastHistoryGet: () => historyGets().slice(-1)[0] || '',
+        runTimer: async ms => {
+            const timer = queued.find(entry => !entry.dead && entry.delay === ms);
+            if (!timer) return false;
+            timer.dead = true;
+            await timer.fn();
+            for (let i = 0; i < 12; i += 1) await Promise.resolve();
+            return true;
+        }
+    };
+}
+async function voiceLogScenario() {
+    const h = voiceLogHarness();
+    const ctx = h.context;
+    await null;
+    await null;
+    const state = vm.runInContext('state', ctx);
+    const navItems = vm.runInContext('navItems', ctx);
+    const nav = navItems().map(([name]) => name);
+    check('voice log sits right after Wake Word', nav.indexOf('Voice log') === nav.indexOf('Wake Word') + 1, nav);
+    check('voice log has a menu description', !!vm.runInContext('descriptions', ctx)['Voice log']);
+
+    state.page = 'Voice log';
+    await vm.runInContext('render', ctx)();
+    let html = h.contentEl.innerHTML;
+    check('the page defaults to all paths and statuses with wakes off',
+        h.element('voice-log-path').value === '' && h.element('voice-log-status').value === '' &&
+        h.element('voice-log-wakes').checked === false);
+    check('the list is newest first', html.indexOf('data-id="12"') < html.indexOf('data-id="11"'), html);
+    check('rows show path, status, speaker and preview', html.includes('Home Assistant') &&
+        html.includes('completed') && html.includes('Alice') && html.includes('turn on the lamp'), html);
+    check('rejected and self-wakes are hidden by default',
+        !/data-id="10"/.test(html) && !/data-id="9"/.test(html), html);
+    check('the filtered total is shown', html.includes('3 turns'),
+        html.match(/voice-log-total[^<]*<\/p>/));
+    check('the log page does not fetch the Keep audio setting',
+        !h.device.calls.some(call => call.endsWith(' /assistant/voice-log')), h.device.calls);
+    check('the log page has no Keep audio switch or warning', !html.includes('voice-keep-audio') &&
+        !html.includes('Keep audio') && !html.includes('Audio is kept in RAM only'), html);
+    check('the log page keeps its Clear button', html.includes('id="voice-log-clear"'), html);
+
+    h.element('voice-log-path').value = 'home_assistant';
+    await h.element('voice-log-path').onchange();
+    let request = h.lastHistoryGet();
+    check('a path filter restarts at offset 0', request.includes('offset=0') && request.includes('path=home_assistant'), request);
+    check('a path filter narrows the list', !/data-id="12"/.test(h.listHtml()) && /data-id="11"/.test(h.listHtml()), h.listHtml());
+
+    h.element('voice-log-path').value = '';
+    await h.element('voice-log-path').onchange();
+    h.element('voice-log-status').value = 'rejected';
+    await h.element('voice-log-status').onchange();
+    request = h.lastHistoryGet();
+    check('a status filter is sent and overrides the default hide',
+        request.includes('status=rejected') && /data-id="10"/.test(h.listHtml()), request);
+
+    h.element('voice-log-status').value = '';
+    await h.element('voice-log-status').onchange();
+    h.element('voice-log-wakes').checked = true;
+    await h.element('voice-log-wakes').onchange();
+    request = h.lastHistoryGet();
+    check('show all wakes sends wakes=all', request.includes('wakes=all'), request);
+    check('show all wakes includes rejected and self-wakes',
+        /data-id="10"/.test(h.listHtml()) && /data-id="9"/.test(h.listHtml()), h.listHtml());
+    h.element('voice-log-wakes').checked = false;
+    await h.element('voice-log-wakes').onchange();
+
+    const row12 = h.row('12');
+    await row12.button.onclick();
+    check('opening a row fetches its detail once', h.device.detailCalls['12'] === 1, h.device.detailCalls);
+    let detail = row12.body.innerHTML;
+    check('the detail shows a vertical timeline with step times',
+        detail.includes('voice-timeline') && detail.includes('120 ms') && detail.includes('4200 ms'), detail);
+    check('scores sit next to their thresholds', detail.includes('0.82 / 0.60') &&
+        detail.includes('0.71 / 0.55') && detail.includes('pass') && detail.includes('0.66 / 0.50'), detail);
+    check('the transcript and reply are escaped and shown', detail.includes('&lt;b&gt;hello&lt;/b&gt;') &&
+        !detail.includes('<b>hello</b>') && detail.includes('hi &amp; bye'), detail);
+    check('the audio player and WAV download are present when audio was kept',
+        detail.includes('<audio controls') && detail.includes('Download WAV'), detail);
+    check('the player fetched the turn audio route',
+        h.audioFetches.some(url => url.endsWith('/assistant/history/12/audio')), h.audioFetches);
+    const noAudio = vm.runInContext('voiceLogDetailHtml', ctx)({ id: 11, audio: false, steps: {}, scores: {} });
+    check('a turn without audio says Audio not kept', noAudio.includes('Audio not kept') && !noAudio.includes('<audio'));
+
+    const beforeRefresh = h.historyGets().length;
+    check('the page schedules its 5 s refresh', await h.runTimer(5000));
+    check('the timer refetches the list', h.historyGets().length > beforeRefresh, h.historyGets());
+    check('refresh does not open a row by itself',
+        h.rows().filter(row => row.button.ariaExpanded === 'true').map(row => row.dataset.id).join(',') === '12',
+        h.rows().map(row => [row.dataset.id, row.button.ariaExpanded]));
+    check('an open row still shows its detail after refresh',
+        h.row('12').body.innerHTML.includes('120 ms') && h.row('12').body.innerHTML.includes('0.82 / 0.60'));
+    check('refresh keeps the open detail without re-fetching it',
+        h.device.detailCalls['12'] === 1 && !h.device.detailCalls['11'], h.device.detailCalls);
+    check('refresh does not re-download the kept audio',
+        h.audioFetches.filter(url => url.endsWith('/assistant/history/12/audio')).length === 1,
+        h.audioFetches);
+
+    ctx.confirm = () => true;
+    await h.element('voice-log-clear').onclick();
+    check('Clear deletes records and kept audio', h.device.calls.includes('DELETE /assistant/history'), h.device.calls);
+    check('Clear empties the list', /No turns match these filters/.test(h.listHtml()), h.listHtml());
+    check('the log page still never fetched the Keep audio setting',
+        !h.device.calls.some(call => call.endsWith(' /assistant/voice-log')), h.device.calls);
+
+    /* Keep audio now lives on the Privacy page: its panel markup goes into the
+       harness container and the real binder drives the switch. */
+    h.device.audioCount = 2;
+    const settings = await h.device.api('/assistant/voice-log');
+    const privacyPanel = vm.runInContext('voiceLogPrivacyPanel', ctx)(settings);
+    check('the Privacy panel offers the Keep audio switch', privacyPanel.includes('Keep audio for recent turns') &&
+        privacyPanel.includes('id="privacy-keep-audio"'), privacyPanel);
+    check('the Privacy panel warns that audio is RAM only',
+        privacyPanel.includes('Audio is kept in RAM only and is lost on reboot or Clear.'), privacyPanel);
+    check('the Privacy panel shows the kept clips',
+        privacyPanel.includes('Kept clips') && privacyPanel.includes('id="privacy-voice-log-count"') &&
+        privacyPanel.includes('2/10 clips'), privacyPanel);
+    check('the Privacy panel links to the Voice log', privacyPanel.includes('id="privacy-voice-log-link"') &&
+        privacyPanel.includes('Open the Voice log'), privacyPanel);
+    h.settingsEl.innerHTML = privacyPanel;
+    vm.runInContext('bindVoiceLogPrivacy', ctx)(settings);
+    check('the Privacy switch starts off', h.element('privacy-keep-audio').checked === false);
+    h.device.audioCount = 3;
+    h.element('privacy-keep-audio').checked = true;
+    await h.element('privacy-keep-audio').onchange();
+    check('Keep audio sends a PUT with the new value',
+        h.device.calls.includes('PUT /assistant/voice-log {"keep_audio":true}'), h.device.calls);
+    check('the switch follows the saved value', h.element('privacy-keep-audio').checked === true);
+    check('kept clips and bytes are updated in place',
+        h.element('privacy-voice-log-count').textContent === '3/10 clips, 64 KiB of 8.0 MiB',
+        h.element('privacy-voice-log-count').textContent);
+}
 
 async function main() {
     console.log('web ui behaviour harness');
@@ -359,6 +690,9 @@ async function main() {
     check('an unconstrained device does not editorialise',
           globalThis.updateSizeText(null, cap).indexOf('ceiling') === -1,
           globalThis.updateSizeText(null, cap));
+
+    console.log('-- voice log page --');
+    await voiceLogScenario();
 
     console.log(failures ? 'web ui behaviour: ' + failures + ' FAILED' : 'web ui behaviour: ok');
     process.exit(failures ? 1 : 0);

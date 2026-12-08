@@ -531,7 +531,7 @@ static int append_turn_object(char *out, size_t size,
                               const struct le_voice_turn_record *record,
                               unsigned long long generation, int preview,
                               size_t transcript_limit,
-                              size_t response_limit)
+                              size_t response_limit, int audio)
 {
     char stamp[LE_VOICE_HISTORY_TIMESTAMP_MAX * 2U + 1U];
     char request_id[LE_VOICE_HISTORY_REQUEST_ID_MAX * 2U + 1U];
@@ -601,7 +601,7 @@ static int append_turn_object(char *out, size_t size,
         "\"second_stage_verdict\":\"%s\",\"speaker\":\"%s\","
         "\"speaker_score\":%.3f,\"speaker_threshold\":%.3f,"
         "\"speaker_outcome\":\"%s\",\"playback_active\":%s},"
-        "\"error\":%s,\"history_generation\":%llu}",
+        "\"error\":%s%s,\"history_generation\":%llu}",
         (unsigned long long)record->id,
         (unsigned long long)record->conversation_id, record->turn_index,
         turn_kind_name(record->kind), turn_path_name(record->path), request_id,
@@ -620,12 +620,21 @@ static int append_turn_object(char *out, size_t size,
         record->scores.speaker_score, record->scores.speaker_threshold,
         speaker_outcome_name(record->scores.speaker_outcome),
         record->scores.playback_active ? "true" : "false",
-        error, generation);
+        error,
+        audio < 0 ? "" : (audio ? ",\"audio\":true" : ",\"audio\":false"),
+        generation);
     return written;
 }
 
 int le_voice_history_serialize_entry(const struct le_voice_history *history,
                                      uint64_t id, char *out, size_t size)
+{
+    return le_voice_history_serialize_entry_audio(history, id, -1, out, size);
+}
+
+int le_voice_history_serialize_entry_audio(const struct le_voice_history *history,
+                                           uint64_t id, int audio, char *out,
+                                           size_t size)
 {
     const struct le_voice_turn_record *record;
     int written;
@@ -637,7 +646,8 @@ int le_voice_history_serialize_entry(const struct le_voice_history *history,
         return -1;
     written = append_turn_object(out, size, record, history->generation, 0,
                                  LE_VOICE_HISTORY_DETAIL_TRANSCRIPT_CHARS,
-                                 LE_VOICE_HISTORY_DETAIL_RESPONSE_CHARS);
+                                 LE_VOICE_HISTORY_DETAIL_RESPONSE_CHARS,
+                                 audio < 0 ? -1 : (audio ? 1 : 0));
     if (written < 0 || (size_t)written >= size)
         return -2;
     return written;
@@ -684,12 +694,32 @@ static unsigned page_fit(const int *lengths, unsigned count, size_t available)
     return fit;
 }
 
-int le_voice_history_serialize_page(const struct le_voice_history *history,
-                                    unsigned offset, char *out, size_t size,
-                                    unsigned *next_offset)
+static int record_selected(const struct le_voice_turn_record *record,
+                           const struct le_voice_history_filter *filter)
 {
+    if (!filter)
+        return 1;
+    if (filter->status >= 0) {
+        if (record->status != filter->status)
+            return 0;
+    } else if (!filter->wakes_all &&
+               (record->status == LE_VOICE_TURN_REJECTED ||
+                record->status == LE_VOICE_TURN_SELF_WAKE)) {
+        return 0;
+    }
+    if (filter->path >= 0 && record->path != filter->path)
+        return 0;
+    return 1;
+}
+
+int le_voice_history_serialize_filtered_page(
+    const struct le_voice_history *history, unsigned offset,
+    const struct le_voice_history_filter *filter, char *out, size_t size,
+    unsigned *next_offset)
+{
+    const struct le_voice_turn_record *matches[LE_VOICE_HISTORY_CAPACITY];
     int lengths[LE_VOICE_HISTORY_CAPACITY];
-    unsigned total;
+    unsigned total = 0;
     unsigned count;
     unsigned emitted = 0;
     unsigned next = 0;
@@ -700,7 +730,16 @@ int le_voice_history_serialize_page(const struct le_voice_history *history,
 
     if (!history || !out || !next_offset || size == 0U)
         return -1;
-    total = history->count;
+    /* Filter before paging: offset is an index into the matching records and
+     * total is their count, so next_offset never skips hidden records. */
+    for (i = 0; i < history->count; ++i) {
+        const struct le_voice_turn_record *record =
+            le_voice_history_at(history, i);
+
+        if (record && record_selected(record, filter) &&
+            total < LE_VOICE_HISTORY_CAPACITY)
+            matches[total++] = record;
+    }
     count = total > offset ? total - offset : 0;
     /* The tightest header is a one-digit next_offset; if that cannot fit the
      * page is impossible for every other width too. */
@@ -710,9 +749,9 @@ int le_voice_history_serialize_page(const struct le_voice_history *history,
         return -1;
     for (i = 0; i < count; ++i) {
         int len = append_turn_object(
-            NULL, 0, le_voice_history_at(history, offset + i),
+            NULL, 0, matches[offset + i],
             history->generation, 1, LE_VOICE_HISTORY_PREVIEW_CHARS,
-            LE_VOICE_HISTORY_PREVIEW_CHARS);
+            LE_VOICE_HISTORY_PREVIEW_CHARS, -1);
 
         if (len < 0)
             return -1;
@@ -772,10 +811,10 @@ int le_voice_history_serialize_page(const struct le_voice_history *history,
         if (i)
             out[pos++] = ',';
         len = append_turn_object(out + pos, size - pos,
-                                 le_voice_history_at(history, offset + i),
+                                 matches[offset + i],
                                  history->generation, 1,
                                  LE_VOICE_HISTORY_PREVIEW_CHARS,
-                                 LE_VOICE_HISTORY_PREVIEW_CHARS);
+                                 LE_VOICE_HISTORY_PREVIEW_CHARS, -1);
         if (len < 0 || (size_t)len >= size - pos)
             return -1;
         pos += (size_t)len;
@@ -785,4 +824,12 @@ int le_voice_history_serialize_page(const struct le_voice_history *history,
     out[pos] = '\0';
     *next_offset = next;
     return (int)pos;
+}
+
+int le_voice_history_serialize_page(const struct le_voice_history *history,
+                                    unsigned offset, char *out, size_t size,
+                                    unsigned *next_offset)
+{
+    return le_voice_history_serialize_filtered_page(
+        history, offset, NULL, out, size, next_offset);
 }

@@ -647,6 +647,146 @@ int main(void)
         CHECK(strstr(buffer, "\"transcript_preview\":\"late\"") != NULL);
     }
 
+    /* ---- filters: hides rejected/self-wake; status and path narrow ---- */
+    {
+        struct le_voice_history filtered;
+        struct le_voice_turn_record record;
+        struct le_voice_history_filter filter;
+        unsigned long long filtered_generation;
+        unsigned filtered_next = 0;
+
+        le_voice_history_init(&filtered);
+        filtered_generation = le_voice_history_generation(&filtered);
+        record = make_record("local-completed", LE_VOICE_TURN_COMPLETED,
+                             "a", "b");
+        record.path = LE_VOICE_PATH_LOCAL;
+        CHECK(le_voice_history_add(&filtered, filtered_generation,
+                                   &record) == 1);
+        record = make_record("ha-completed", LE_VOICE_TURN_COMPLETED,
+                             "c", "d");
+        record.path = LE_VOICE_PATH_HOME_ASSISTANT;
+        CHECK(le_voice_history_add(&filtered, filtered_generation,
+                                   &record) == 1);
+        record = make_record("local-rejected", LE_VOICE_TURN_REJECTED, "", "");
+        record.path = LE_VOICE_PATH_LOCAL;
+        CHECK(le_voice_history_add(&filtered, filtered_generation,
+                                   &record) == 1);
+        record = make_record("ha-self", LE_VOICE_TURN_SELF_WAKE, "", "x");
+        record.path = LE_VOICE_PATH_HOME_ASSISTANT;
+        CHECK(le_voice_history_add(&filtered, filtered_generation,
+                                   &record) == 1);
+
+        filter.path = -1;
+        filter.status = -1;
+        filter.wakes_all = 0;
+        length = le_voice_history_serialize_filtered_page(
+            &filtered, 0, &filter, buffer, sizeof(buffer), &filtered_next);
+        CHECK(length > 0 && (size_t)length < sizeof(buffer));
+        CHECK(filtered_next == 0);
+        CHECK(strstr(buffer, "\"total\":2") != NULL);
+        CHECK(strstr(buffer, "\"status\":\"rejected\"") == NULL);
+        CHECK(strstr(buffer, "\"status\":\"self_wake\"") == NULL);
+        CHECK(strstr(buffer, "\"request_id\":\"local-completed\"") != NULL);
+        CHECK(strstr(buffer, "\"request_id\":\"ha-completed\"") != NULL);
+
+        /* wakes=all brings the hidden wakes back. */
+        filter.wakes_all = 1;
+        length = le_voice_history_serialize_filtered_page(
+            &filtered, 0, &filter, buffer, sizeof(buffer), &filtered_next);
+        CHECK(length > 0);
+        CHECK(strstr(buffer, "\"total\":4") != NULL);
+        CHECK(strstr(buffer, "\"status\":\"rejected\"") != NULL);
+        CHECK(strstr(buffer, "\"status\":\"self_wake\"") != NULL);
+
+        /* An explicit status wins over the default hide. */
+        filter.wakes_all = 0;
+        filter.status = LE_VOICE_TURN_REJECTED;
+        length = le_voice_history_serialize_filtered_page(
+            &filtered, 0, &filter, buffer, sizeof(buffer), &filtered_next);
+        CHECK(length > 0);
+        CHECK(strstr(buffer, "\"total\":1") != NULL);
+        CHECK(strstr(buffer, "\"status\":\"rejected\"") != NULL);
+        filter.status = LE_VOICE_TURN_SELF_WAKE;
+        length = le_voice_history_serialize_filtered_page(
+            &filtered, 0, &filter, buffer, sizeof(buffer), &filtered_next);
+        CHECK(length > 0);
+        CHECK(strstr(buffer, "\"total\":1") != NULL);
+        CHECK(strstr(buffer, "\"status\":\"self_wake\"") != NULL);
+
+        /* Path and status compose; the hide still applies while wakes=all
+           is off. */
+        filter.status = -1;
+        filter.path = LE_VOICE_PATH_HOME_ASSISTANT;
+        length = le_voice_history_serialize_filtered_page(
+            &filtered, 0, &filter, buffer, sizeof(buffer), &filtered_next);
+        CHECK(length > 0);
+        CHECK(strstr(buffer, "\"total\":1") != NULL);
+        CHECK(strstr(buffer, "\"request_id\":\"ha-completed\"") != NULL);
+        filter.wakes_all = 1;
+        length = le_voice_history_serialize_filtered_page(
+            &filtered, 0, &filter, buffer, sizeof(buffer), &filtered_next);
+        CHECK(length > 0);
+        CHECK(strstr(buffer, "\"total\":2") != NULL);
+        filter.path = LE_VOICE_PATH_LOCAL;
+        filter.wakes_all = 0;
+        filter.status = LE_VOICE_TURN_COMPLETED;
+        length = le_voice_history_serialize_filtered_page(
+            &filtered, 0, &filter, buffer, sizeof(buffer), &filtered_next);
+        CHECK(length > 0);
+        CHECK(strstr(buffer, "\"total\":1") != NULL);
+        CHECK(strstr(buffer, "\"request_id\":\"local-completed\"") != NULL);
+
+        /* An offset past the matching records is an empty page, not an
+           error, and never skips hidden records into the count. */
+        filter.status = -1;
+        filter.path = -1;
+        length = le_voice_history_serialize_filtered_page(
+            &filtered, 2, &filter, buffer, sizeof(buffer), &filtered_next);
+        CHECK(length > 0);
+        CHECK(strstr(buffer, "\"total\":2") != NULL);
+        CHECK(strstr(buffer, "\"offset\":2") != NULL);
+        CHECK(strstr(buffer, "\"turns\":[]") != NULL);
+    }
+
+    /* ---- detail audio flag is opt-in; the older serializer is unchanged ---- */
+    {
+        struct le_voice_history audio_history;
+        struct le_voice_turn_record record =
+            make_record("audio", LE_VOICE_TURN_COMPLETED, "hello", "hi");
+        unsigned long long audio_generation;
+        char plain[SERIAL_BUFFER];
+        char detail[SERIAL_BUFFER];
+        int plain_length;
+        uint64_t audio_id;
+
+        le_voice_history_init(&audio_history);
+        audio_generation = le_voice_history_generation(&audio_history);
+        CHECK(le_voice_history_add(&audio_history, audio_generation,
+                                   &record) == 1);
+        audio_id = le_voice_history_at(&audio_history, 0)->id;
+        plain_length = le_voice_history_serialize_entry(
+            &audio_history, audio_id, plain, sizeof(plain));
+        CHECK(plain_length > 0 && (size_t)plain_length < sizeof(plain));
+        CHECK(strstr(plain, "\"audio\":") == NULL);
+
+        length = le_voice_history_serialize_entry_audio(
+            &audio_history, audio_id, 1, detail, sizeof(detail));
+        CHECK(length > 0);
+        CHECK(strstr(detail, "\"audio\":true") != NULL);
+        length = le_voice_history_serialize_entry_audio(
+            &audio_history, audio_id, 0, detail, sizeof(detail));
+        CHECK(length > 0);
+        CHECK(strstr(detail, "\"audio\":false") != NULL);
+        /* -1 keeps the byte-identical output of the older entry. */
+        length = le_voice_history_serialize_entry_audio(
+            &audio_history, audio_id, -1, detail, sizeof(detail));
+        CHECK(length == plain_length);
+        CHECK(!strcmp(detail, plain));
+        CHECK(le_voice_history_serialize_entry_audio(
+                  &audio_history, audio_id + 100, 1, detail,
+                  sizeof(detail)) == -1);
+    }
+
     puts("voice history: 50-turn pages, text window, steps and statuses: ok");
     return 0;
 

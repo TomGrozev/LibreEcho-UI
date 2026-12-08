@@ -33,8 +33,43 @@ function bindVoiceClips(clips){
   document.querySelectorAll('[data-clip-play],[data-clip-download]').forEach(b=>b.onclick=async()=>{const id=b.dataset.clipPlay||b.dataset.clipDownload;try{const url=URL.createObjectURL(await clipBlob(id));if(b.dataset.clipPlay){const player=$('#clip-player');if(player.src)URL.revokeObjectURL(player.src);player.src=url;player.hidden=false;player.play().catch(()=>{})}else{const a=document.createElement('a');a.href=url;a.download=id+'.wav';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000)}}catch(error){toast(error.message,true)}});
   $('#clear-voice-clips')?.addEventListener('click',async()=>{if(state.busy||!window.confirm('Delete every saved wake clip on this device?'))return;setBusy(true);try{await api('/voice/clips/clear',{method:'POST'});toast('Saved clips deleted')}catch(error){toast(error.message,true)}finally{setBusy(false);try{await privacyPage()}catch(error){toast(error.message,true)}}});
 }
+/* Keep audio decides whether microphone audio of each turn is kept, so it is
+   a privacy setting and lives here; the Voice log page only reads turns and
+   plays whatever audio this switch kept. */
+function voiceLogPrivacyPanel(settings){
+ const link='<p class="muted"><a href="/voice-log" id="privacy-voice-log-link">Open the Voice log</a> to read recent turns and play kept audio.</p>';
+ if(!settings||typeof settings!=='object')return panel('Voice log','<div class="notice unsupported"><strong>Keep audio state unavailable</strong><span>The device did not report the voice-log setting.</span></div>'+link,'voice-log-privacy-panel');
+ const rate=Number(settings.sample_rate)||16000,maxSamples=Number(settings.max_samples)||0;
+ return panel('Voice log',
+  '<p class="muted">The voice log keeps the newest wakes and turns in RAM on this device. Their audio is kept only while this switch is on.</p>'+
+  toggle('Keep audio for recent turns',settings.keep_audio===true,'privacy-keep-audio')+
+  '<p class="muted voice-audio-warning">Audio is kept in RAM only and is lost on reboot or Clear.</p>'+
+  `<dl class="facts"><dt>Kept clips</dt><dd id="privacy-voice-log-count">${esc(voiceLogStatsText(settings))}</dd>`+
+  `<dt>Format</dt><dd>${esc(Math.round(rate/1000)+' kHz mono, 16-bit PCM')}${maxSamples?`, up to ${Math.round(maxSamples/rate)} s per turn`:''}</dd></dl>`+
+  link,'voice-log-privacy-panel');
+}
+/* The switch saves on change and patches the count in place, so the page is
+   not rebuilt under the keyboard focus. setBusy disables the switch, which
+   drops its focus, so focus is handed back once the save settles. */
+function bindVoiceLogPrivacy(settings){
+ const keep=$('#privacy-keep-audio');
+ if(!settings||!keep)return;
+ keep.onchange=async()=>{
+  const wanted=keep.checked,focused=document.activeElement===keep;
+  if(state.busy){keep.checked=!wanted;return}
+  setBusy(true);
+  try{
+   const next=await api('/assistant/voice-log',{method:'PUT',body:JSON.stringify({keep_audio:!!wanted})});
+   toast(wanted?'Turn audio will be kept':'Turn audio will not be kept');
+   keep.checked=!!(next&&next.keep_audio);
+   const count=$('#privacy-voice-log-count');
+   if(count)count.textContent=voiceLogStatsText(next);
+  }catch(error){keep.checked=!wanted;toast(error.message,true)}
+  finally{setBusy(false);if(focused)keep.focus()}
+ };
+}
 async function privacyPage(){
-  const pair=await Promise.all([api('/privacy'),api('/assistant').catch(()=>null),api('/voice-pipeline').catch(()=>null),api('/live').catch(()=>null),api('/voice/clips').catch(()=>null)]),p=pair[0],a=pair[1],pipeline=pair[2],live=pair[3],clips=pair[4];
+ const pair=await Promise.all([api('/privacy'),api('/assistant').catch(()=>null),api('/voice-pipeline').catch(()=>null),api('/live').catch(()=>null),api('/voice/clips').catch(()=>null),api('/assistant/voice-log').catch(()=>null)]),p=pair[0],a=pair[1],pipeline=pair[2],live=pair[3],clips=pair[4],voiceLog=pair[5];
   const localStack=a?.provider==='openai-compatible'&&a.enabled,assistantRemote=!!a?.enabled,pipelineCustom=pipeline?.mode==='custom',pipelineHA=pipeline?.mode==='home-assistant',pipelineRemote=pipelineCustom||pipelineHA,liveRemote=live?.enabled===true;
   const unknown=!a||typeof a.enabled!=='boolean'||(a.enabled&&!['openai-compatible','openai-codex'].includes(a.provider))||!['local','custom','home-assistant'].includes(pipeline?.mode)||typeof live?.enabled!=='boolean'||['pending','failed'].includes(pipeline?.restart?.state);
   const mode=p.audio_retention_mode||p.audio_retention||'none',remote=p.audio_remote_destination||{},ha=pipeline?.home_assistant||{};
@@ -47,8 +82,10 @@ async function privacyPage(){
   const health='<dl class="facts"><dt>Voice pipeline</dt><dd>'+esc(pipeline?.mode||'Unavailable')+'</dd>'+(pipelineCustom?`<dt>Whisper</dt><dd class="${pipeline.stt?.reachable?'connected':''}">${pipeline.stt?.reachable?'Reachable':'Unavailable'}</dd><dt>Piper</dt><dd class="${pipeline.tts?.reachable?'connected':''}">${pipeline.tts?.reachable?'Reachable':'Unavailable'}</dd>`:'')+`<dt>Language model</dt><dd>${!a?'Unavailable':assistantRemote?esc(localStack?(a.base_url||'Endpoint unavailable'):'ChatGPT'):'Disabled'}</dd>`+(pipelineHA?`<dt>Home Assistant (ESPHome)</dt><dd>${ha.connected?'Connected':ha.ready?'Ready — awaiting Home Assistant':'Unavailable'} · TCP ${esc(ha.port||6053)} · Host not exposed by the API</dd>`:'')+(liveRemote?'<dt>GPT-Live</dt><dd>Enabled — OpenAI Realtime</dd>':'')+'</dl>';
   const remoteState=mode==='remote'?`<div class="notice unsupported"><strong>Remote retention transport unavailable (${esc(remote.state||'unavailable')})</strong><span>${esc(remote.last_error||'Audio is not stored locally while remote retention is unavailable. No upload is attempted by this release.')}</span></div>`:'';
   const retention=select('Microphone audio retention',mode,'audio-retention-mode',['none','local','remote'])+select('Audio retention duration',`${p.audio_retention_hours||24} hours`,'audio-retention-hours',['24 hours','168 hours','720 hours'])+select('Audio size cap',`${p.audio_retention_max_mb||64} MiB`,'audio-retention-max-mb',['16 MiB','64 MiB','256 MiB'])+field('Remote HTTPS destination',remote.url||'','audio-retention-destination','url','maxlength="255" autocomplete="off" placeholder="https://nas.example/retained-audio"')+remoteState+'<div class="privacy-callout">Remote retention is opt-in and uses an HTTPS destination with credentials supplied out of band. This release has no upload transport, so an unavailable remote target disables retention rather than filling local storage or silently dropping audio.</div>';
-  content.innerHTML='<div class="settings-grid">'+panel('Processing',routes+health+toggle('Allow configured network AI services',!p.local_only,'local-only')+toggle('Retain microphone audio',mode!=='none','audio-retention')+futureReportingConsent(p)+saveButton('save-privacy'))+panel('Retention',retention+select('Log retention',String(p.log_retention_hours)+' hours','retention',['24 hours','168 hours','720 hours'])+ '<div class="privacy-callout">Secrets, API keys, remote credentials, and microphone audio are excluded from configuration exports.</div>'+saveButton('save-retention'))+activePingPanel(p.active_device_ping)+voiceClipsPanel(clips)+'</div>';
+  content.innerHTML='<div class="settings-grid">'+panel('Processing',routes+health+toggle('Allow configured network AI services',!p.local_only,'local-only')+toggle('Retain microphone audio',mode!=='none','audio-retention')+futureReportingConsent(p)+saveButton('save-privacy'))+panel('Retention',retention+select('Log retention',String(p.log_retention_hours)+' hours','retention',['24 hours','168 hours','720 hours'])+ '<div class="privacy-callout">Secrets, API keys, remote credentials, and microphone audio are excluded from configuration exports.</div>'+saveButton('save-retention'))+activePingPanel(p.active_device_ping)+voiceClipsPanel(clips)+voiceLogPrivacyPanel(voiceLog)+'</div>';
   bindVoiceClips(clips);
+  bindVoiceLogPrivacy(voiceLog);
+  const privacyVoiceLog=$('#privacy-voice-log-link');if(privacyVoiceLog)privacyVoiceLog.onclick=e=>{e.preventDefault();showPage('Voice log')};
   bindDirty(['#local-only','#audio-retention','#audio-retention-mode','#audio-retention-hours','#audio-retention-max-mb','#audio-retention-destination','#telemetry','#crash-reports'],'#save-privacy');bindDirty(['#retention','#audio-retention-mode','#audio-retention-hours','#audio-retention-max-mb','#audio-retention-destination'],'#save-retention');
   $('#audio-retention').onchange=()=>{$('#audio-retention-mode').value=$('#audio-retention').checked?(mode==='none'?'local':mode):'none'};
   $('#audio-retention-mode').onchange=()=>{$('#audio-retention').checked=$('#audio-retention-mode').value!=='none'};

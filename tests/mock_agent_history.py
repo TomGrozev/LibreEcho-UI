@@ -128,6 +128,75 @@ def page_turn(turn, generation):
     page["history_generation"] = generation
     return page
 
+TURN_AUDIO_LIMITS = {
+    "max_count": 10,
+    "max_bytes": 8 * 1024 * 1024,
+    "max_samples": 480000,
+    "sample_rate": 16000,
+}
+
+
+def turn_audio_stats():
+    """Count the kept WAVs in the directory the suite gave the daemon."""
+    directory = os.environ.get("LIBREECHO_VOICE_LOG_AUDIO_DIR")
+    count = 0
+    total = 0
+    if directory:
+        try:
+            for entry in os.scandir(directory):
+                if entry.name.startswith("turn-") and entry.name.endswith(".wav"):
+                    count += 1
+                    total += entry.stat().st_size
+        except OSError:
+            pass
+    return count, total
+
+
+def clear_turn_audio():
+    directory = os.environ.get("LIBREECHO_VOICE_LOG_AUDIO_DIR")
+    if not directory:
+        return
+    try:
+        for entry in os.scandir(directory):
+            if entry.name.startswith("turn-") and entry.name.endswith(".wav"):
+                os.unlink(entry.path)
+    except OSError:
+        pass
+
+
+def settings_data(keep_audio):
+    count, total = turn_audio_stats()
+    data = {
+        "keep_audio": bool(keep_audio),
+        "audio_count": count,
+        "audio_bytes": total,
+    }
+    data.update(TURN_AUDIO_LIMITS)
+    return data
+
+
+def request_args(request):
+    args = request.get("args") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args or "{}")
+        except ValueError:
+            args = {}
+    return args
+
+
+def filter_turns(path, status, wakes):
+    turns = list(VOICE_TURNS)
+    if path:
+        turns = [turn for turn in turns if turn["path"] == path]
+    if status:
+        turns = [turn for turn in turns if turn["status"] == status]
+    elif wakes != "all":
+        turns = [turn for turn in turns
+                 if turn["status"] not in ("rejected", "self_wake")]
+    return turns
+
+
 LATENCY_TURN = {
     "at_ms": 1724457600123,
     "stt_audio_ms": 1200,
@@ -146,37 +215,27 @@ class Handler(socketserver.StreamRequestHandler):
             request = json.loads(self.rfile.readline().decode())
             command = request.get("cmd")
             if command == "voice_history":
-                args = request.get("args") or {}
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args or "{}")
-                    except ValueError:
-                        args = {}
+                args = request_args(request)
                 offset = args.get("offset", 0)
                 if isinstance(offset, bool) or not isinstance(offset, int) \
                         or offset < 0:
                     offset = 0
-                cleared = self.server.voice_cleared
-                turns = [] if cleared else [
-                    page_turn(turn, self.server.voice_generation)
-                    for turn in VOICE_TURNS[offset:]
-                ]
+                turns = [] if self.server.voice_cleared else filter_turns(
+                    args.get("path"), args.get("status"), args.get("wakes"))
                 data = {
                     "capacity": 50,
                     "text_window": 10,
-                    "total": 0 if cleared else len(VOICE_TURNS),
+                    "total": len(turns),
                     "offset": offset,
                     "next_offset": 0,
                     "history_generation": self.server.voice_generation,
-                    "turns": turns,
+                    "turns": [
+                        page_turn(turn, self.server.voice_generation)
+                        for turn in turns[offset:]
+                    ],
                 }
             elif command == "voice_history_entry":
-                args = request.get("args") or {}
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args or "{}")
-                    except ValueError:
-                        args = {}
+                args = request_args(request)
                 if self.server.voice_cleared or args.get("id") != VOICE_TURN["id"]:
                     self.reject(request.get("id", 0),
                                 "voice history entry was not found")
@@ -186,8 +245,14 @@ class Handler(socketserver.StreamRequestHandler):
             elif command == "voice_history_clear":
                 self.server.voice_cleared = True
                 self.server.voice_generation += 1
+                clear_turn_audio()
                 data = {"cleared": True,
                         "history_generation": self.server.voice_generation}
+            elif command == "voice_log_settings":
+                args = request_args(request)
+                if "keep_audio" in args:
+                    self.server.keep_audio = bool(args["keep_audio"])
+                data = settings_data(self.server.keep_audio)
             elif command == "history":
                 data = {"history_generation": self.server.generation,
                         "turns": [] if self.server.latency_cleared else [LATENCY_TURN]}
@@ -196,6 +261,7 @@ class Handler(socketserver.StreamRequestHandler):
                 self.server.voice_cleared = True
                 self.server.generation += 1
                 self.server.voice_generation += 1
+                clear_turn_audio()
                 data = {}
             elif command == "respond":
                 time.sleep(2.0)
@@ -225,6 +291,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     allow_reuse_address = True
     latency_cleared = False
     voice_cleared = False
+    keep_audio = False
     generation = 1
     voice_generation = 3
 
