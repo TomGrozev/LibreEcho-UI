@@ -53,6 +53,15 @@ int main(void)
     CHECK(persist_epoch(path, 1000000000) == 0);
     CHECK(access(path, F_OK) != 0);
 
+    CHECK(strcmp(resolve_clock_source(0, 1), "persisted") == 0);
+    if (clock_valid()) {
+        CHECK(strcmp(resolve_clock_source(1, 1), "rtc") == 0);
+        CHECK(strcmp(resolve_clock_source(0, 0), "system-clock") == 0);
+    } else {
+        CHECK(strcmp(resolve_clock_source(1, 1), "unset") == 0);
+        CHECK(strcmp(resolve_clock_source(0, 0), "unset") == 0);
+    }
+
     printf("timed epoch persistence: ok\n");
     return 0;
 }

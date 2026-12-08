@@ -100,6 +100,24 @@ grep -qx 'state=failed' "$root/failure.status"
 grep -qx 'ntpd_exit_status=7' "$root/failure.status"
 grep -qx 'last_error=simulated DNS failure ' "$root/failure.status"
 
+# Restoring a persisted epoch on boot never reports an earlier session's
+# sync timestamp as this boot's last_sync_epoch.
+if ./build/libreecho-timed \
+    --one-shot \
+    --ntpd "$root/ntpd-failure" \
+    --config "$root/ntp.conf" \
+    --persistent-config "$root/missing-persistent.conf" \
+    --status "$root/restored-failure.status" \
+    --rtc-device "$root/missing-rtc0" \
+    --rtc-sysfs-dev "$root/missing-sysfs-dev" \
+    --epoch-file "$root/no-rtc-epoch" \
+    --network-ready-file "$root/network-ready" >/dev/null 2>&1; then
+    echo "failed ntpd with persisted epoch was accepted" >&2
+    exit 1
+fi
+grep -qx 'state=failed' "$root/restored-failure.status"
+grep -qx 'last_sync_epoch=0' "$root/restored-failure.status"
+
 cat >"$root/persistent.conf" <<'EOF'
 server ntp.example.test
 EOF

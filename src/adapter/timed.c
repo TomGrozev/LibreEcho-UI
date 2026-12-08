@@ -576,6 +576,15 @@ static int parse_options(int argc, char **argv, struct options *options)
     return 0;
 }
 
+static const char *resolve_clock_source(int rtc_available, int restored_persisted)
+{
+    if (rtc_available)
+        return clock_valid() ? "rtc" : "unset";
+    if (restored_persisted)
+        return "persisted";
+    return clock_valid() ? "system-clock" : "unset";
+}
+
 int main(int argc, char **argv)
 {
     struct options options = {
@@ -589,8 +598,7 @@ int main(int argc, char **argv)
     char peers[MAX_PEERS][MAX_PEER_LEN + 1], servers[1100];
     const char *config_source = "image";
     const char *clock_source;
-    long last_sync_epoch = 0;
-    int count, status, rtc_available;
+    int count, status, rtc_available, restored_persisted = 0;
     int output_fd = -1;
     int hook_result;
     pid_t pid;
@@ -624,15 +632,13 @@ int main(int argc, char **argv)
     peers_csv(servers, sizeof(servers), peers, count);
     rtc_available = ensure_rtc_node(options.rtc_device,
                                     options.rtc_sysfs_dev);
-    if (rtc_available)
-        clock_source = clock_valid() ? "rtc" : "unset";
-    else if (!clock_valid() &&
-             restore_persisted_clock(&options, &last_sync_epoch))
-        clock_source = "persisted";
-    else
-        clock_source = clock_valid() ? "system-clock" : "unset";
+    if (!rtc_available && !clock_valid() &&
+        restore_persisted_clock(&options, NULL))
+        restored_persisted = 1;
+    clock_source = resolve_clock_source(rtc_available, restored_persisted);
+    /* Never report an earlier session's sync timestamp as this boot's sync. */
     (void)write_status(options.status, "waiting-network", clock_source, 0,
-                       rtc_available, 0, last_sync_epoch, config_source,
+                       rtc_available, 0, 0, config_source,
                        servers);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
@@ -653,6 +659,9 @@ int main(int argc, char **argv)
         (void)setenv("LIBREECHO_TIME_HOOK", "1", 1);
         (void)setenv("LIBREECHO_TIME_SERVERS", servers, 1);
         (void)setenv("LIBREECHO_TIME_CONFIG_SOURCE", config_source, 1);
+        rtc_available = ensure_rtc_node(options.rtc_device,
+                                        options.rtc_sysfs_dev);
+        clock_source = resolve_clock_source(rtc_available, restored_persisted);
         (void)write_status(options.status, "synchronizing",
                            clock_source, 0,
                            rtc_available, 0, 0, config_source, servers);
@@ -700,6 +709,7 @@ int main(int argc, char **argv)
             (void)setenv("LIBREECHO_TIME_NTP_EXIT", "0", 1);
             hook_result = sync_hook(&options);
             if (hook_result == 0) {
+                restored_persisted = 0;
                 (void)unsetenv("LIBREECHO_TIME_ERROR");
                 if (options.one_shot)
                     return 0;
@@ -711,6 +721,10 @@ int main(int argc, char **argv)
                 return 1;
         } else if (options.one_shot) {
             int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+            rtc_available = ensure_rtc_node(options.rtc_device,
+                                            options.rtc_sysfs_dev);
+            clock_source = resolve_clock_source(rtc_available,
+                                                restored_persisted);
             (void)write_status(options.status, "failed",
                                clock_source, 0,
                                rtc_available, 0, 0, config_source, servers);
@@ -718,6 +732,9 @@ int main(int argc, char **argv)
         }
         le_log_warn("ntpd exited; retrying in %d seconds",
                     options.retry_seconds);
+        rtc_available = ensure_rtc_node(options.rtc_device,
+                                        options.rtc_sysfs_dev);
+        clock_source = resolve_clock_source(rtc_available, restored_persisted);
         (void)write_status(options.status, "retrying",
                            clock_source, 0,
                            rtc_available, 0, 0, config_source, servers);
