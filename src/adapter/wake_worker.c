@@ -33,6 +33,9 @@
 #define WAKE_RELOAD_SECONDS 5
 #define WAKE_LOCKOUT_SAMPLES 28000ULL
 #define WAKE_HISTORY_BLOCKS 16U
+/* Automatic recovery backoff: one second, doubling, capped at 30. */
+#define WAKE_RETRY_INITIAL_NS 1000000000ULL
+#define WAKE_RETRY_MAX_NS 30000000000ULL
 
 struct wake_block {
   int16_t samples[WAKE_BLOCK_SAMPLES];
@@ -83,6 +86,9 @@ struct wake_worker_impl {
   int reload_cancelled;
   int reload_result;
   uint64_t last_inference_ns;
+  /* Automatic recovery deadline/backoff, owned by the inference thread. */
+  uint64_t retry_at_ns;
+  uint64_t retry_backoff_ns;
 
   int16_t accumulating[WAKE_BLOCK_SAMPLES];
   size_t accumulated;
@@ -374,9 +380,54 @@ static void decode_score(struct wake_worker_impl *worker,
                 samples);
 }
 
+/* The one engine reload path, run on the inference thread. Called and returns
+ * with the worker mutex held. Loading runs unlocked so submit and control
+ * never wait on model initialization; the swap publishes only a successful
+ * load and retires the previous engine after the lock is dropped. `manual`
+ * honours a cancel left by a timed-out explicit reload; an automatic recovery
+ * is never blocked by one. */
+static int reload_engine(struct wake_worker_impl *worker, int manual) {
+  struct le_wake_engine *replacement, *retired;
+  unsigned int i;
+  int result = -1;
+
+  /* No feed can compete with model initialization/warmup: this is
+   * the same inference thread. Retain the old engine until load
+   * succeeds, including on a cancelled/late initialization. */
+  pthread_mutex_unlock(&worker->mutex);
+  replacement = le_wake_engine_create_words(
+      worker->model_directory, worker->threads,
+      worker->has_second ? worker->second_classifier : NULL);
+  pthread_mutex_lock(&worker->mutex);
+  retired = replacement;
+  if (manual)
+    worker->reload_result = -1;
+  if (replacement && (!manual || !worker->reload_cancelled) &&
+      !worker->stopping) {
+    retired = worker->engine;
+    worker->engine = replacement;
+    worker->read_position = worker->write_position = worker->queued = 0;
+    worker->accumulated = 0;
+    memset(&worker->accumulated_observation, 0,
+           sizeof(worker->accumulated_observation));
+    for (i = 0; i < WAKE_MAX_WORDS; ++i)
+      memset(&worker->words[i].decoder, 0, sizeof(worker->words[i].decoder));
+    apply_sensitivity(worker);
+    worker->inference_failed = 0;
+    worker->last_inference_ns = 0;
+    result = 0;
+    if (manual)
+      worker->reload_result = 0;
+  }
+  pthread_mutex_unlock(&worker->mutex);
+  if (retired)
+    le_wake_engine_destroy(retired);
+  pthread_mutex_lock(&worker->mutex);
+  return result;
+}
+
 static void *wake_thread(void *opaque) {
   struct wake_worker_impl *worker = opaque;
-  unsigned int i;
   /* Audio fed since the last score. microWakeWord runs an inference per 30 ms
    * but reports only the newest score per fed block, so this is the only
    * measure of how much audio one decode call stands for. */
@@ -389,50 +440,57 @@ static void *wake_thread(void *opaque) {
     unsigned int inference_us;
 
     pthread_mutex_lock(&worker->mutex);
-    while ((worker->queued == 0 || worker->inference_failed) &&
-           !worker->stopping && !worker->reload_requested)
-      pthread_cond_wait(&worker->condition, &worker->mutex);
-    if (worker->reload_requested) {
-      struct le_wake_engine *replacement, *retired;
+    for (;;) {
+      const int feedable = worker->queued > 0 && !worker->inference_failed;
 
-      /* No feed can compete with model initialization/warmup: this is
-       * the same inference thread. Retain the old engine until load
-       * succeeds, including on a cancelled/late initialization. */
-      pthread_mutex_unlock(&worker->mutex);
-      replacement = le_wake_engine_create_words(
-          worker->model_directory, worker->threads,
-          worker->has_second ? worker->second_classifier : NULL);
-      pthread_mutex_lock(&worker->mutex);
-      retired = replacement;
-      worker->reload_result = -1;
-      if (replacement && !worker->reload_cancelled && !worker->stopping) {
-        retired = worker->engine;
-        worker->engine = replacement;
-        worker->read_position = worker->write_position = worker->queued = 0;
-        worker->accumulated = 0;
-        memset(&worker->accumulated_observation, 0,
-               sizeof(worker->accumulated_observation));
-        for (i = 0; i < WAKE_MAX_WORDS; ++i)
-          memset(&worker->words[i].decoder, 0,
-                 sizeof(worker->words[i].decoder));
-        apply_sensitivity(worker);
-        worker->inference_failed = 0;
-        worker->last_inference_ns = 0;
-        worker->reload_result = 0;
+      if (worker->reload_requested || feedable ||
+          (worker->stopping && !feedable))
+        break;
+      if (worker->inference_failed) {
+        uint64_t now = wake_now_ns();
+        struct timespec deadline;
+
+        if (worker->retry_at_ns <= now)
+          break;
+        deadline.tv_sec = (time_t)(worker->retry_at_ns / 1000000000ULL);
+        deadline.tv_nsec = (long)(worker->retry_at_ns % 1000000000ULL);
+        pthread_cond_timedwait(&worker->condition, &worker->mutex, &deadline);
+        continue;
       }
-      pthread_mutex_unlock(&worker->mutex);
-      if (retired)
-        le_wake_engine_destroy(retired);
-      pthread_mutex_lock(&worker->mutex);
+      pthread_cond_wait(&worker->condition, &worker->mutex);
+    }
+    if (worker->reload_requested) {
+      int result = reload_engine(worker, 1);
+
+      worker->reload_result = result;
       worker->reload_requested = 0;
       pthread_cond_broadcast(&worker->condition);
       pthread_mutex_unlock(&worker->mutex);
       unscored_samples = 0;
       continue;
     }
-    if ((worker->queued == 0 || worker->inference_failed) && worker->stopping) {
+    /* An explicit reload above wins; a stopping worker never starts an
+     * automatic one, but still drains queued audio through the old engine. */
+    if (worker->stopping &&
+        (worker->queued == 0 || worker->inference_failed)) {
       pthread_mutex_unlock(&worker->mutex);
       break;
+    }
+    if (worker->inference_failed) {
+      int recovered = reload_engine(worker, 0) == 0;
+
+      if (recovered) {
+        worker->retry_at_ns = 0;
+        worker->retry_backoff_ns = WAKE_RETRY_INITIAL_NS;
+      } else {
+        worker->retry_backoff_ns *= 2U;
+        if (worker->retry_backoff_ns > WAKE_RETRY_MAX_NS)
+          worker->retry_backoff_ns = WAKE_RETRY_MAX_NS;
+        worker->retry_at_ns = wake_now_ns() + worker->retry_backoff_ns;
+      }
+      pthread_mutex_unlock(&worker->mutex);
+      unscored_samples = 0;
+      continue;
     }
     block = worker->queue[worker->read_position];
     worker->read_position = (worker->read_position + 1U) % WAKE_QUEUE_BLOCKS;
@@ -446,8 +504,12 @@ static void *wake_thread(void *opaque) {
       worker->metrics.failed = 1;
       pthread_mutex_lock(&worker->mutex);
       worker->inference_failed = 1;
+      /* Retry the load in place on this thread; the worker stays deaf
+       * (health false) until an attempt publishes a working engine. */
+      worker->retry_backoff_ns = WAKE_RETRY_INITIAL_NS;
+      worker->retry_at_ns = wake_now_ns() + WAKE_RETRY_INITIAL_NS;
       pthread_mutex_unlock(&worker->mutex);
-      /* Keep the existing worker dormant so a later reload can recover
+      /* Keep the existing worker dormant so the automatic reload can recover
        * without adding a second inference thread. No more PCM is fed
        * to the failed engine unless reinitialization succeeds. */
       unscored_samples += WAKE_BLOCK_SAMPLES;

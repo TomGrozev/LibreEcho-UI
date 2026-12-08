@@ -45,6 +45,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 #define PROBE_TIMEOUT_MS 1500
 #define DEFAULT_INTERVAL_S 5
@@ -163,6 +164,38 @@ static int probe_socket(const char *path)
     return rc == LE_ADAPTER_OK;
 }
 
+/*
+ * waked answers "status" even when its inference thread has latched a failure,
+ * so the reply body is the health signal, not the fact that it answered. It is
+ * healthy when it has never processed audio (there is no payload to infer, and
+ * restarting an idle daemon forever is not recovery) or when it is inferring
+ * right now; a waked that once heard and no longer infers is the deaf defect.
+ * A missing or malformed field is as bad as a dead socket. The status line is
+ * about 1.4 KB, so the buffer is sized to hold it whole.
+ */
+static int probe_waked(const char *path)
+{
+    struct le_adapter *adapter;
+    char response[2048];
+    long long frames = 0;
+    int active = 0;
+    int rc;
+
+    adapter = le_adapter_connect(path, PROBE_TIMEOUT_MS);
+    if (!adapter)
+        return 0;
+    rc = le_adapter_call(adapter, "status", "{}", response, sizeof(response));
+    le_adapter_close(adapter);
+    if (rc != LE_ADAPTER_OK)
+        return 0;
+    if (json_get_int64(response, "processed_frames", &frames) != 1 ||
+        frames < 0)
+        return 0;
+    if (json_get_bool(response, "inference_active", &active) != 1)
+        return 0;
+    return frames == 0 || active;
+}
+
 static int probe_pidfile(const char *path)
 {
     char line[64];
@@ -188,6 +221,8 @@ static int probe(const struct service_desc *service)
 {
     if(!strcmp(service->name,"esphomed"))
         return le_esphome_health_default(service->probe_path,"ready");
+    if (!strcmp(service->name, "waked"))
+        return probe_waked(service->probe_path);
     if (service->kind == PROBE_PIDFILE)
         return probe_pidfile(service->probe_path);
     return probe_socket(service->probe_path);
@@ -278,6 +313,47 @@ static int in_group(const struct supervised *services, size_t index,
            services[index].desc->init_script != NULL;
 }
 
+/* Index of the group's waked member, or `count` when the group has none. */
+static size_t group_waked_index(const struct supervised *services,
+                                size_t count, size_t leader)
+{
+    size_t i;
+
+    for (i = 0; i < count; ++i)
+        if (in_group(services, i, leader) &&
+            !strcmp(services[i].desc->name, "waked"))
+            return i;
+    return count;
+}
+
+/*
+ * Drop the restart-request marker that src/api.c's api_tick consumes
+ * (wake_restart_advance -> wake_restart_request). The watchdog asks for the
+ * restart instead of running one: the web API owns the single waked restart,
+ * and its waked init "restart" action bounces micd in the right order. The
+ * path rule mirrors api.c's wake_restart_path(): beside the configuration
+ * file, or the current directory when the path has no parent.
+ */
+static int request_wake_restart(const char *config_path)
+{
+    char path[512];
+    const char *slash = strrchr(config_path, '/');
+    int n, fd;
+
+    if (!slash || !config_path[0])
+        n = snprintf(path, sizeof(path), "wake-restart-request");
+    else
+        n = snprintf(path, sizeof(path), "%.*s/wake-restart-request",
+                     (int)(slash - config_path), config_path);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return -1;
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    close(fd);
+    return 0;
+}
+
 /*
  * A group is unhealthy when any member that has ever answered stops
  * answering. A member never seen answering is not counted -- it is disabled
@@ -295,16 +371,44 @@ static int group_healthy(const struct supervised *services, size_t count,
     return 1;
 }
 
-static void restart_group(struct supervised *services, size_t count,
-                          size_t leader, const char *config_path)
+/*
+ * Returns zero when the restart was cancelled before anything started, or the
+ * wake-restart request could not be written, so the caller does not feed the
+ * policy a success it did not have.
+ */
+static int restart_group(struct supervised *services, size_t count,
+                         size_t leader, const char *config_path)
 {
     size_t i;
+    size_t waked;
     enum voice_mode mode;
 
     /* A stop request arrived before this group was reached: the caller is
        quiescing these services, and starting one now would undo that. */
     if (!running)
-        return;
+        return 0;
+
+    /* The micd/waked capture group is restarted through the web API's single
+       restart owner, not a stop/start loop here: the API runs waked's init
+       "restart" action, which bounces micd in the right order. This only
+       leaves the request marker api_tick consumes. */
+    if ((waked = group_waked_index(services, count, leader)) < count) {
+        enum voice_mode waked_mode = read_voice_mode(config_path);
+
+        /* A voice-mode switch while the pass ran cancels the request. */
+        if (!wanted(services[waked].desc, waked_mode)) {
+            le_log_info("watchdog: not restarting %s; its voice mode is "
+                        "no longer selected", services[waked].desc->name);
+            return 0;
+        }
+        le_log_warn("watchdog: requesting a wake restart");
+        if (request_wake_restart(config_path) != 0) {
+            le_log_error("watchdog: requesting a wake restart failed");
+            return 0;
+        }
+        ++services[waked].total_restarts;
+        return 1;
+    }
 
     /* Stop in reverse order, so a consumer is down before its producer, and
        ignore the result: a wedged service often fails to stop cleanly, and
@@ -316,7 +420,7 @@ static void restart_group(struct supervised *services, size_t count,
 
     /* The stop request can also have arrived while that ran. */
     if (!running)
-        return;
+        return 0;
 
     /* So can a voice-mode switch: the pass read the mode before deciding,
        and starting a member the new owner does not want would leave both
@@ -337,6 +441,7 @@ static void restart_group(struct supervised *services, size_t count,
                          services[i].desc->name);
         ++services[i].total_restarts;
     }
+    return 1;
 }
 
 int main(int argc, char **argv)
@@ -615,8 +720,8 @@ int main(int argc, char **argv)
                 continue;
             action = le_watchdog_step(&s->state, healthy, now);
             if (action == LE_WATCHDOG_RESTART) {
-                restart_group(services, count, i, config_path);
-                le_watchdog_restarted(&s->state, now);
+                if (restart_group(services, count, i, config_path))
+                    le_watchdog_restarted(&s->state, now);
             } else if (action == LE_WATCHDOG_GIVE_UP && !s->reported_give_up) {
                 /* Say it once, then stay quiet rather than logging forever. */
                 s->reported_give_up = 1;

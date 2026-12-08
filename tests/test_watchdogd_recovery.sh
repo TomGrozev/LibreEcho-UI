@@ -15,6 +15,7 @@ marker="$dir/restarts"
 
 cleanup() {
     [ -f "$dir/pid" ] && kill "$(cat "$dir/pid")" 2>/dev/null || true
+    [ -f "$dir/waked.pid" ] && kill "$(cat "$dir/waked.pid")" 2>/dev/null || true
     rm -rf "$dir"
 }
 trap cleanup EXIT INT TERM
@@ -138,6 +139,103 @@ if [ "$warnings" != "1" ]; then
     exit 1
 fi
 echo "  non-restartable failure reported once: ok"
+
+# --- a waked that stops hearing is restarted through the API -------------
+# The watchdog must not run a stop/start loop for waked: it leaves the
+# request marker the web API's tick consumes, and the API runs the one
+# restart -- its waked init "restart" action bounces micd in the right
+# order. The fake starts healthy (no audio heard yet) and then reports
+# processed frames with inference off, which is the deaf defect.
+wdir="$dir/waked"
+mkdir -p "$wdir"
+waked_sock="$wdir/wake.sock"
+waked_init="$wdir/waked.init"
+waked_cfg="$wdir/web-config.json"
+waked_request="$wdir/wake-restart-request"
+waked_log="$wdir/init.log"
+printf '{}' > "$waked_cfg"
+: > "$waked_log"
+
+cat > "$wdir/waked.py" <<'PY'
+import json, os, socket, sys, time
+path, pidfile, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+flip = float(sys.argv[4]) if len(sys.argv) > 4 else -1.0
+start = time.time()
+try: os.unlink(path)
+except FileNotFoundError: pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path); s.listen(4)
+open(pidfile, "w").write(str(os.getpid()))
+while True:
+    c, _ = s.accept()
+    try:
+        c.recv(4096)
+        deaf = mode == "deaf" or (mode == "flip" and time.time() - start >= flip)
+        data = {"processed_frames": 100 if deaf else 0,
+                "inference_active": mode == "healthy" and not deaf}
+        c.sendall((json.dumps({"v": 1, "id": 1, "ok": True,
+                               "data": data, "error": None}) + "\n").encode())
+    except Exception:
+        pass
+    c.close()
+PY
+
+cat > "$waked_init" <<EOF
+#!/bin/sh
+echo "waked \$1" >> "$waked_log"
+exit 0
+EOF
+chmod +x "$waked_init"
+
+run_waked() {
+    mode=$1
+    flip=${2:--1}
+    rm -f "$waked_request"
+    : > "$waked_log"
+    python3 "$wdir/waked.py" "$waked_sock" "$dir/waked.pid" "$mode" "$flip" &
+    tries=0
+    while [ ! -S "$waked_sock" ]; do
+        if [ "$tries" -ge 50 ]; then
+            echo "FAIL: fake waked socket did not appear"
+            exit 1
+        fi
+        tries=$((tries + 1))
+        sleep 0.1
+    done
+    "$WD" --passes 12 --interval 1 --config "$waked_cfg" \
+        --service "waked:$waked_sock:$waked_init" >/dev/null 2>&1
+    [ -f "$dir/waked.pid" ] && kill "$(cat "$dir/waked.pid")" 2>/dev/null || true
+    rm -f "$waked_sock"
+}
+
+# Seen healthy, then goes deaf: the regression case.
+run_waked flip 2
+if [ ! -f "$waked_request" ]; then
+    echo "FAIL: a deaf waked left no restart request"
+    exit 1
+fi
+if [ -s "$waked_log" ]; then
+    echo "FAIL: the watchdog ran waked's init instead of asking the API"
+    cat "$waked_log"
+    exit 1
+fi
+echo "  deaf waked requests an API restart: ok"
+
+# Inferring right now: no request.
+run_waked healthy
+if [ -f "$waked_request" ]; then
+    echo "FAIL: an inferring waked was marked for restart"
+    exit 1
+fi
+echo "  inferring waked left alone: ok"
+
+# Never heard audio: it is idle, not deaf, so no request.
+run_waked never
+if [ -f "$waked_request" ]; then
+    echo "FAIL: a waked that never heard audio was marked for restart"
+    exit 1
+fi
+echo "  waked that never heard audio left alone: ok"
 
 # --- a group is restarted together, producer first ------------------------
 # micd and waked are one unit: waked is micd's only microphone-stream
