@@ -298,6 +298,8 @@ make build/test-voice-pipeline-env-isolation
 python3 tests/test_voice_latency_bench.py
 make build/test-voice-pipeline-restart
 ./build/test-voice-pipeline-restart
+make build/test-config-import-linux
+./build/test-config-import-linux
 make build/test-home-assistant-discovery
 ./build/test-home-assistant-discovery
 sh tests/test_wake_led.sh
@@ -480,6 +482,10 @@ cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -o build/test-ttsd
 ./build/test-ttsd
 sh tests/test_timed.sh
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -Isrc -Isrc/adapter tests/test_timed_epoch.c src/log.c \
+    -o build/test-timed-epoch
+./build/test-timed-epoch
 # GPT-Live: preroll ring indexing, the session state machine driven by the mock
 # transport, the delegation allow-list, and the whole daemon end-to-end against
 # a stand-in waked.
