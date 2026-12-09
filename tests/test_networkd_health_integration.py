@@ -12,6 +12,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "build/test-networkd-health"
+# The same daemon linked with the Lidar target source: the roaming profile is
+# selected when the binary is built, not read from the running image.
+LIDAR_BINARY = ROOT / "build/test-networkd-health-lidar"
 
 
 class FakeWpa:
@@ -185,7 +188,8 @@ def start_daemon(directory: Path, script: str, *, fail_reassociate=False,
                  association_fails=False, scan_results="", fail_command="",
                  initial_connected=True, dhcp_success=False, no_ip=False,
                  no_route=False, realistic_dhcp=False, dhcp_fail=False,
-                 lease_router=True, fail_route_restore=False):
+                 lease_router=True, fail_route_restore=False,
+                 binary=BINARY):
     wpa_path = directory / "wpa.sock"
     adapter_path = directory / "network.sock"
     action_log = directory / "actions.log"
@@ -268,7 +272,7 @@ def start_daemon(directory: Path, script: str, *, fail_reassociate=False,
             directory / "probe-barrier")
         env["LIBREECHO_GATEWAY_PROBE_BARRIER_AT"] = str(barrier_at)
     process = subprocess.Popen(
-        [str(BINARY), "--foreground", "--quiet",
+        [str(binary), "--foreground", "--quiet",
          "--socket", str(adapter_path), "--wpa-ctrl", str(wpa_path),
          "--interface", "test0", "--reboot-request", str(reboot_path),
          "--reboot-guard", str(guard_path)],
@@ -497,6 +501,7 @@ def test_connect_directed_scan_is_saved_for_hidden_visible_and_open_networks():
                 assert profile["ssid"] == ssid, profile
                 assert profile["key_mgmt"] == key_mgmt, profile
                 assert profile["scan_ssid"] == "1", profile
+                assert "bgscan" not in profile, profile
                 if password:
                     assert profile["psk"] == password, profile
                 assert wpa.commands.index("SET_NETWORK 1 scan_ssid 1") < \
@@ -525,6 +530,7 @@ def test_directed_scan_setting_failure_restores_previous_profile():
             assert "scan setting rejected" in result["error"], result
             assert "REMOVE_NETWORK 1" in wpa.commands
             assert "SELECT_NETWORK 0" in wpa.commands
+            assert "bgscan" not in wpa.saved_profiles[0], wpa.saved_profiles
             assert wpa.network_id == 0
             assert wpa.connected is True
         finally:
@@ -630,6 +636,23 @@ def test_dense_scan_truncates_without_failing():
             result = adapter_request(adapter, 52, "scan", timeout=4)
             assert result["ok"] is True, result
             assert 0 < len(result["data"]["networks"]) <= 12
+        finally:
+            stop_daemon(process, wpa)
+
+
+def test_bgscan_stamping_is_selected_at_build_time():
+    with tempfile.TemporaryDirectory(
+            prefix="libreecho-networkd-bgscan-target-") as temp:
+        directory = Path(temp)
+        process, wpa, adapter, actions, reboot = start_daemon(
+            directory, "1,1,1", dhcp_success=True, binary=LIDAR_BINARY)
+        try:
+            result = adapter_request(
+                adapter, 60, "connect",
+                {"ssid": "OpenNet", "psk": "", "security": "open"})
+            assert result["ok"] is True, result
+            profile = wpa.saved_profiles[1]
+            assert profile["bgscan"] == "simple:30:-65:300", profile
         finally:
             stop_daemon(process, wpa)
 
@@ -838,6 +861,7 @@ def main():
     test_scan_deduplicates_ssid_and_keeps_strongest_bssid()
     test_scan_orders_five_ghz_before_signal_sorted_24ghz()
     test_dense_scan_truncates_without_failing()
+    test_bgscan_stamping_is_selected_at_build_time()
     print("networkd event-loop recovery integration: ok")
 
 

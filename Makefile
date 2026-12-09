@@ -813,6 +813,14 @@ $(BUILD)/test-networkd-health: $(NETWORKD_SOURCES)
 	$(CC) -D_POSIX_C_SOURCE=200809L -DLE_NETWORKD_TESTING $(CSTD) \
 		$(WARN) -Werror -Isrc -Isrc/adapter $^ -o $@
 
+# Same daemon with the Lidar target source and its build-time define, so the
+# roaming-profile hook is exercised on the host.
+$(BUILD)/test-networkd-health-lidar: \
+		$(filter-out src/adapter/targets/lidar/networkd.c,$(NETWORKD_SOURCES)) \
+		src/adapter/targets/lidar/networkd.c
+	$(CC) -D_POSIX_C_SOURCE=200809L -DLE_NETWORKD_TESTING -DLE_NETWORKD_TARGET \
+		$(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter $^ -o $@
+
 # Recovery AP lifecycle unit and daemon harness (#96). The unit links only the
 # portable core; the daemon harness compiles the real networkd.c in
 # LE_NETWORKD_TESTING mode and is driven by tests/test_network_recovery_lifecycle.py
@@ -979,6 +987,19 @@ $(BUILD)/test-audiod-review: tests/test_audiod_review.c src/owner_eq.h \
 	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter $< \
 		src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c \
 		-lm -o $@
+
+# The test includes audiod.c, so it compiles with the build-time define and
+# links the Lidar target source the daemon would.
+$(BUILD)/test-audiod-lidar: tests/test_audiod_lidar.c src/owner_eq.h \
+		src/adapter/targets/lidar/audiod.c src/adapter/adapter_client.c \
+		src/adapter/adapter_server.c src/log.c
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L -DLE_AUDIOD_TARGET $(CSTD) $(WARN) -Werror \
+		-Isrc -Isrc/adapter -c $< -o $(BUILD)/test-audiod-lidar.o
+	$(CC) -D_POSIX_C_SOURCE=200809L -DLE_AUDIOD_TARGET $(CSTD) $(WARN) -Werror \
+		-Isrc -Isrc/adapter $(BUILD)/test-audiod-lidar.o \
+		src/adapter/targets/lidar/audiod.c src/adapter/adapter_client.c \
+		src/adapter/adapter_server.c src/log.c -lm -o $@
 
 $(BUILD)/test-led-night-review: tests/test_led_night_review.c \
 	src/adapter/ledd.c src/adapter/adapter_server.c src/log.c \
