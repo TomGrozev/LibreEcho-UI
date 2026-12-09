@@ -39,6 +39,24 @@ static void require_condition(int condition, const char *message)
 }
 
 static int codec_raw, codec_writes, codec_fail;
+static const char *const codec_switch_names[4] = {
+    "ADC1 PGA Capture Switch", "ADC2 PGA Capture Switch",
+    "ADC3 PGA Capture Switch", "ADC4 PGA Capture Switch"
+};
+static int codec_switch_values[4];
+static int codec_switch_writes;
+static int codec_switch_fail_index = -1;
+
+static int codec_switch_index(const char *name)
+{
+    int i;
+
+    for (i = 0; i < 4; ++i)
+        if (!strcmp(name, codec_switch_names[i]))
+            return i;
+    return -1;
+}
+
 static int review_ioctl(int fd, unsigned long request, ...)
 {
     va_list ap;
@@ -48,6 +66,27 @@ static int review_ioctl(int fd, unsigned long request, ...)
     va_end(ap);
     if (fd != 100000) return (int)syscall(SYS_ioctl, fd, request, arg);
     if (codec_fail) { errno = EIO; return -1; }
+    if (request == SNDRV_CTL_IOCTL_ELEM_READ ||
+        request == SNDRV_CTL_IOCTL_ELEM_WRITE) {
+        struct snd_ctl_elem_value *elem = arg;
+        int index = codec_switch_index((const char *)elem->id.name);
+
+        if (index >= 0) {
+            if (request == SNDRV_CTL_IOCTL_ELEM_WRITE &&
+                index == codec_switch_fail_index) {
+                errno = EIO;
+                return -1;
+            }
+            if (request == SNDRV_CTL_IOCTL_ELEM_WRITE) {
+                codec_switch_values[index] =
+                    (int)elem->value.integer.value[0];
+                codec_switch_writes++;
+            } else {
+                elem->value.integer.value[0] = codec_switch_values[index];
+            }
+            return 0;
+        }
+    }
     if (request == SNDRV_CTL_IOCTL_ELEM_READ) {
         ((struct snd_ctl_elem_value *)arg)->value.integer.value[0] = codec_raw;
         return 0;
@@ -76,6 +115,168 @@ static void fixture_codec(struct audio_hw *audio)
 {
     codec_raw = 0; codec_writes = 0; codec_fail = 0;
     fixture_restart_codec(audio);
+}
+
+static void fixture_multi_pga_codec_switches(struct audio_hw *audio, int open)
+{
+    int i;
+
+    memset(audio, 0, sizeof(*audio));
+    audio->ctl_fd = 100000;
+    audio->codec_switch_count = 4;
+    codec_fail = 0;
+    codec_switch_writes = 0;
+    for (i = 0; i < 4; ++i) {
+        struct audio_control *control = &audio->codec_switches[i];
+
+        control->found = control->writable = 1;
+        snprintf(control->name, sizeof(control->name), "%s",
+                 codec_switch_names[i]);
+        snprintf((char *)control->id.name, sizeof(control->id.name), "%s",
+                 codec_switch_names[i]);
+        control->info.type = SNDRV_CTL_ELEM_TYPE_BOOLEAN;
+        control->info.count = 2;
+        codec_switch_values[i] = open;
+    }
+}
+
+/* A write that fails on the third lane must still attempt the fourth and
+ * leave every lane it did write muted: a privacy mute never rolls back to
+ * unmuted just because one lane refused. */
+static void test_multi_pga_codec_switch_partial_failure(void)
+{
+    struct audio_hw audio;
+    int i;
+    int before[4] = { 1, 0, 1, 1 };
+
+    fixture_multi_pga_codec_switches(&audio, 1);
+    for (i = 0; i < 4; ++i)
+        codec_switch_values[i] = before[i];
+    codec_switch_fail_index = 2;
+    require_condition(audio_set_mute(&audio, 1) == -1,
+                      "failed lane write reports failure");
+    codec_switch_fail_index = -1;
+    for (i = 0; i < 4; ++i)
+        if (i != 2)
+            require_condition(codec_switch_values[i] == 0,
+                              "every lane that accepted the mute stays muted");
+    require_condition(codec_switch_writes == 3,
+                      "the lane after the failure is still attempted");
+    require_condition(audio.muted == 0,
+                      "a partial mute is not reported as fully muted");
+}
+
+static void test_multi_pga_codec_switch_mute(void)
+{
+    struct audio_hw audio;
+    int i;
+
+    fixture_multi_pga_codec_switches(&audio, 1);
+    require_condition(audio_set_mute(&audio, 1) == 0 && codec_switch_writes == 4,
+                      "mute writes every codec PGA switch");
+    for (i = 0; i < 4; ++i)
+        require_condition(codec_switch_values[i] == 0,
+                          "mute closes every ADC lane");
+    require_condition(audio.muted == 1, "mute is reported");
+
+    fixture_multi_pga_codec_switches(&audio, 0);
+    audio.muted = 1;
+    require_condition(audio_set_mute(&audio, 0) == 0 && codec_switch_writes == 4,
+                      "unmute writes every codec PGA switch");
+    for (i = 0; i < 4; ++i)
+        require_condition(codec_switch_values[i] == 1,
+                          "unmute opens every ADC lane");
+
+    codec_switch_values[2] = 0;
+    refresh_state(&audio);
+    require_condition(audio.muted == 1, "one closed ADC switch reports muted");
+    for (i = 0; i < 4; ++i)
+        codec_switch_values[i] = 1;
+    refresh_state(&audio);
+    require_condition(audio.muted == 0, "all open ADC switches report unmuted");
+
+    /* An unmuted boot must clear the codec default the mixers left behind. */
+    fixture_multi_pga_codec_switches(&audio, 0);
+    audio.have_card_info = 1;
+    require_condition(setenv("LE_AUDIO_MIC_MUTED", "0", 1) == 0,
+                      "unmuted boot fixture");
+    apply_persisted_levels(&audio);
+    unsetenv("LE_AUDIO_MIC_MUTED");
+    for (i = 0; i < 4; ++i)
+        require_condition(codec_switch_values[i] == 1,
+                          "unmuted boot opens every ADC lane");
+}
+
+/* consider_codec_control must bind the mute switches to the profile's
+ * capture_mute_switch_template.  Lidar's capture_left_switch_template names
+ * the input-routing switches micd sets, so binding there made audiod mute the
+ * routing and leave the ADCs off, recording zeros on every lane. */
+static void test_codec_switch_binds_mute_template(void)
+{
+    static const char *const routing_names[4] = {
+        "ADC1 Left Input DIF_2L_3L Capture Switch",
+        "ADC2 Left Input DIF_2L_3L Capture Switch",
+        "ADC3 Left Input DIF_2L_3L Capture Switch",
+        "ADC4 Left Input DIF_2L_3L Capture Switch"
+    };
+    static const char *const volume_names[4] = {
+        "ADC1 PGA Capture Volume", "ADC2 PGA Capture Volume",
+        "ADC3 PGA Capture Volume", "ADC4 PGA Capture Volume"
+    };
+    struct le_audio_profile saved = audio_profile;
+    struct audio_hw audio;
+    unsigned int i;
+
+    memset(&audio, 0, sizeof(audio));
+    memset(&audio_profile, 0, sizeof(audio_profile));
+    audio_profile.capture_adc_count = 4;
+    for (i = 0; i < 4; ++i)
+        snprintf(audio_profile.capture_adcs[i],
+                 sizeof(audio_profile.capture_adcs[i]), "ADC%u", i + 1);
+    snprintf(audio_profile.capture_left_switch_template,
+             sizeof(audio_profile.capture_left_switch_template),
+             "%s", "%s Left Input DIF_2L_3L Capture Switch");
+    snprintf(audio_profile.capture_mute_switch_template,
+             sizeof(audio_profile.capture_mute_switch_template),
+             "%s", "%s PGA Capture Switch");
+    snprintf(audio_profile.capture_volume_template,
+             sizeof(audio_profile.capture_volume_template),
+             "%s", "%s PGA Capture Volume");
+
+    for (i = 0; i < 4; ++i) {
+        struct snd_ctl_elem_id id;
+        struct snd_ctl_elem_info info;
+
+        memset(&id, 0, sizeof(id));
+        snprintf((char *)id.name, sizeof(id.name), "%s", routing_names[i]);
+        memset(&info, 0, sizeof(info));
+        info.type = SNDRV_CTL_ELEM_TYPE_BOOLEAN;
+        consider_codec_control(&audio, &id, &info);
+
+        memset(&id, 0, sizeof(id));
+        snprintf((char *)id.name, sizeof(id.name), "%s", codec_switch_names[i]);
+        consider_codec_control(&audio, &id, &info);
+
+        memset(&id, 0, sizeof(id));
+        snprintf((char *)id.name, sizeof(id.name), "%s", volume_names[i]);
+        memset(&info, 0, sizeof(info));
+        info.type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+        consider_codec_control(&audio, &id, &info);
+    }
+
+    require_condition(audio.codec_switch_count == 4,
+                      "only the four ADC PGA mute switches are bound");
+    for (i = 0; i < 4; ++i)
+        require_condition(!strcmp(audio.codec_switches[i].name,
+                                  codec_switch_names[i]),
+                          "the bound switch is the ADC PGA mute switch");
+    require_condition(audio.codec_volume_count == 4,
+                      "the four ADC PGA volumes are bound");
+    for (i = 0; i < 4; ++i)
+        require_condition(!strcmp(audio.codec_volumes[i].name,
+                                  volume_names[i]),
+                          "the bound volume is the ADC PGA volume");
+    audio_profile = saved;
 }
 
 static void assert_published(int value, const char *message)
@@ -1295,6 +1496,9 @@ int main(void)
     wait_for_exit(pid);
 
     test_physical_reference_range();
+    test_multi_pga_codec_switch_mute();
+    test_multi_pga_codec_switch_partial_failure();
+    test_codec_switch_binds_mute_template();
     test_startup_runtime_and_reference();
     test_startup_retry_cadence();
     test_restart_precedence();
