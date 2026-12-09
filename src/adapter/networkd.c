@@ -20,6 +20,9 @@
 #include "log.h"
 #include "network_health.h"
 #include "network_recovery.h"
+#ifdef LE_NETWORKD_TARGET
+#include "networkd_target.h"
+#endif
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -618,6 +621,32 @@ static int wpa_ok(struct daemon_ctx *ctx, const char *command,
     int n = wpa_call(ctx, command, reply, size);
     return n >= 2 && !strncmp(reply, "OK", 2) ? 0 : -1;
 }
+
+#ifdef LE_NETWORKD_TARGET
+int le_networkd_wpa_call(struct daemon_ctx *ctx, const char *command,
+                         char *reply, size_t size)
+{
+    return wpa_call(ctx, command, reply, size);
+}
+
+int le_networkd_wpa_ok(struct daemon_ctx *ctx, const char *command,
+                       char *reply, size_t size)
+{
+    return wpa_ok(ctx, command, reply, size);
+}
+
+/* A target that needs extra roaming settings stamps existing profiles before
+ * SAVE_CONFIG, because the save rewrites every block from the in-memory
+ * config. */
+static int wpa_save_config(struct daemon_ctx *ctx)
+{
+    char reply[WPA_REPLY_MAX];
+
+    if (le_networkd_target_stamp_bgscan(ctx) < 0)
+        le_log_warn("networkd: target Wi-Fi profile preparation failed");
+    return wpa_ok(ctx, "SAVE_CONFIG\n", reply, sizeof(reply));
+}
+#endif
 
 /* A vendor supplicant can reject SCAN with FAIL-BUSY while a background
  * scan is already completing.  Treat that response as an in-progress scan
@@ -1779,13 +1808,21 @@ static void finish_dhcp(struct daemon_ctx *ctx, int status, int timed_out)
         network_success = success && ctx->state.ip[0];
         if (network_success && previous >= 0 && previous != candidate) {
             remove_network_profile(ctx, previous);
+#ifdef LE_NETWORKD_TARGET
+            if (wpa_save_config(ctx) < 0) {
+#else
             if (wpa_ok(ctx, "SAVE_CONFIG\n", reply, sizeof(reply)) < 0) {
+#endif
                 (void)wpa_ok(ctx, "RECONFIGURE\n", reply, sizeof(reply));
                 remove_network_profile(ctx, candidate);
                 if (snprintf(command, sizeof(command), "SELECT_NETWORK %d\n",
                              previous) < (int)sizeof(command))
                     (void)wpa_ok(ctx, command, reply, sizeof(reply));
+#ifdef LE_NETWORKD_TARGET
+                (void)wpa_save_config(ctx);
+#else
                 (void)wpa_ok(ctx, "SAVE_CONFIG\n", reply, sizeof(reply));
+#endif
                 ctx->network_id = previous;
                 network_success = 0;
             }
@@ -3639,7 +3676,11 @@ static void restore_network_profile(struct daemon_ctx *ctx, int previous,
         snprintf(command, sizeof(command), "SELECT_NETWORK %d\n", previous) <
             (int)sizeof(command)) {
         (void)wpa_ok(ctx, command, reply, sizeof(reply));
+#ifdef LE_NETWORKD_TARGET
+        (void)wpa_save_config(ctx);
+#else
         (void)wpa_ok(ctx, "SAVE_CONFIG\n", reply, sizeof(reply));
+#endif
         ctx->network_id = previous;
     } else {
         (void)wpa_ok(ctx, "DISCONNECT\n", reply, sizeof(reply));
@@ -3714,6 +3755,13 @@ static int connect_network(struct daemon_ctx *ctx, const char *ssid,
         restore_network_profile(ctx, *previous_id, id);
         return -7;
     }
+#ifdef LE_NETWORKD_TARGET
+    /* Non-fatal: a target's roaming setting is an aid, so a supplicant that
+     * rejects it must not stop the network from connecting. */
+    if (le_networkd_target_prepare_network(ctx, id) < 0)
+        le_log_warn("networkd: target profile setting rejected for network %d",
+                    id);
+#endif
     if (snprintf(command, sizeof(command), "ENABLE_NETWORK %d\n", id) >=
             (int)sizeof(command) || wpa_ok(ctx, command, reply, sizeof(reply)) < 0 ||
         snprintf(command, sizeof(command), "SELECT_NETWORK %d\n", id) >=
@@ -3726,8 +3774,12 @@ static int connect_network(struct daemon_ctx *ctx, const char *ssid,
 
 static void finish_association(struct daemon_ctx *ctx, int success)
 {
+#ifdef LE_NETWORKD_TARGET
+    int fd = ctx->association.client_fd;
+#else
     char reply[WPA_REPLY_MAX];
     int fd = ctx->association.client_fd;
+#endif
     int ci = client_index(ctx, fd);
     int candidate = ctx->association.candidate_network_id;
     unsigned long id = ctx->association.id;
@@ -3753,7 +3805,11 @@ static void finish_association(struct daemon_ctx *ctx, int success)
         return;
     }
 
+#ifdef LE_NETWORKD_TARGET
+    if (wpa_save_config(ctx) < 0) {
+#else
     if (wpa_ok(ctx, "SAVE_CONFIG\n", reply, sizeof(reply)) < 0) {
+#endif
         restore_previous_network(ctx);
         /* The profile could not be saved, so the handover cannot proceed: the
          * candidate config was rolled back.  Re-arm the recovery AP exactly as
