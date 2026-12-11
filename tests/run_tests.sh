@@ -201,9 +201,10 @@ make build/test-wake-model
 ./build/test-wake-model
 make build/test-voice-clip-store
 ./build/test-voice-clip-store
-make build/test-config-import-radio build/test-config-import-radio-lidar
+make build/test-config-import-radio build/test-config-import-radio-lidar build/test-lidar-hub-api
 ./build/test-config-import-radio
 ./build/test-config-import-radio-lidar
+./build/test-lidar-hub-api
 make build/test-wake-health build/test-wake-health-api
 ./build/test-wake-health
 ./build/test-wake-health-api
@@ -242,6 +243,8 @@ sh tests/test_update_size_contract.sh
 node tests/test_timers_ui.js
 node tests/test_own_sounds_ui.js
 node tests/test_frontend_state_ui.js
+node tests/test_smart_home_hub_ui.js shared
+node tests/test_smart_home_hub_ui.js lidar
 node tests/test_update_identity_ui.js
 node tests/test_device_name_ui.js
 node tests/test_timezone_ui.js
@@ -332,7 +335,6 @@ sh tests/test_feature_batch_noise_heartbeat.sh
 node tests/test_feature_batch_ui.js
 node tests/test_theme_ui.js
 node tests/test_i18n_ui.js
-node tests/test_radio_personality_ui.js
 sh tests/test_feature_batch_build.sh
 sh tests/test_radio_icy_metadata.sh
 HELIX_OBJS="build/helix-aac/aacdec.o build/helix-aac/aactabs.o build/helix-aac/bitstream.o build/helix-aac/buffers.o build/helix-aac/dct4.o build/helix-aac/decelmnt.o build/helix-aac/dequant.o build/helix-aac/fft.o build/helix-aac/filefmt.o build/helix-aac/huffmanaac.o build/helix-aac/hufftabs.o build/helix-aac/imdct.o build/helix-aac/noiseless.o build/helix-aac/pns.o build/helix-aac/sbr.o build/helix-aac/sbrfft.o build/helix-aac/sbrfreq.o build/helix-aac/sbrhfadj.o build/helix-aac/sbrhfgen.o build/helix-aac/sbrhuff.o build/helix-aac/sbrimdct.o build/helix-aac/sbrmath.o build/helix-aac/sbrqmf.o build/helix-aac/sbrside.o build/helix-aac/sbrtabs.o build/helix-aac/stproc.o build/helix-aac/tns.o build/helix-aac/trigtabs.o"

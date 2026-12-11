@@ -202,6 +202,7 @@ stage-web:
 	mkdir -p $(WEB_STAGE)
 	cp -R web/. $(WEB_STAGE)/
 	if [ -d $(WEB_TARGET_DIR) ]; then cp -R $(WEB_TARGET_DIR)/. $(WEB_STAGE)/; fi
+	if [ -f src/adapter/targets/$(TARGET)/openapi-paths.json ]; then python3 tools/merge-openapi-paths.py $(WEB_STAGE)/openapi.json src/adapter/targets/$(TARGET)/openapi-paths.json; fi
 
 # WEB_TLS_LIBS, like RADIOD_TLS_LIBS, must follow the objects for a static link.
 $(WEB_TARGET): $(OBJECTS)
@@ -688,6 +689,15 @@ $(BUILD)/test-config-import-radio-lidar: tests/test_config_import_radio.c \
 	@mkdir -p $(BUILD)
 	$(CC) -D_POSIX_C_SOURCE=200809L $(CPPFLAGS) $(CSTD) $(WARN) -Werror -Wno-format-truncation -Wno-misleading-indentation -Wno-unused-variable \
 		-DLE_RADIO_API=1 -Isrc -Isrc/adapter tests/test_config_import_radio.c \
+		$(CONFIG_IMPORT_RADIO_LIDAR_OBJECTS) src/adapter/targets/lidar/api_radio.c \
+		$(LDFLAGS) -lm -lpthread -o $@
+
+$(BUILD)/test-lidar-hub-api: tests/test_lidar_hub_api.c \
+	$(CONFIG_IMPORT_RADIO_LIDAR_OBJECTS) src/adapter/targets/lidar/api_radio.c \
+	src/adapter/targets/lidar/gbl_check.h
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L $(CPPFLAGS) $(CSTD) $(WARN) -Werror -Wno-format-truncation -Wno-misleading-indentation -Wno-unused-variable \
+		-DLE_RADIO_API=1 -Isrc -Isrc/adapter tests/test_lidar_hub_api.c \
 		$(CONFIG_IMPORT_RADIO_LIDAR_OBJECTS) src/adapter/targets/lidar/api_radio.c \
 		$(LDFLAGS) -lm -lpthread -o $@
 

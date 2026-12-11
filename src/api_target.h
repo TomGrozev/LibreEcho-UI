@@ -11,7 +11,7 @@ struct api_context;
 struct api_request;
 struct api_response;
 
-/* Serve /api/v1/radio: GET and PUT when supported, other methods 405. */
+/* Serve /api/v1/radio and everything below it (Smart Home Hub). */
 void le_api_target_radio_route(struct api_context*, const struct api_request*,
                                struct api_response*);
 /* Append the "radio" configuration item.  Returns 0 on success (including
@@ -22,6 +22,10 @@ int le_api_target_radio_configuration_item(struct api_context*, char *out,
 /* Write the persisted-config suffix for the radio key, empty when absent. */
 void le_api_target_radio_persist_key(struct api_context*, char *out,
                                      size_t size);
+/* Set the radio defaults before the saved configuration is read. */
+void le_api_target_radio_defaults(struct api_context*);
+/* Read the radio keys from the saved configuration text. */
+void le_api_target_radio_load(struct api_context*, const char *saved);
 /* Validate an imported or restored "radio" value: nonzero if acceptable. */
 int le_api_target_radio_import_check(const char *value);
 /* Apply a value that le_api_target_radio_import_check() accepted. */
