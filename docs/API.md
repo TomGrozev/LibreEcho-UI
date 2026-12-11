@@ -2512,6 +2512,21 @@ its own light/dark choice; the header ☼ button saves one.
 
 **Response:** `{"ui_theme":"setup","color_mode":"dark"}`.
 
+#### GET /api/v1/radio
+#### PUT /api/v1/radio
+
+Read or set the EFR32 802.15.4 personality: `thread` or `none`. This endpoint
+is compiled only into an image whose target carries the radio API; every other
+image answers `404`. A PUT takes `{"radio":"thread"|"none"}`; any other value
+is `400` and nothing changes. Switching the stock Zigbee firmware is not
+implemented, so `zigbee` is rejected rather than stored as if it were applied.
+A `zigbee` value left in `web-config.json` by an older build loads as `none`
+and is never reported active. The value is saved in `web-config.json` and
+carried by configuration export/import; the thread service applies it at its
+next start, not on the PUT itself.
+
+**Response:** `{"radio":"thread"}`.
+
 #### GET /api/v1/config/export
 
 Export the confirmed-safe configuration as JSON. The export remains useful on

@@ -1,0 +1,287 @@
+{
+  "tags": [
+    {
+      "name": "Smart Home Hub",
+      "description": "Echo Plus (2nd generation) only. The EFR32 802.15.4 radio runs one firmware at a time: Zigbee (EmberZNet NCP, bridged to the network for Zigbee2MQTT or ZHA) or Thread (OpenThread RCP for the built-in border router). LibreEcho ships no radio firmware; the device backs up its own stock Zigbee firmware before anything can be flashed. Every other product answers 404."
+    }
+  ],
+  "paths": {
+    "/radio": {
+      "get": {
+        "tags": [
+          "Smart Home Hub"
+        ],
+        "summary": "Read the Smart Home Hub state",
+        "description": "Saved mode (off, zigbee or thread), Zigbee bridge port, the device service status (null when the service has not reported) and the firmware held on the device: the stock backup and the owner's Zigbee and Thread uploads, each with size and SHA-256.",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Success"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Smart Home Hub"
+        ],
+        "summary": "Choose the Smart Home Hub mode",
+        "description": "Saved only; the device applies it the next time it starts. zigbee and thread are refused with 409 until the stock firmware backup exists, and thread also needs uploaded Thread firmware. A legacy \"none\" is stored as \"off\".",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Csrf"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "radio"
+                ],
+                "properties": {
+                  "radio": {
+                    "type": "string",
+                    "enum": [
+                      "off",
+                      "zigbee",
+                      "thread",
+                      "none"
+                    ]
+                  },
+                  "zigbee_port": {
+                    "type": "integer",
+                    "minimum": 1024,
+                    "maximum": 65535,
+                    "default": 6638
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/radio/firmware/{slot}": {
+      "post": {
+        "tags": [
+          "Smart Home Hub"
+        ],
+        "summary": "Upload one firmware chunk",
+        "description": "Stages up to 8 KiB (base64) at the given byte offset. Offset 0 starts a new upload; any other offset must equal the bytes already staged.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Csrf"
+          },
+          {
+            "name": "slot",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "zigbee",
+                "thread"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "offset",
+                  "data"
+                ],
+                "properties": {
+                  "offset": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "data": {
+                    "type": "string",
+                    "format": "byte"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Smart Home Hub"
+        ],
+        "summary": "Remove uploaded firmware",
+        "description": "Thread firmware cannot be removed while thread is the saved mode (409). The stock backup cannot be removed (403).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Csrf"
+          },
+          {
+            "name": "slot",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "zigbee",
+                "thread"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Success"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/radio/firmware/{slot}/commit": {
+      "post": {
+        "tags": [
+          "Smart Home Hub"
+        ],
+        "summary": "Check and install the staged firmware",
+        "description": "The staged file must be a complete, unencrypted Gecko bootloader image (GBL) with a correct end checksum; otherwise 422 with the reason and the staged file is discarded.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Csrf"
+          },
+          {
+            "name": "slot",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "zigbee",
+                "thread"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Success"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/radio/firmware/{file}/{offset}": {
+      "get": {
+        "tags": [
+          "Smart Home Hub"
+        ],
+        "summary": "Download firmware held on the device",
+        "description": "Returns up to 8 KiB (base64) starting at offset, plus the total size, so the stock backup can be kept off the device.",
+        "parameters": [
+          {
+            "name": "file",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "stock",
+                "zigbee",
+                "thread"
+              ]
+            }
+          },
+          {
+            "name": "offset",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    }
+  }
+}

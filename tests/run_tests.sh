@@ -201,6 +201,10 @@ make build/test-wake-model
 ./build/test-wake-model
 make build/test-voice-clip-store
 ./build/test-voice-clip-store
+make build/test-config-import-radio build/test-config-import-radio-lidar build/test-lidar-hub-api
+./build/test-config-import-radio
+./build/test-config-import-radio-lidar
+./build/test-lidar-hub-api
 make build/test-wake-health build/test-wake-health-api
 ./build/test-wake-health
 ./build/test-wake-health-api
@@ -239,6 +243,8 @@ sh tests/test_update_size_contract.sh
 node tests/test_timers_ui.js
 node tests/test_own_sounds_ui.js
 node tests/test_frontend_state_ui.js
+node tests/test_smart_home_hub_ui.js shared
+node tests/test_smart_home_hub_ui.js lidar
 node tests/test_update_identity_ui.js
 node tests/test_device_name_ui.js
 node tests/test_timezone_ui.js
