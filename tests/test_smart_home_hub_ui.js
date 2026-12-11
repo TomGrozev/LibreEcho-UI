@@ -125,5 +125,13 @@ const radio = (out, mode) => out.match(new RegExp(`<input type="radio" name="hub
     assert(out.includes('Restart to apply'));
     assert(!out.includes('<img') && out.includes('&lt;img'));
     assert(out.includes('id="hub-remove-thread"'));
+    // The server's CSP is style-src 'self': injected <style> or style="" is
+    // silently dropped on the device, so the page's rules must live in app.css.
+    const csp = fs.readFileSync('src/http_server.c', 'utf8');
+    assert(/style-src 'self'/.test(csp) && !/style-src[^;"]*unsafe-inline/.test(csp));
+    const page = fs.readFileSync('src/adapter/targets/lidar/web/js/target.js', 'utf8');
+    assert(!/<style|style=|\.style\./.test(page), 'target.js must not use inline styles');
+    const css = fs.readFileSync('web/css/app.css', 'utf8');
+    for (const cls of ['.hub-firmware{', '.hub-mode small', '.hub-note{']) assert(css.includes(cls), cls);
     console.log('target pages: Lidar Smart Home Hub menu, locks and status: ok');
 })().catch(e => { console.error(e); process.exit(1); });

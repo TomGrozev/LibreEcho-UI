@@ -46,17 +46,6 @@
       '<path d="M8 8a5.7 5.7 0 0 0 0 8M16 8a5.7 5.7 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/></symbol>');
   }
 
-  function addStyle() {
-    if (document.getElementById('hub-style')) return;
-    document.head.insertAdjacentHTML('beforeend', '<style id="hub-style">' +
-      '.hub-mode small{display:block;margin-top:2px}' +
-      '.hub-mode input[type=radio]{width:18px;height:18px;flex:none}' +
-      '.hub-firmware{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;' +
-      'padding:12px 0;border-top:1px solid var(--line,rgba(127,127,127,.2))}' +
-      '.hub-firmware small{display:block}.hub-firmware .button-row{flex:none;margin:0}' +
-      '@media (max-width:640px){.hub-firmware{flex-direction:column}}</style>');
-  }
-
   function bytes(n) {
     return n >= 1024 ? `${(n / 1024).toFixed(1)} KiB` : `${n} bytes`;
   }
@@ -136,7 +125,7 @@
         'Optional. An EmberZNet NCP image (.gbl) for this radio; without one, Zigbee mode uses the stock backup.') +
       firmwareRow('Thread firmware', f.thread, 'thread',
         'An OpenThread RCP image (.gbl) built for this radio, 115200 baud, no hardware flow control.') +
-      '<p class="muted">LibreEcho does not include radio firmware. Files must be unencrypted Gecko bootloader images (.gbl); ' +
+      '<p class="muted hub-note">LibreEcho does not include radio firmware. Files must be unencrypted Gecko bootloader images (.gbl); ' +
       'the device checks each one before it is used.</p>', 'wide');
   }
 
@@ -283,7 +272,6 @@
   }
 
   addIcon();
-  addStyle();
   globalThis.LIBREECHO_TARGET_PAGES = [{
     name: 'Smart Home Hub',
     icon: 'hub',
