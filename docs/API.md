@@ -1162,6 +1162,11 @@ is spoken aloud, and `stop_without_wake` (see below). `stop_listening` is true
 while a wake-free stop window is open; `stop_windows` and `stops_heard` count
 the windows opened and the stops acted on since agentd started. The latency measurement is from the estimated end of speech to
 the first PCM submitted to the announcement bus; the current target is 3000 ms.
+`voice_log_only` is true when `agentd` runs without the local pipeline, which is
+Home Assistant mode, where the daemon serves the voice log that `esphomed`
+reports its turns to. The other fields then describe no running local turn:
+`respond` is rejected with HTTP 400. The voice-log routes below answer in both
+modes.
 
 #### GET /api/v1/live
 
@@ -1324,7 +1329,8 @@ ringing timer and alarm and cancels the reply; music and pending timers are left
 alone, as the wake-word stop does while something rings. It appears in the voice
 history as a completed turn. With a Wyoming (`custom` pipeline) recogniser no
 window is ever opened, because that would carry room audio to another machine;
-in Home Assistant mode agentd is not running and the wake word is still needed.
+in Home Assistant mode agentd runs for the voice log only and opens no stop
+window either, so the wake word is still needed there.
 The listening ring does not light for a stop window. A non-boolean value is
 rejected with HTTP 400.
 

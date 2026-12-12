@@ -159,6 +159,19 @@ async function checkHaStatus(enabled,pipeline,status,okay=false) {
         assert(!html.includes(error),'raw transition/rollback markup must not reach innerHTML');
         assert(!html.includes('<img src=x'),'error must not create an HTML element');
       }
+    }],
+    ['voice-log-only agentd stays unavailable',async()=>{
+      /* Home Assistant mode keeps agentd up for the voice log only, so
+         /assistant answers with a document no local turn can be served from.
+         The assistant panels must keep showing the unavailable state. */
+      const html=await page(false,{...healthy,voice_log_only:true});
+      assert(html.includes('Voice assistant service is unavailable'),
+        'voice-log-only agentd must not present the local assistant as usable');
+      assert(!html.includes('Managed by Home Assistant'),
+        'a voice-log-only agentd is not an active Home Assistant voice');
+      for(const id of ['use-local-provider','use-device-provider','save-wx'])
+        assert(!html.includes('id="'+id+'"'),
+          id+' leaked with a voice-log-only agentd');
     }]
   ];
   const failures=[];

@@ -886,6 +886,11 @@ static int voice_pipeline_restart(const char *mode, long long deadline)
         /* Best effort: the tts feature may be absent or disabled by policy. */
         if (access(LE_INIT_TTSD, X_OK) == 0)
             (void)run_init_command_until(LE_INIT_TTSD, "start", deadline);
+        /* agentd runs in Home Assistant mode too, as voice-log only: it serves
+           the voice log the satellite reports its turns to. Best effort like
+           ttsd, so its absence cannot fail the switch to Home Assistant. */
+        if (access(LE_INIT_AGENTD, X_OK) == 0)
+            (void)run_init_command_until(LE_INIT_AGENTD, "start", deadline);
         /* Up to five seconds for the satellite to report ready, never past
            the job's deadline. */
         for(tick=0;tick<50;tick++){

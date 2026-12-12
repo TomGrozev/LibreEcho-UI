@@ -566,8 +566,12 @@ satellite service or protocol selector. Missing or old `ha_protocol` settings
 normalize to `esphome`; Wyoming Whisper/Piper **client** engines remain available
 for Custom mode.
 
-A bounded, tracked HTTP child stops the local STT/TTS/assistant owner before
-starting ESPHome. The accepted response is 202/pending; ordinary APIs continue
+A bounded, tracked HTTP child stops the local STT/TTS assistant owner before
+starting ESPHome, then starts `libreecho-agentd` again with `--voice-log-only`:
+in that mode it serves the voice-log control socket (history, reports from the
+satellite, settings and status) and opens no wake, STT, audio or TTS socket, so
+it never competes with `esphomed` for the microphone or the wake word. The
+accepted response is 202/pending; ordinary APIs continue
 to work. Only the voice-owned fields are snapshotted. If activation fails, the
 HTTP parent restores those fields and persisted intent before starting a tracked
 rollback worker for the previous service graph. Concurrent unrelated settings

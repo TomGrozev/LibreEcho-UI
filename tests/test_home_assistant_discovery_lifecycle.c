@@ -225,9 +225,16 @@ int main(void)
      * through it. It is restarted after the satellite so its engine follows
      * the saved mode. */
     expect_invoked("libreecho-ha-ttsd.init", "start");
-    if (log_position("libreecho-ha-sttd.init start") >= 0 ||
-        log_position("libreecho-ha-agentd.init start") >= 0) {
-        fprintf(stderr, "sttd and agentd must stay stopped in HA mode\n");
+    if (log_position("libreecho-ha-sttd.init start") >= 0) {
+        fprintf(stderr, "sttd must stay stopped in HA mode\n");
+        return 1;
+    }
+    /* agentd runs in HA mode too, as voice-log only, so the satellite has
+     * somewhere to report its turns. Started after the satellite. */
+    expect_invoked("libreecho-ha-agentd.init", "start");
+    if (log_position("libreecho-ha-agentd.init start") <=
+        log_position("libreecho-ha-esphomed.init start")) {
+        fprintf(stderr, "agentd start must follow the HA satellite start\n");
         return 1;
     }
     if (log_position("libreecho-ha-ttsd.init start") <=
@@ -250,8 +257,8 @@ int main(void)
     expect_invoked("libreecho-ha-mdnsd.init", "status");
     expect_invoked("libreecho-ha-mdnsd.init", "start");
     expect_not_invoked("libreecho-ha-airplayd.init");
-    if (log_count() != 8) {
-        fprintf(stderr, "enable ran %d commands, expected 8\n", log_count());
+    if (log_count() != 9) {
+        fprintf(stderr, "enable ran %d commands, expected 9\n", log_count());
         return 1;
     }
 
@@ -266,8 +273,8 @@ int main(void)
     }
     expect_invoked("libreecho-ha-mdnsd.init", "status");
     expect_not_invoked("libreecho-ha-airplayd.init");
-    if (log_count() != 7) {
-        fprintf(stderr, "healthy probe ran %d commands, expected 7\n", log_count());
+    if (log_count() != 8) {
+        fprintf(stderr, "healthy probe ran %d commands, expected 8\n", log_count());
         return 1;
     }
 

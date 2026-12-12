@@ -29,6 +29,7 @@ TTS_SOCKET=${TTS_SOCKET:-/run/libreecho/tts.sock}
 AGENT_DEPENDENCY_TIMEOUT_SECONDS=${AGENT_DEPENDENCY_TIMEOUT_SECONDS:-90}
 AGENT_DEPENDENCY_POLL_SECONDS=${AGENT_DEPENDENCY_POLL_SECONDS:-1}
 FEATURE_POLICY_FILE=${FEATURE_POLICY_FILE:-/etc/libreecho/feature-policy}
+WEB_CONFIG=${WEB_CONFIG:-/data/libreecho/config/web-config.json}
 LOCKFILE=${LOCKFILE:-/run/libreecho-agentd.lock}
 AGENT_LOCK_TIMEOUT_SECONDS=${AGENT_LOCK_TIMEOUT_SECONDS:-180}
 case "$AGENT_DEPENDENCY_TIMEOUT_SECONDS" in
@@ -116,6 +117,26 @@ feature_policy() {
     sed -n '1p' "$FEATURE_POLICY_FILE" 2>/dev/null
 }
 
+# Home Assistant owns the wake word, the microphone and playback, so in that
+# mode agentd must not open those sockets: it runs for the voice log only. The
+# predicate is the one watchdogd's voice mode uses: the Home Assistant
+# integration bit or the saved pipeline mode. An unreadable file reads as
+# local, as before.
+voice_mode_is_home_assistant() {
+    [ -r "$WEB_CONFIG" ] || return 1
+    if grep -q '"voice_pipeline_mode"[[:space:]]*:[[:space:]]*"home-assistant"' \
+            "$WEB_CONFIG"; then
+        return 0
+    fi
+    integrations=$(sed -n \
+        's/.*"integrations"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+        "$WEB_CONFIG" | sed -n '1p')
+    case "$integrations" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ $((integrations % 2)) -eq 1 ]
+}
+
 missing_dependency_sockets() {
     missing=
     for dependency in \
@@ -194,20 +215,27 @@ start_service() {
         unmount_runtime
         return 1
     }
-    wait_for_dependency_sockets || {
-        unmount_runtime
-        return 1
-    }
+    # Home Assistant mode needs none of the local pipeline's sockets; waiting
+    # would only delay the voice log by the full dependency timeout.
+    if ! voice_mode_is_home_assistant; then
+        wait_for_dependency_sockets || {
+            unmount_runtime
+            return 1
+        }
+    fi
     mkdir -p /data/libreecho/config /data/libreecho/secrets \
         "$(dirname "$PIDFILE")" "$(dirname "$LOGFILE")" "$(dirname "$SOCKET")"
     chmod 0700 /data/libreecho/secrets
     export LE_AGENT_CA_BUNDLE="$CA_BUNDLE"
-    if [ -r /data/libreecho/config/web-config.json ] &&
+    if [ -r "$WEB_CONFIG" ] &&
         grep -q '"voice_pipeline_mode"[[:space:]]*:[[:space:]]*"custom"' \
-            /data/libreecho/config/web-config.json; then
+            "$WEB_CONFIG"; then
         export LE_AGENT_TTS_AGGREGATE=1
     fi
     ARGS=${ARGS:---socket $SOCKET --curl $CURL}
+    if voice_mode_is_home_assistant; then
+        ARGS="$ARGS --voice-log-only"
+    fi
     if command -v start-stop-daemon >/dev/null 2>&1; then
         start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- $ARGS \
             </dev/null >>"$LOGFILE" 2>&1 9>&-

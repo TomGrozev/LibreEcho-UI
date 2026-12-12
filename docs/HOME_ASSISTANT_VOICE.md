@@ -23,7 +23,9 @@ Enable **Home Assistant** on the Integrations page. Add the device through Home
 Assistant's **ESPHome** integration, using the device's LAN address and TCP port
 `6053` if discovery is unavailable. Select an Assist pipeline in Home Assistant.
 Local STT, local assistant dispatch and local TTS stay stopped while HA owns
-voice. `waked`, `micd`, `audiod`, calibration and AEC remain device-side owners.
+voice. `libreecho-agentd` keeps running as the voice log's owner, started with
+`--voice-log-only`: it answers the voice-log API and records the turns
+`esphomed` reports, and opens no wake, recognition, audio or playback socket. `waked`, `micd`, `audiod`, calibration and AEC remain device-side owners.
 Only final post-AEC mono 16-bit PCM at 16 kHz is sent upstream; raw microphone
 lanes are not exposed.
 

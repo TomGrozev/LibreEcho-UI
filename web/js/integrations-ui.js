@@ -487,13 +487,18 @@ const HIDDEN_INTEGRATIONS=new Set(['mqtt']);
 
 async function integrationsPage() {
   const generation=state.renderGeneration,page=state.page;
-  const [d,a,pipeline,live,homeAssistant]=await Promise.all([
+  const [d,aFull,pipeline,live,homeAssistant]=await Promise.all([
     api('/integrations'),
     api('/assistant').catch(error=>({unsupported:error.message})),
     api('/voice-pipeline').catch(()=>({mode:'local',stt:{},tts:{}})),
     api('/live').catch(error=>({unsupported:error.message})),
     api('/home-assistant').catch(()=>({}))
   ]);
+  /* Home Assistant mode keeps agentd up for the voice log only, so /assistant
+     now answers there with a document no local turn can be served from. Hold
+     the assistant panels in the unavailable state they showed when the daemon
+     refused instead of presenting the local assistant as usable. */
+  const a=aFull.voice_log_only?{unsupported:ASSISTANT_UNAVAILABLE}:aFull;
   if(generation!==state.renderGeneration||page!==state.page)return;
   clearTimeout(state.timer);
   /*

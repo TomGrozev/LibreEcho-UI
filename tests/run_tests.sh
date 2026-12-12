@@ -451,6 +451,10 @@ make build/test-voice-listening-feedback
 # recognition must not let the cleared transcript or failure reappear.
 make build/test-agentd-voice-history-race
 ./build/test-agentd-voice-history-race
+# Home Assistant mode runs agentd for the voice log only: it must serve the
+# history and report routes with none of the local pipeline's sockets present.
+make build/test-agentd-voice-log-only
+./build/test-agentd-voice-log-only
 ./build/test-voice-reply
 ./build/test-voice-playback
 # The silent-wake feedback regressions exist in the test-voice-listening-feedback

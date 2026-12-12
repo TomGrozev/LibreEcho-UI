@@ -114,6 +114,13 @@ struct agent_state {
     struct le_llm_auth_session auth;
     struct le_llm_credentials credentials;
     struct agent_config config;
+    /*
+     * --voice-log-only: serve the voice-log control socket without the local
+     * turn path. Home Assistant mode runs agentd this way so esphomed keeps
+     * the wake, microphone and playback sockets, and the voice log still has
+     * one owner for both modes.
+     */
+    int voice_log_only;
     enum auth_state auth_state;
     char auth_error[256];
     char socket_path[256];
@@ -1455,7 +1462,8 @@ static int command_status(struct agent_state *state, int fd,
             "\"last_first_announce_dispatch_ms\":%llu,"
             "\"last_speech_end_to_first_pcm_ms\":%llu,"
             "\"latency_target_met\":%s,"
-            "\"latency_violations\":%lu}",
+            "\"latency_violations\":%lu,"
+            "\"voice_log_only\":%s}",
             state->config.enabled ? "true" : "false",
             state->provider->id, state->provider->name,
             state->provider->subscription_auth ? "true" : "false",
@@ -1487,7 +1495,8 @@ static int command_status(struct agent_state *state, int fd,
             (unsigned long long)first_pcm_ms,
             first_pcm_ms && first_pcm_ms <= 3000
                 ? "true" : "false",
-            latency_violations) >=
+            latency_violations,
+            state->voice_log_only ? "true" : "false") >=
             (int)sizeof(payload))
         return respond(fd, id, 0, "status response too large");
     return respond(fd, id, 1, payload);
@@ -2334,6 +2343,12 @@ static int command_respond(struct agent_state *state, const char *args,
     uint64_t first_text_ms;
     int length;
 
+    /* A local turn would need the wake/STT/audio/TTS sockets the local
+       pipeline owns; in Home Assistant mode esphomed has them. Refuse it
+       outright rather than half-running a turn that cannot be spoken. */
+    if (state->voice_log_only)
+        return respond(fd, id, 0,
+                       "voice log only: local turns run in Home Assistant mode");
     if (json_get_string(args, "text", transcript,
                         sizeof(transcript)) < 1 ||
         !transcript[0])
@@ -2488,32 +2503,36 @@ static void voice_turn_audio(void *context,
 }
 
 /* Enable or disable Keep audio on the running pipeline and reserve the
- * handover buffer. Off allocates and writes nothing. */
+ * handover buffer. Off allocates and writes nothing. In voice-log-only mode
+ * nothing here captures audio: the setting is still persisted and served (the
+ * satellite reads it), but no buffer is reserved and no pipeline is touched. */
 static int agent_apply_keep_audio(struct agent_state *state, int enabled)
 {
-    if (enabled) {
-        if (!state->pending_turn_audio) {
-            int16_t *buffer = malloc(
-                sizeof(*buffer) * (size_t)LE_VOICE_TURN_AUDIO_MAX_SAMPLES);
-
-            if (!buffer)
-                return -1;
-            pthread_mutex_lock(&state->turn_audio_mutex);
+    if (!state->voice_log_only) {
+        if (enabled) {
             if (!state->pending_turn_audio) {
-                state->pending_turn_audio = buffer;
-                buffer = NULL;
+                int16_t *buffer = malloc(
+                    sizeof(*buffer) * (size_t)LE_VOICE_TURN_AUDIO_MAX_SAMPLES);
+
+                if (!buffer)
+                    return -1;
+                pthread_mutex_lock(&state->turn_audio_mutex);
+                if (!state->pending_turn_audio) {
+                    state->pending_turn_audio = buffer;
+                    buffer = NULL;
+                }
+                pthread_mutex_unlock(&state->turn_audio_mutex);
+                free(buffer);
             }
+            le_voice_pipeline_set_keep_audio(state->voice_pipeline, 1);
+        } else {
+            le_voice_pipeline_set_keep_audio(state->voice_pipeline, 0);
+            pthread_mutex_lock(&state->turn_audio_mutex);
+            free(state->pending_turn_audio);
+            state->pending_turn_audio = NULL;
+            turn_audio_reset_pending(state);
             pthread_mutex_unlock(&state->turn_audio_mutex);
-            free(buffer);
         }
-        le_voice_pipeline_set_keep_audio(state->voice_pipeline, 1);
-    } else {
-        le_voice_pipeline_set_keep_audio(state->voice_pipeline, 0);
-        pthread_mutex_lock(&state->turn_audio_mutex);
-        free(state->pending_turn_audio);
-        state->pending_turn_audio = NULL;
-        turn_audio_reset_pending(state);
-        pthread_mutex_unlock(&state->turn_audio_mutex);
     }
     state->config.keep_audio = enabled ? 1 : 0;
     return 0;
@@ -3361,6 +3380,66 @@ static void *agent_client_worker(void *argument)
     return NULL;
 }
 
+/*
+ * The local turn path: playback, the wake/STT pipeline, the stop watcher and
+ * keep-audio capture. Every socket it opens belongs to the local voice owner,
+ * so --voice-log-only skips the whole block: esphomed owns those sockets in
+ * Home Assistant mode and two capture paths would answer one utterance twice.
+ * Cleans up what it started and returns -1 when the pipeline cannot run.
+ */
+static int start_local_pipeline(struct agent_state *state)
+{
+    if (le_voice_playback_start(
+            &state->playback, play_queued_sentence, state) < 0)
+        return -1;
+    state->voice_pipeline = le_voice_pipeline_start(
+        state->wake_socket, state->stt_socket, voice_transcript, state);
+    if (!state->voice_pipeline) {
+        le_voice_playback_stop(&state->playback);
+        return -1;
+    }
+    le_voice_pipeline_set_outcome_callback(
+        state->voice_pipeline, voice_outcome, state);
+    le_voice_pipeline_set_turn_begin_callback(
+        state->voice_pipeline, voice_turn_begin, state);
+    /* Register the sink before enabling capture so no finished turn is lost. */
+    le_voice_pipeline_set_turn_audio_callback(
+        state->voice_pipeline, voice_turn_audio, state);
+    if (agent_apply_keep_audio(state, state->config.keep_audio) < 0) {
+        le_log_warn("agentd: keep audio unavailable (out of memory)");
+        state->config.keep_audio = 0;
+    }
+    if (state->config.keep_audio)
+        le_log_info("agentd: voice log keeps turn audio");
+    if (pthread_mutex_init(&state->stop_mutex, NULL) == 0) {
+        if (pthread_cond_init(&state->stop_ready, NULL) == 0) {
+            if (pthread_create(&state->stop_thread, NULL,
+                               stop_watch_worker, state) == 0)
+                state->stop_thread_started = 1;
+            else
+                pthread_cond_destroy(&state->stop_ready);
+        }
+        if (!state->stop_thread_started)
+            pthread_mutex_destroy(&state->stop_mutex);
+    }
+    /* Without the watcher no stop window ever opens; the wake-word stop is
+       unaffected, so this degrades rather than failing the assistant. */
+    if (state->stop_thread_started)
+        le_voice_pipeline_set_stop_callback(
+            state->voice_pipeline, stop_window_heard, state);
+    else
+        le_log_warn("agentd: stop without wake word unavailable");
+    if (read_noise_suppression(state)) {
+        le_voice_pipeline_set_noise_suppression(state->voice_pipeline, 1);
+        le_log_info("agentd: noise suppression on");
+    }
+    le_voice_pipeline_set_whisper_detection(
+        state->voice_pipeline,
+        getenv("LE_VOICE_WHISPER_DETECT") &&
+            !strcmp(getenv("LE_VOICE_WHISPER_DETECT"), "1"));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     struct agent_state state;
@@ -3433,6 +3512,8 @@ int main(int argc, char **argv)
             snprintf(state.tts_first_pcm_file,
                      sizeof(state.tts_first_pcm_file),
                      "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--voice-log-only")) {
+            state.voice_log_only = 1;
         } else {
             fprintf(stderr,
                     "usage: %s [--socket PATH] [--config PATH] "
@@ -3441,7 +3522,7 @@ int main(int argc, char **argv)
                     "[--wake-socket PATH] [--stt-socket PATH] "
                     "[--timer-socket PATH] [--radio-socket PATH] "
                     "[--media-status PATH] "
-                    "[--tts-first-pcm-file PATH]\n",
+                    "[--tts-first-pcm-file PATH] [--voice-log-only]\n",
                     argv[0]);
             return 2;
         }
@@ -3529,65 +3610,19 @@ int main(int argc, char **argv)
         pthread_mutex_destroy(&state.control_mutex);
         return 1;
     }
-    if (le_voice_playback_start(
-            &state.playback, play_queued_sentence, &state) < 0)
-        goto fail_mutex;
     listener = le_adapter_listen(state.socket_path);
     if (listener < 0) {
         le_log_perr("agentd: listen");
-        le_voice_playback_stop(&state.playback);
         goto fail_mutex;
     }
-    state.voice_pipeline = le_voice_pipeline_start(
-        state.wake_socket, state.stt_socket,
-        voice_transcript, &state);
-    if (!state.voice_pipeline) {
+    if (!state.voice_log_only && start_local_pipeline(&state) < 0) {
         close(listener);
         unlink(state.socket_path);
-        le_voice_playback_stop(&state.playback);
         goto fail_mutex;
     }
-    le_voice_pipeline_set_outcome_callback(
-        state.voice_pipeline, voice_outcome, &state);
-    le_voice_pipeline_set_turn_begin_callback(
-        state.voice_pipeline, voice_turn_begin, &state);
-    /* Register the sink before enabling capture so no finished turn is lost. */
-    le_voice_pipeline_set_turn_audio_callback(
-        state.voice_pipeline, voice_turn_audio, &state);
-    if (agent_apply_keep_audio(&state, state.config.keep_audio) < 0) {
-        le_log_warn("agentd: keep audio unavailable (out of memory)");
-        state.config.keep_audio = 0;
-    }
-    if (state.config.keep_audio)
-        le_log_info("agentd: voice log keeps turn audio");
-    if (pthread_mutex_init(&state.stop_mutex, NULL) == 0) {
-        if (pthread_cond_init(&state.stop_ready, NULL) == 0) {
-            if (pthread_create(&state.stop_thread, NULL,
-                               stop_watch_worker, &state) == 0)
-                state.stop_thread_started = 1;
-            else
-                pthread_cond_destroy(&state.stop_ready);
-        }
-        if (!state.stop_thread_started)
-            pthread_mutex_destroy(&state.stop_mutex);
-    }
-    /* Without the watcher no stop window ever opens; the wake-word stop is
-       unaffected, so this degrades rather than failing the assistant. */
-    if (state.stop_thread_started)
-        le_voice_pipeline_set_stop_callback(
-            state.voice_pipeline, stop_window_heard, &state);
-    else
-        le_log_warn("agentd: stop without wake word unavailable");
-    if (read_noise_suppression(&state)) {
-        le_voice_pipeline_set_noise_suppression(state.voice_pipeline, 1);
-        le_log_info("agentd: noise suppression on");
-    }
-    le_voice_pipeline_set_whisper_detection(
-        state.voice_pipeline,
-        getenv("LE_VOICE_WHISPER_DETECT") &&
-            !strcmp(getenv("LE_VOICE_WHISPER_DETECT"), "1"));
-    le_log_info("agentd: ready socket=%s provider=%s",
-                state.socket_path, state.provider->id);
+    le_log_info("agentd: ready socket=%s provider=%s%s",
+                state.socket_path, state.provider->id,
+                state.voice_log_only ? " voice-log-only" : "");
     while (running) {
         int client_fd = le_adapter_accept(listener);
         int slot = -1;
@@ -3676,7 +3711,10 @@ int main(int argc, char **argv)
         pthread_mutex_destroy(&state.stop_mutex);
     }
     le_voice_pipeline_stop(state.voice_pipeline);
-    le_voice_playback_stop(&state.playback);
+    /* Both are NULL-safe, but they destroy their synchronisation only when
+       they were started, so voice-log-only mode must not touch playback. */
+    if (!state.voice_log_only)
+        le_voice_playback_stop(&state.playback);
     le_llm_credentials_clear(&state.credentials);
     memset(&state.auth, 0, sizeof(state.auth));
     free(state.pending_turn_audio);

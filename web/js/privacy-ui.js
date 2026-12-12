@@ -69,7 +69,9 @@ function bindVoiceLogPrivacy(settings){
  };
 }
 async function privacyPage(){
- const pair=await Promise.all([api('/privacy'),api('/assistant').catch(()=>null),api('/voice-pipeline').catch(()=>null),api('/live').catch(()=>null),api('/voice/clips').catch(()=>null),api('/assistant/voice-log').catch(()=>null)]),p=pair[0],a=pair[1],pipeline=pair[2],live=pair[3],clips=pair[4],voiceLog=pair[5];
+ const pair=await Promise.all([api('/privacy'),api('/assistant').catch(()=>null),api('/voice-pipeline').catch(()=>null),api('/live').catch(()=>null),api('/voice/clips').catch(()=>null),api('/assistant/voice-log').catch(()=>null)]),p=pair[0],pipeline=pair[2],live=pair[3],clips=pair[4],voiceLog=pair[5];
+ /* In Home Assistant mode agentd runs for the voice log only and sends no transcript anywhere, whatever its saved provider says. */
+ const a=pair[1]?.voice_log_only?{...pair[1],enabled:false}:pair[1];
   const localStack=a?.provider==='openai-compatible'&&a.enabled,assistantRemote=!!a?.enabled,pipelineCustom=pipeline?.mode==='custom',pipelineHA=pipeline?.mode==='home-assistant',pipelineRemote=pipelineCustom||pipelineHA,liveRemote=live?.enabled===true;
   const unknown=!a||typeof a.enabled!=='boolean'||(a.enabled&&!['openai-compatible','openai-codex'].includes(a.provider))||!['local','custom','home-assistant'].includes(pipeline?.mode)||typeof live?.enabled!=='boolean'||['pending','failed'].includes(pipeline?.restart?.state);
   const mode=p.audio_retention_mode||p.audio_retention||'none',remote=p.audio_remote_destination||{},ha=pipeline?.home_assistant||{};

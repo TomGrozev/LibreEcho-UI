@@ -95,12 +95,14 @@ struct service_desc {
     /* Services sharing a group name are stopped and started together, in
        table order. NULL means this service stands alone. */
     const char *group;
-    /* Which voice mode owns this service. Local voice (sttd, ttsd, agentd)
-       and the Home Assistant satellite (esphomed) hold the microphone path
+    /* Which voice mode owns this service. Local voice (sttd, ttsd) and the
+       Home Assistant satellite (esphomed) hold the microphone path
        exclusively, and the web API stops one set and starts the other on a
        mode switch. Restarting a service the saved mode does not want undoes
        that switch, so such a service is not supervised until its mode is
-       selected again. */
+       selected again. agentd is the exception: both modes need it (in Home
+       Assistant mode it is the voice log's only owner and opens no local
+       pipeline), so it is OWNER_ANY. */
     enum voice_owner owner;
 };
 
@@ -360,9 +362,12 @@ int main(int argc, char **argv)
         /* Lived stays available while disarmed so the UI can select GPT-Live. */
         {"lived", PROBE_SOCKET, "/run/libreecho/live.sock",
          "/etc/init.d/libreecho-lived.init", 1, NULL, OWNER_ANY},
-        /* Status can wait behind an in-flight provider response. */
+        /* Status can wait behind an in-flight provider response. Supervised in
+           both modes: Home Assistant mode runs it for the voice log only, and
+           restarting it there opens no local pipeline. Not grouped with sttd,
+           so a restart never revives local recognition under HA. */
         {"agentd", PROBE_PIDFILE, "/var/run/libreecho-agentd.pid",
-         "/etc/init.d/libreecho-agentd.init", 1, NULL, OWNER_LOCAL},
+         "/etc/init.d/libreecho-agentd.init", 1, NULL, OWNER_ANY},
         /* In-process synthesis can occupy the status path for one utterance.
            Home Assistant mode keeps ttsd up too: reminders and the esphomed
            announce action speak through it. */
