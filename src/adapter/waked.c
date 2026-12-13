@@ -309,9 +309,38 @@ publish_smoke_alarm_event(struct waked_ipc *ipc,
 #define WAKE_NEAR_MISS_FLOOR 0.35f
 
 /*
- * Runs on the wake inference thread. Each near miss is one bounded clip write,
- * taken only when the owner has enabled clip capture; the settings file is
- * read here, so a change applies on the next near miss without a restart.
+ * A near miss travels on the wake subscriber stream as its own event type,
+ * like a clap: consumers select on wake_detected and ignore the rest, so this
+ * never starts a turn. The voice log counts a retry from it, so it is
+ * published whether or not near-miss clips are enabled. Called on the wake
+ * inference thread, so it is one bounded stack buffer and one send per
+ * subscriber, with no allocation.
+ */
+static void publish_near_miss_event(struct waked_ipc *ipc,
+                                    const struct le_wake_near_miss *miss) {
+  char data[192];
+  char message[LE_ADAPTER_MSG_MAX];
+  int length;
+
+  if (snprintf(data, sizeof(data),
+               "{\"detection_sample\":%llu,\"score\":%.6f,\"cutoff\":%.6f,"
+               "\"vad_score\":%.3f,\"playback_active\":%s}",
+               (unsigned long long)miss->detection_sample, miss->score,
+               miss->accept_threshold, miss->vad_score,
+               miss->playback_active ? "true" : "false") >= (int)sizeof(data))
+    return;
+  length = le_adapter_format_event(message, sizeof(message), "wake_near_miss",
+                                   data);
+  if (length < 0)
+    return;
+  send_to_wake_subscribers(ipc, message, length);
+}
+
+/*
+ * Runs on the wake inference thread. The event goes out first and regardless
+ * of the clip setting; what remains is one bounded clip write, taken only when
+ * the owner has enabled clip capture. The settings file is read here, so a
+ * change applies on the next near miss without a restart.
  */
 static void wake_near_miss_received(const struct le_wake_near_miss *miss,
                                     const int16_t *samples, size_t count,
@@ -319,8 +348,7 @@ static void wake_near_miss_received(const struct le_wake_near_miss *miss,
   struct le_voice_clip_settings settings;
   const char *directory = le_voice_clip_directory();
 
-  (void)opaque;
-  (void)miss;
+  publish_near_miss_event(opaque, miss);
   if (le_voice_clip_settings_load(directory, &settings) != 0 ||
       !settings.near_miss_enabled)
     return;
@@ -941,7 +969,7 @@ static int run_waked(const struct waked_config *config) {
       goto out;
   }
   if (le_wake_worker_set_near_miss(&wake_worker, WAKE_NEAR_MISS_FLOOR,
-                                   wake_near_miss_received, NULL) < 0)
+                                   wake_near_miss_received, &ipc) < 0)
     goto out;
 #endif
   microphone_fd = connect_mic_stream(config->mic_socket);

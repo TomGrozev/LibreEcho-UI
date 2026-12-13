@@ -452,6 +452,61 @@ static void timed_out_reload(struct le_wake_worker *worker,
   sequence(worker, ipc, 900, 44000, 1);
 }
 
+/* A near miss is published on the wake subscriber stream even with near-miss
+ * clips off, which is what the voice log counts retries from. The callback is
+ * registered exactly as waked's main() registers it. */
+static void near_miss_event(struct le_wake_worker *worker,
+                            struct waked_ipc *ipc) {
+  int pair[2];
+  char line[LE_ADAPTER_MSG_MAX];
+  ssize_t got = 0;
+  unsigned int i;
+
+  require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0,
+          "near-miss socket failed");
+  ipc->subscribers[0] = pair[1];
+  require(le_wake_worker_set_near_miss(worker, WAKE_NEAR_MISS_FLOOR,
+                                       wake_near_miss_received, ipc) == 0,
+          "near-miss registration failed");
+  /* Release the startup refractory the way every other case does. */
+  for (i = 0; i < 13; ++i) {
+    unsigned int target = total_feeds + 1;
+    feed(worker, 0, BLOCK, 1000 + i * BLOCK);
+    wait_feeds(target);
+  }
+  {
+    /* 0.4 is over the 0.35 floor and under the 0.69 cutoff. */
+    unsigned int target = total_feeds + 1;
+    struct timespec delay = {0, 2000000};
+
+    feed(worker, 400, BLOCK, 5000);
+    wait_feeds(target);
+    for (i = 0; i < 200 && got <= 0; ++i) {
+      got = recv(pair[0], line, sizeof(line) - 1, MSG_DONTWAIT);
+      if (got <= 0)
+        (void)nanosleep(&delay, NULL);
+    }
+  }
+  require(got > 0, "the near miss was not published to the subscriber");
+  line[got] = '\0';
+  require(strstr(line, "\"event\":\"wake_near_miss\"") != NULL,
+          "near-miss event name changed");
+  require(strstr(line, "\"detection_sample\":5000") != NULL,
+          "near-miss detection sample missing");
+  require(strstr(line, "\"score\":0.400000") != NULL,
+          "near-miss score missing");
+  require(strstr(line, "\"cutoff\":0.690000") != NULL,
+          "near-miss cutoff missing");
+  require(strstr(line, "\"vad_score\":1.000") != NULL,
+          "near-miss vad score missing");
+  require(strstr(line, "\"playback_active\":false") != NULL,
+          "near-miss playback flag missing");
+  require(events(ipc) == 0, "a near miss started a wake turn");
+  close(pair[0]);
+  close(pair[1]);
+  ipc->subscribers[0] = -1;
+}
+
 static void slow_retirement(struct le_wake_worker *worker,
                             struct waked_ipc *ipc) {
   uint64_t started = monotonic_nanoseconds();
@@ -490,6 +545,8 @@ int main(int argc, char **argv) {
     timed_out_reload(&worker, &ipc);
   else if (!strcmp(argv[1], "retirement"))
     slow_retirement(&worker, &ipc);
+  else if (!strcmp(argv[1], "nearmiss"))
+    near_miss_event(&worker, &ipc);
   else
     require(0, "unknown fixture case");
   le_wake_worker_stop(&worker, NULL);

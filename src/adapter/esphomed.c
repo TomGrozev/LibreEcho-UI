@@ -125,6 +125,9 @@
 /* Keep-audio setting polled from agentd with the other settings (#48).
  * Distinct from LE_BLE_JOB_LEASE/POLL (15/16) and JOB_MIC_BEAMS (17). */
 #define VOICE_LOG_SETTINGS_KIND 18
+/* Fire-and-forget near-miss report from waked's wake stream; agentd counts a
+ * retry from it. */
+#define VOICE_NEAR_MISS_KIND 19
 /* Wake models offered to Home Assistant: the stock model plus every valid
  * owner-staged folder. Revalidating the graphs is a few megabytes of reads, so
  * the list is refreshed at most once per TTL and after a selection change. */
@@ -506,6 +509,7 @@ static int voice_log_report(const char *result){
  char args[LE_ADAPTER_MSG_MAX],steps[384],head[64];
  char wake[8],capture[16],vad[16],speech[16],stt[16],intent_start[16],intent_end[16],audio[16],playback[16];
  char word[6*LE_WAKE_MODEL_NAME_MAX+8],score[24],cutoff[24],pre_roll[16],code[6*sizeof t->ha_error_code+8];
+ char wake_at[48],reply_end[48];
  snprintf(raw_t,sizeof raw_t,"%s",t->transcript);snprintf(raw_r,sizeof raw_r,"%s",t->response);
  voice_log_step(wake,sizeof wake,0);
  voice_log_step(capture,sizeof capture,voice_log_ms(t,t->capture_start_at));
@@ -524,6 +528,11 @@ static int voice_log_report(const char *result){
  if(t->cutoff_known)snprintf(cutoff,sizeof cutoff,"%.6f",t->wake_cutoff);else snprintf(cutoff,sizeof cutoff,"null");
  if(t->pre_roll_ms>=0)snprintf(pre_roll,sizeof pre_roll,"%d",t->pre_roll_ms);else snprintf(pre_roll,sizeof pre_roll,"null");
  if(t->ha_error_code[0]){char esc[6*sizeof t->ha_error_code+8];json_escape(esc,sizeof esc,t->ha_error_code);snprintf(code,sizeof code,"\"%.*s\"",(int)(sizeof code-3),esc);}else snprintf(code,sizeof code,"null");
+ /* The absolute monotonic stamps of the wake and of the reply's end let agentd
+  * time its retry and re-wake windows; a turn without either omits the field,
+  * because a follow-up turn has no wake of its own. */
+ if(t->wake_known)snprintf(wake_at,sizeof wake_at,",\"wake_at_ms\":%llu",(unsigned long long)t->wake_at);else wake_at[0]=0;
+ if(t->end_of_playback_at)snprintf(reply_end,sizeof reply_end,",\"reply_end_at_ms\":%llu",(unsigned long long)t->end_of_playback_at);else reply_end[0]=0;
  /* The adapter request must stay inside one 4096-byte message as a whole,
   * envelope included, so the fit check counts the head the job adds. */
  int head_n=snprintf(head,sizeof head,"{\"v\":1,\"id\":1,\"cmd\":\"%s\",\"args\":","voice_log_report");
@@ -532,7 +541,7 @@ static int voice_log_report(const char *result){
   json_escape(conv,sizeof conv,t->ha_conversation);json_escape(err,sizeof err,error);
   json_escape(transcript,sizeof transcript,raw_t);json_escape(response,sizeof response,raw_r);
   if(error[0])snprintf(error_field,sizeof error_field,"\"error\":\"%s\",",err);else error_field[0]=0;
-  n=snprintf(args,sizeof args,"{\"generation\":%llu,\"ha_conversation\":\"%s\",\"continued\":%d,\"status\":\"%s\",%s\"transcript\":\"%s\",\"response\":\"%s\",%s,\"wake_word\":%s,\"wake_score\":%s,\"wake_cutoff\":%s,\"playback_active\":%d,\"pre_roll_ms\":%s,\"continue_conversation\":%d,\"streamed_reply\":%d,\"ha_error_code\":%s}",generation,conv,t->continued?1:0,status,error_field,transcript,response,steps,word,score,cutoff,t->wake_known&&t->playback_active?1:0,pre_roll,t->continue_conversation,t->streamed_reply,code);
+  n=snprintf(args,sizeof args,"{\"generation\":%llu,\"ha_conversation\":\"%s\",\"continued\":%d,\"status\":\"%s\",%s\"transcript\":\"%s\",\"response\":\"%s\",%s,\"wake_word\":%s,\"wake_score\":%s,\"wake_cutoff\":%s,\"playback_active\":%d,\"pre_roll_ms\":%s,\"continue_conversation\":%d,\"streamed_reply\":%d,\"ha_error_code\":%s%s%s}",generation,conv,t->continued?1:0,status,error_field,transcript,response,steps,word,score,cutoff,t->wake_known&&t->playback_active?1:0,pre_roll,t->continue_conversation,t->streamed_reply,code,wake_at,reply_end);
   if(n>=0&&head_n>0&&(size_t)head_n+(size_t)n+2<LE_ADAPTER_MSG_MAX)break;
   if(raw_r[0])raw_r[voice_log_trim_utf8(raw_r)]=0;
   else if(raw_t[0])raw_t[voice_log_trim_utf8(raw_t)]=0;
@@ -542,6 +551,15 @@ static int voice_log_report(const char *result){
  if(job(S.agent_path,"voice_log_report",args,VOICE_LOG_REPORT_KIND,token)<0){fprintf(stderr,"esphomed: voice log report could not be queued\n");return -1;}
  return token;
 }
+/* waked's near-miss event: a wake attempt that reached the near-miss floor but
+ * stayed under the cutoff. It never starts a turn; agentd counts a retry from
+ * it, so it is forwarded with this device's monotonic clock and dropped
+ * silently when agentd is unreachable, like every other fire-and-forget
+ * report. */
+static void voice_near_miss(const char *line){char args[96];int playback_active=0;
+ json_get_bool(line,"playback_active",&playback_active);
+ snprintf(args,sizeof args,"{\"at_ms\":%llu,\"playback_active\":%d}",(unsigned long long)S.now,playback_active?1:0);
+ (void)job(S.agent_path,"voice_near_miss",args,VOICE_NEAR_MISS_KIND,0);}
 /* Event types are fixed in each entity's list; the order here is the list order. */
 static const char *const voice_events[]={"wake_word","listening","thinking","replying","finished","stopped"};
 static const char *const playback_events[]={"started","stopped"};
@@ -1026,6 +1044,7 @@ static void stream_tick(struct io *j,int audio){if(j->fd<0)return;
   w->cutoff_known=json_get_real(j->rx,"cutoff",&real)>0;if(w->cutoff_known)w->cutoff=real;
   w->playback_active=json_get_bool(j->rx,"playback_active",&playing)>0&&playing;
  }
+ if(json_get_string(j->rx,"event",event,sizeof event)>0&&!strcmp(event,"wake_near_miss"))voice_near_miss(j->rx);
  if(json_get_string(j->rx,"event",event,sizeof event)>0&&!strcmp(event,"wake_detected")&&json_get_int64(j->rx,"detection_sample",&sample)>0&&sample>=0&&!S.server_wake)wake_detected((uint64_t)sample);size_t z=(size_t)(end-j->rx)+1;memmove(j->rx,j->rx+z,j->rx_n-z);j->rx_n-=z;}
  if(j->rx_n==sizeof j->rx-1){stream_loss(j);return;}ssize_t n=recv(j->fd,j->rx+j->rx_n,sizeof j->rx-1-j->rx_n,MSG_DONTWAIT);if(n>0){j->rx_n+=(size_t)n;j->rx[j->rx_n]=0;}else if(!n||(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR))stream_loss(j);return;
  }

@@ -7,6 +7,7 @@
 #include "llm_store.h"
 #include "voice_pipeline.h"
 #include "voice_history.h"
+#include "voice_counts.h"
 #include "voice_turn_audio.h"
 #include "voice_playback.h"
 #include "voice_whisper.h"
@@ -31,6 +32,7 @@
 #include <semaphore.h>
 #include <time.h>
 #include <unistd.h>
+
 
 /* Twelve records fit the bounded adapter response with worst-case timestamps. */
 #define LE_AGENT_TURN_HISTORY 12
@@ -126,6 +128,7 @@ struct agent_state {
     char socket_path[256];
     char config_path[384];
     char history_generation_path[384];
+  char voice_counts_path[384];
     unsigned long long history_generation;
     char weather_text[160];
     time_t weather_fetched;
@@ -175,6 +178,13 @@ struct agent_state {
      * above. Guarded by metrics_mutex.
      */
     struct le_voice_history voice_history;
+  /*
+   * Voice-log counts: counters since boot and the newest 30 local days,
+   * persisted as numbers only. Guarded by metrics_mutex like the history,
+   * because the counts unit is not thread-safe.
+   */
+  struct le_voice_counts voice_counts;
+  int voice_counts_warned; /* one WARN per failing write, not per turn */
     unsigned long long turn_history_generation;   /* captured at turn start */
     uint64_t turn_history_id;                     /* current record id, 0 none */
     /*
@@ -186,6 +196,10 @@ struct agent_state {
     struct le_voice_wake turn_wake;
     uint64_t turn_wake_ms;
     int turn_wake_valid;
+  /* The turn-begin hook counted this turn's wake.  A wake the pipeline drops
+   * because it is busy never reaches that hook, so its outcome counts the wake
+   * instead; the flag keeps the two from counting one wake twice. */
+  int turn_wake_counted;
     /* An end-of-playback step measured before the turn's record was stored;
      * record_voice_turn() puts it in the record instead. */
     uint64_t turn_end_of_playback_ms;
@@ -266,6 +280,68 @@ static uint64_t wall_clock_milliseconds(void)
         return 0;
     return (uint64_t)now.tv_sec * 1000ULL +
            (uint64_t)now.tv_nsec / 1000000ULL;
+}
+
+/* Local calendar date, "YYYY-MM-DD".  The counts store buckets by local day. */
+static void voice_counts_today(char *out, size_t size) {
+  struct tm stamp;
+  time_t now = time(NULL);
+
+  out[0] = '\0';
+  if (size < LE_VOICE_COUNTS_DATE_MAX || !localtime_r(&now, &stamp) ||
+      strftime(out, size, "%Y-%m-%d", &stamp) == 0)
+    snprintf(out, size, "1970-01-01");
+}
+
+/* Persist the day buckets after every mutation.  Called with metrics_mutex
+ * held; a write failure is logged once per change and never breaks the turn. */
+static void save_voice_counts(struct agent_state *state) {
+  if (le_voice_counts_save(&state->voice_counts, state->voice_counts_path) ==
+      0) {
+    state->voice_counts_warned = 0;
+    return;
+  }
+  if (!state->voice_counts_warned) {
+    state->voice_counts_warned = 1;
+    le_log_warn("agentd: voice counts could not be persisted");
+  }
+}
+
+/* Wake-to-transcript and wake-to-reply latencies of a stored record, per
+ * path.  An empty step was never measured, so it is not a sample. */
+static void
+note_voice_counts_latencies(struct agent_state *state, const char *today,
+                            const struct le_voice_turn_record *record) {
+  int path = record->path == LE_VOICE_PATH_HOME_ASSISTANT
+                 ? LE_VOICE_COUNTS_HOME_ASSISTANT
+                 : LE_VOICE_COUNTS_LOCAL;
+
+  if (record->steps.transcript_ms != LE_VOICE_STEP_EMPTY &&
+      record->steps.transcript_ms >= 0)
+    le_voice_counts_latency(&state->voice_counts, today, path,
+                            LE_VOICE_COUNTS_WAKE_TO_TRANSCRIPT,
+                            (uint32_t)record->steps.transcript_ms);
+  if (record->steps.first_reply_audio_ms != LE_VOICE_STEP_EMPTY &&
+      record->steps.first_reply_audio_ms >= 0)
+    le_voice_counts_latency(&state->voice_counts, today, path,
+                            LE_VOICE_COUNTS_WAKE_TO_REPLY_AUDIO,
+                            (uint32_t)record->steps.first_reply_audio_ms);
+}
+
+/* Count one stored record: the turn, its felt false wake and its latencies.
+ * The store marks exactly the turns a wake opened with no transcript, so the
+ * counters and the record cannot disagree about what a false wake is.
+ * Metrics-mutex held. */
+static void
+note_voice_counts_record(struct agent_state *state,
+                         const struct le_voice_turn_record *record) {
+  char today[LE_VOICE_COUNTS_DATE_MAX];
+
+  voice_counts_today(today, sizeof(today));
+  le_voice_counts_turn(&state->voice_counts, today, !record->false_wake,
+                       record->wake.playback_active);
+  note_voice_counts_latencies(state, today, record);
+  save_voice_counts(state);
 }
 
 static int write_all(int fd, const void *buffer, size_t size)
@@ -420,8 +496,7 @@ static int save_config(const struct agent_state *state)
         escape_json(location, sizeof(location),
                     state->config.home_location) < 0)
         return -1;
-    length = snprintf(
-        json, sizeof(json),
+  length = snprintf(json, sizeof(json),
         "{\"version\":1,\"enabled\":%s,"
         "\"provider\":\"%s\",\"model\":\"%s\","
         "\"prompt\":\"%s\","
@@ -565,6 +640,9 @@ static void finish_turn_playback(struct agent_state *state, uint64_t turn_ms)
         elapsed = now > turn_ms ? now - turn_ms : 0;
         state->turn_playback_end_recorded = 1;
         state->turn_end_of_playback_ms = elapsed;
+    /* A wake inside the re-wake window of this reply is a missed barge-in.
+     * The stamp is session state, so it needs no save. */
+    le_voice_counts_reply_end(&state->voice_counts, now);
         if (state->turn_history_id)
             (void)le_voice_history_set_step(
                 &state->voice_history, state->turn_history_generation,
@@ -597,8 +675,8 @@ static int play_sentence_internal(void *context, const char *text, int queued)
              state->turn_request_id);
     playback_turn_ms = state->turn_wake_ms;
     pthread_mutex_unlock(&state->metrics_mutex);
-    length = snprintf(
-        args, sizeof(args),
+  length =
+      snprintf(args, sizeof(args),
         "{\"text\":\"%s\",\"request_id\":\"%s\"}",
         escaped, request_id);
     if (length <= 0 || length >= (int)sizeof(args) ||
@@ -672,7 +750,8 @@ static int play_sentence_internal(void *context, const char *text, int queued)
                                            state->turn_history,
                                            state->turn_history_next,
                                            state->turn_history_count) != 0)
-                        le_log_warn("agentd: late turn history update could not be persisted");
+            le_log_warn(
+                "agentd: late turn history update could not be persisted");
                     /*
                      * The record was stored at transcript time, before the
                      * first PCM existed. The marker is the only proof audio
@@ -686,8 +765,7 @@ static int play_sentence_internal(void *context, const char *text, int queued)
                             state->turn_history_generation,
                             state->turn_history_id,
                             LE_VOICE_STEP_FIRST_REPLY_AUDIO,
-                            step_from_u64(
-                                state->first_pcm_ms +
+                step_from_u64(state->first_pcm_ms +
                                 (state->turn_started_ms -
                                  state->turn_wake_ms)));
                 }
@@ -893,8 +971,7 @@ static int save_history_state(const struct agent_state *state,
         if (escape_json(request_id, sizeof(request_id),
                         record->request_id) < 0)
             return -1;
-        wrote = snprintf(
-            json + used, sizeof(json) - used,
+    wrote = snprintf(json + used, sizeof(json) - used,
             "%s{\"at_ms\":%llu,\"stt_audio_ms\":%llu,"
             "\"stt_processing_ms\":%llu,\"stt_total_ms\":%llu,"
             "\"first_text_ms\":%llu,\"first_announce_ms\":%llu,"
@@ -1051,7 +1128,7 @@ static int command_history_clear(struct agent_state *state, int client_fd,
 static int command_voice_history(struct agent_state *state, const char *args,
                                  int client_fd, unsigned long id)
 {
-    struct le_voice_history_filter filter = { -1, -1, 0 };
+  struct le_voice_history_filter filter = {-1, -1, 0};
     char body[LE_ADAPTER_MSG_MAX];
     char value[32];
     long long requested = 0;
@@ -1238,7 +1315,7 @@ static int command_voice_log_report(struct agent_state *state, const char *args,
     char transcript[LE_ADAPTER_MSG_MAX], response[LE_ADAPTER_MSG_MAX];
     char body[64];
     uint64_t generation;
-    long long continued = 0, pre_roll = 0;
+  long long continued = 0, pre_roll = 0, wake_at = 0, reply_end_at = 0;
     unsigned long long added_id = 0;
     int status, entry = -1, added;
 
@@ -1288,6 +1365,9 @@ static int command_voice_log_report(struct agent_state *state, const char *args,
     memset(&record, 0, sizeof(record));
     record.steps = steps;
     record.wake.pre_roll_ms = LE_VOICE_STEP_EMPTY;
+  /* Absolute monotonic stamps for the counts windows; both are optional. */
+  (void)json_get_int64(args, "wake_at_ms", &wake_at);
+  (void)json_get_int64(args, "reply_end_at_ms", &reply_end_at);
     if (json_get_int64(args, "pre_roll_ms", &pre_roll) == 1) {
         if (pre_roll < 0)
             pre_roll = 0;
@@ -1323,6 +1403,9 @@ static int command_voice_log_report(struct agent_state *state, const char *args,
     snprintf(record.response, sizeof(record.response), "%s", response);
     if (strlen(response) >= sizeof(record.response))
         record.response_truncated = 1;
+  /* A wake turn with no transcript is a felt false wake; a follow-up report
+   * carries no wake of its own and is never one. */
+  record.false_wake = !continued && record.transcript[0] == '\0';
 
     pthread_mutex_lock(&state->metrics_mutex);
     if (generation != le_voice_history_generation(&state->voice_history)) {
@@ -1362,12 +1445,113 @@ static int command_voice_log_report(struct agent_state *state, const char *args,
     }
     added = le_voice_history_add(&state->voice_history, generation, &record);
     if (added == 1)
-        added_id = (unsigned long long)
-            le_voice_history_at(&state->voice_history, 0)->id;
+  {
+    char today[LE_VOICE_COUNTS_DATE_MAX];
+
+    added_id =
+        (unsigned long long)le_voice_history_at(&state->voice_history, 0)->id;
+    voice_counts_today(today, sizeof(today));
+    /* The satellite reports absolute monotonic stamps: the wake opens the
+     * retry/re-wake windows, the reply end closes one.  A follow-up has no
+     * wake of its own, so it only completes a window. */
+    if (!continued)
+      le_voice_counts_wake(&state->voice_counts, today,
+                           wake_at > 0 ? (uint64_t)wake_at
+                                       : monotonic_milliseconds(),
+                           record.wake.playback_active);
+    if (reply_end_at > 0)
+      le_voice_counts_reply_end(&state->voice_counts, (uint64_t)reply_end_at);
+    note_voice_counts_record(state, &record);
+  }
     pthread_mutex_unlock(&state->metrics_mutex);
     if (added != 1)
         return respond(client_fd, id, 0, "voice log report was not stored");
     snprintf(body, sizeof(body), "{\"id\":%llu}", added_id);
+  return respond(client_fd, id, 1, body);
+}
+
+/* Daily counts: the counters since boot and the 30 day buckets, and the CSV
+ * download. The bodies come from the counts unit, which owns the shapes.
+ * Read-only, so only metrics_mutex is taken. */
+static int command_voice_counts(struct agent_state *state, int client_fd,
+                                unsigned long id) {
+  char body[LE_ADAPTER_MSG_MAX];
+  int length;
+
+  pthread_mutex_lock(&state->metrics_mutex);
+  length = le_voice_counts_serialize(&state->voice_counts, body,
+                                     sizeof(body) - 256U);
+  pthread_mutex_unlock(&state->metrics_mutex);
+  if (length < 0)
+    return respond(client_fd, id, 0, "voice counts too large");
+  return respond(client_fd, id, 1, body);
+}
+
+static int command_voice_counts_csv(struct agent_state *state, int client_fd,
+                                    unsigned long id) {
+  char csv[LE_ADAPTER_MSG_MAX];
+  char escaped[LE_ADAPTER_MSG_MAX];
+  char body[LE_ADAPTER_MSG_MAX];
+  int length, written;
+
+  pthread_mutex_lock(&state->metrics_mutex);
+  length = le_voice_counts_serialize_csv(&state->voice_counts, time(NULL), csv,
+                                         sizeof(csv) - 1U);
+  pthread_mutex_unlock(&state->metrics_mutex);
+  if (length < 0 || escape_json(escaped, sizeof(escaped), csv) < 0)
+    return respond(client_fd, id, 0, "voice counts csv too large");
+  written = snprintf(body, sizeof(body), "{\"csv\":\"%s\"}", escaped);
+  if (written < 0 || (size_t)written >= sizeof(body) - 64U)
+    return respond(client_fd, id, 0, "voice counts csv too large");
+  return respond(client_fd, id, 1, body);
+}
+
+/* esphomed reports a near miss on the Home Assistant path; the local pipeline
+ * reports its own through the near-miss callback.  A near miss counts nothing
+ * until an accepted wake lands inside the retry window. */
+static int command_voice_near_miss(struct agent_state *state, const char *args,
+                                   int client_fd, unsigned long id) {
+  long long at = 0;
+
+  if (args && json_get_int64(args, "at_ms", &at) < 0)
+    return respond(client_fd, id, 0, "at_ms must be an integer");
+  pthread_mutex_lock(&state->metrics_mutex);
+  le_voice_counts_near_miss(&state->voice_counts,
+                            at > 0 ? (uint64_t)at : monotonic_milliseconds());
+  pthread_mutex_unlock(&state->metrics_mutex);
+  return respond(client_fd, id, 1, "{}");
+}
+
+/* The one-tap "false wake" mark on a stored turn.  It counts a felt false wake
+ * once, split by whether a reply was playing when the wake fired; a repeat
+ * mark returns the same body without counting again. */
+static int command_voice_turn_false_wake(struct agent_state *state,
+                                         const char *args, int client_fd,
+                                         unsigned long id) {
+  char body[64];
+  char today[LE_VOICE_COUNTS_DATE_MAX];
+  const struct le_voice_turn_record *record;
+  long long requested;
+
+  if (!args || json_get_int64(args, "id", &requested) < 1 || requested <= 0)
+    return respond(client_fd, id, 0, "id is required");
+  voice_counts_today(today, sizeof(today));
+  pthread_mutex_lock(&state->metrics_mutex);
+  record = le_voice_history_find(&state->voice_history, (uint64_t)requested);
+  if (!record) {
+    pthread_mutex_unlock(&state->metrics_mutex);
+    return respond(client_fd, id, 0, "history entry not found");
+  }
+  if (le_voice_history_set_false_wake(
+          &state->voice_history,
+          le_voice_history_generation(&state->voice_history),
+          (uint64_t)requested) == 1) {
+    le_voice_counts_false_wake_mark(&state->voice_counts, today,
+                                    record->wake.playback_active);
+    save_voice_counts(state);
+  }
+  pthread_mutex_unlock(&state->metrics_mutex);
+  snprintf(body, sizeof(body), "{\"id\":%lld,\"false_wake\":true}", requested);
     return respond(client_fd, id, 1, body);
 }
 
@@ -1498,8 +1682,7 @@ static int command_status(struct agent_state *state, int fd,
     unsigned long latency_violations;
 
     memset(&voice_metrics, 0, sizeof(voice_metrics));
-    le_voice_pipeline_get_metrics(
-        state->voice_pipeline, &voice_metrics);
+  le_voice_pipeline_get_metrics(state->voice_pipeline, &voice_metrics);
     pthread_mutex_lock(&state->metrics_mutex);
     first_text_ms = state->first_text_ms;
     first_announce_ms = state->first_announce_ms;
@@ -1516,8 +1699,7 @@ static int command_status(struct agent_state *state, int fd,
         escape_json(error, sizeof(error), state->auth_error) < 0 ||
         escape_json(location, sizeof(location),
                     state->config.home_location) < 0 ||
-        snprintf(
-            payload, sizeof(payload),
+      snprintf(payload, sizeof(payload),
             "{\"ready\":true,\"enabled\":%s,"
             "\"provider\":\"%s\",\"provider_name\":\"%s\","
             "\"subscription_auth\":%s,\"authenticated\":%s,"
@@ -1596,14 +1778,11 @@ static int refresh_credentials(struct agent_state *state, int force)
         return 0;
     if (!force && state->credentials.expires_at > now + 120)
         return 0;
-    if (state->provider->refresh_request(
-            &state->credentials, &request) < 0 ||
+  if (state->provider->refresh_request(&state->credentials, &request) < 0 ||
         http_call(state, &request, &response) < 0 ||
-        state->provider->token_response(
-            response.status, response.body,
+      state->provider->token_response(response.status, response.body,
             &state->credentials) < 0 ||
-        le_llm_credentials_save(
-            state->credentials_path, &state->credentials) < 0)
+      le_llm_credentials_save(state->credentials_path, &state->credentials) < 0)
         return -1;
     return 0;
 }
@@ -1634,8 +1813,7 @@ static int enqueue_segment(void *context, const char *text)
         return 0;
     }
 
-    return le_voice_playback_enqueue(
-        &stream->state->playback, text);
+  return le_voice_playback_enqueue(&stream->state->playback, text);
 }
 
 static int flush_aggregated_tts(struct response_stream *stream)
@@ -1651,8 +1829,8 @@ static int response_event(void *context, const char *data)
 {
     struct response_stream *stream = context;
     char delta[1024];
-    int result = stream->state->provider->stream_event(
-        data, delta, sizeof(delta));
+  int result =
+      stream->state->provider->stream_event(data, delta, sizeof(delta));
 
     if (result == LE_LLM_STREAM_IGNORED)
         return 0;
@@ -1965,25 +2143,23 @@ static int generate_response(struct agent_state *state,
     (void)unlink(state->tts_first_pcm_file);
     memset(&response, 0, sizeof(response));
     build_turn_prompt(state, turn_prompt, sizeof(turn_prompt));
-    if (state->provider->response_request(
-            &state->credentials, state->config.model,
+  if (state->provider->response_request(&state->credentials,
+                                        state->config.model,
             turn_prompt, transcript, &request) < 0 ||
-        le_llm_http_execute(
-            state->curl_path, &request, response_event,
+      le_llm_http_execute(state->curl_path, &request, response_event,
             &stream, &response) < 0 ||
         response.status != 200) {
         if (response.status == 401 &&
             refresh_credentials(state, 1) == 0 &&
-            state->provider->response_request(
-                &state->credentials, state->config.model,
+        state->provider->response_request(&state->credentials,
+                                          state->config.model,
                 turn_prompt, transcript, &request) == 0) {
             memset(&stream, 0, sizeof(stream));
             stream.state = state;
             stream.aggregate_tts = getenv("LE_AGENT_TTS_AGGREGATE") &&
                                    !strcmp(getenv("LE_AGENT_TTS_AGGREGATE"), "1");
             le_voice_reply_init(&stream.reply, enqueue_segment, &stream);
-            if (le_llm_http_execute(
-                    state->curl_path, &request, response_event,
+      if (le_llm_http_execute(state->curl_path, &request, response_event,
                     &stream, &response) < 0 ||
                 response.status != 200) {
                 snprintf(error, error_size, "%s",
@@ -2472,8 +2648,7 @@ static int command_respond(struct agent_state *state, const char *args,
                 : respond(fd, id, 0, "response text is too large");
         }
     }
-    if (generate_response(
-            state, transcript, 0, full_text, sizeof(full_text),
+  if (generate_response(state, transcript, 0, full_text, sizeof(full_text),
             error, sizeof(error)) < 0)
         return respond(fd, id, 0, error);
     if (escape_json(escaped, sizeof(escaped), full_text) < 0)
@@ -2481,8 +2656,7 @@ static int command_respond(struct agent_state *state, const char *args,
     pthread_mutex_lock(&state->metrics_mutex);
     first_text_ms = state->first_text_ms;
     pthread_mutex_unlock(&state->metrics_mutex);
-    length = snprintf(
-        payload, sizeof(payload),
+  length = snprintf(payload, sizeof(payload),
         "{\"queued\":true,\"text\":\"%s\","
         "\"first_text_ms\":%llu}",
         escaped, (unsigned long long)first_text_ms);
@@ -2598,8 +2772,8 @@ static void voice_turn_audio(void *context,
         state->pending_turn_audio_samples = 0;
         state->pending_turn_audio_wake_ms = 0;
     } else {
-        copied = le_voice_turn_audio_snapshot(
-            audio, state->pending_turn_audio, LE_VOICE_TURN_AUDIO_MAX_SAMPLES);
+    copied = le_voice_turn_audio_snapshot(audio, state->pending_turn_audio,
+                                          LE_VOICE_TURN_AUDIO_MAX_SAMPLES);
         state->pending_turn_audio_samples = copied;
         state->pending_turn_audio_wake_ms = copied ? wake_ms : 0;
     }
@@ -2617,8 +2791,8 @@ static int agent_apply_keep_audio(struct agent_state *state, int enabled)
     if (!state->voice_log_only) {
         if (enabled) {
             if (!state->pending_turn_audio) {
-                int16_t *buffer = malloc(
-                    sizeof(*buffer) * (size_t)LE_VOICE_TURN_AUDIO_MAX_SAMPLES);
+        int16_t *buffer =
+            malloc(sizeof(*buffer) * (size_t)LE_VOICE_TURN_AUDIO_MAX_SAMPLES);
 
                 if (!buffer)
                     return -1;
@@ -2738,6 +2912,10 @@ static void record_voice_turn(struct agent_state *state, int status,
         if (strlen(reply) >= sizeof(record.response))
             record.response_truncated = 1;
     }
+  /* A wake turn with an empty transcript is a felt false wake by itself, so
+   * the one-tap mark on the same turn cannot count it twice.  A follow-up
+   * turn has no wake of its own and is never one. */
+  record.false_wake = !follow_up && record.transcript[0] == '\0';
     added = le_voice_history_add(&state->voice_history, generation, &record);
     state->turn_history_generation = generation;
     if (added == 1) {
@@ -2746,6 +2924,7 @@ static void record_voice_turn(struct agent_state *state, int status,
 
         state->turn_history_id = record_id;
         turn_audio_attach_record(state, record_id, state->turn_wake_ms);
+    note_voice_counts_record(state, &record);
     } else {
         state->turn_history_id = 0;
     }
@@ -2754,8 +2933,25 @@ static void record_voice_turn(struct agent_state *state, int status,
        replaces turn_wake_ms, so a turn whose reply never plays is harmless. */
     if (state->turn_playback_end_recorded)
         state->turn_wake_valid = 0;
+  state->turn_wake_counted = 0;
     if (added != 1)
         le_log_warn("agentd: voice history turn dropped (stale generation)");
+}
+
+/*
+ * A wake the second-stage check did not accept.  It counts nothing by itself;
+ * an accepted wake inside the retry window turns it into a retry.  Runs on the
+ * capture thread, so it takes metrics_mutex like every other counts writer.
+ */
+static void voice_near_miss(void *context,
+                            const struct le_voice_pipeline_near_miss *miss) {
+  struct agent_state *state = context;
+
+  if (!miss)
+    return;
+  pthread_mutex_lock(&state->metrics_mutex);
+  le_voice_counts_near_miss(&state->voice_counts, miss->detected_ms);
+  pthread_mutex_unlock(&state->metrics_mutex);
 }
 
 /*
@@ -2772,10 +2968,20 @@ static void voice_turn_begin(void *context, const struct le_voice_wake *wake)
     struct agent_state *state = context;
 
     pthread_mutex_lock(&state->metrics_mutex);
+  state->turn_wake_counted = 0;
     if (wake) {
+    char today[LE_VOICE_COUNTS_DATE_MAX];
+
         state->turn_wake = *wake;
         state->turn_wake_ms = wake->detected_ms
             ? wake->detected_ms : monotonic_milliseconds();
+    /* An accepted wake is a retry or a re-wake if it lands inside either
+     * window; the counts unit decides from the pending stamps. */
+    voice_counts_today(today, sizeof(today));
+    le_voice_counts_wake(&state->voice_counts, today, state->turn_wake_ms,
+                         wake->playback_active);
+    state->turn_wake_counted = 1;
+    save_voice_counts(state);
     } else {
         memset(&state->turn_wake, 0, sizeof(state->turn_wake));
         state->turn_wake_ms = monotonic_milliseconds();
@@ -2820,15 +3026,31 @@ static void voice_outcome(void *context,
     /* A failed wake still shows the wake word, score and cutoff that opened
      * it; a reading the device did not report stays null. */
     record_wake(&record.wake, &outcome->wake);
+  /* A wake that never carried a transcript is a felt false wake; a follow-up
+   * turn has no wake of its own, so it never is one. */
+  record.false_wake = !outcome->follow_up && record.transcript[0] == '\0';
     pthread_mutex_lock(&state->metrics_mutex);
+  if (!outcome->follow_up && !state->turn_wake_counted) {
+    /* The pipeline dropped this accepted wake before starting a turn, so the
+     * turn-begin hook never counted it.  Count it here, before the turn, so
+     * the retry and re-wake windows see it like any other wake. */
+    char today[LE_VOICE_COUNTS_DATE_MAX];
+    uint64_t at_ms = outcome->wake.detected_ms ? outcome->wake.detected_ms
+                                               : monotonic_milliseconds();
+
+    voice_counts_today(today, sizeof(today));
+    le_voice_counts_wake(&state->voice_counts, today, at_ms,
+                         outcome->wake.playback_active);
+    save_voice_counts(state);
+  }
+  state->turn_wake_counted = 0;
     assign_conversation(state, &record, outcome->follow_up);
     /*
      * The generation captured at turn start, never the live value: a clear
      * that landed while the turn was in flight must keep its failure out of
      * the freshly cleared ring.
      */
-    added = le_voice_history_add(
-        &state->voice_history,
+  added = le_voice_history_add(&state->voice_history,
         state->turn_history_generation, &record);
     if (added == 1) {
         uint64_t record_id =
@@ -2836,6 +3058,7 @@ static void voice_outcome(void *context,
 
         state->turn_history_id = record_id;
         turn_audio_attach_record(state, record_id, state->turn_wake_ms);
+    note_voice_counts_record(state, &record);
     } else {
         state->turn_history_id = 0;
     }
@@ -2850,8 +3073,7 @@ static void voice_outcome(void *context,
                 (unsigned long long)outcome->stt_total_ms);
 }
 
-static void voice_transcript(
-    void *context, const char *text,
+static void voice_transcript(void *context, const char *text,
     const struct le_voice_pipeline_turn *turn)
 {
     struct agent_state *state = context;
@@ -2909,8 +3131,7 @@ static void voice_transcript(
             if (stopped < 0)
                 (void)play_sentence(state, reply);
             pthread_mutex_lock(&state->metrics_mutex);
-            record_voice_turn(
-                state,
+      record_voice_turn(state,
                 stopped < 0 ? LE_VOICE_TURN_ASSISTANT_FAILED
                             : LE_VOICE_TURN_COMPLETED,
                 generation, text, stopped < 0 ? "" : reply, turn);
@@ -2929,8 +3150,7 @@ static void voice_transcript(
             state->previous_voice_reply[0] = '\0';
         }
         if (continuation &&
-            snprintf(
-                input, sizeof(input),
+        snprintf(input, sizeof(input),
                 "Previous user: %s\nPrevious assistant: %s\n"
                 "User follow-up: %s",
                 state->previous_voice_user,
@@ -2960,8 +3180,7 @@ static void voice_transcript(
             (unsigned long long)turn->stt_processing_ms,
             (unsigned long long)turn->stt_total_ms,
             (unsigned long)strlen(text));
-        if (generate_response(
-                state, input,
+    if (generate_response(state, input,
                 turn->endpoint && turn->transcript_received_ms >= 500
                     ? turn->transcript_received_ms - 500 : 0,
                 reply, sizeof(reply),
@@ -3035,14 +3254,12 @@ static void voice_transcript(
             /* A reply the owner stopped is not waiting for an answer. */
             if (response_asks_question(reply) &&
                 state->follow_up_depth < FOLLOW_UP_MAX_DEPTH &&
-                le_voice_playback_wait_idle(
-                    &state->playback,
+          le_voice_playback_wait_idle(&state->playback,
                     FOLLOW_UP_PLAYBACK_WAIT_MS) == 0 &&
                 !le_voice_playback_cancelled(&state->playback)) {
                 ++state->follow_up_depth;
                 state->follow_up_armed = 1;
-                if (le_voice_pipeline_request_follow_up(
-                        state->voice_pipeline) < 0)
+        if (le_voice_pipeline_request_follow_up(state->voice_pipeline) < 0)
                     state->follow_up_armed = 0;
             } else {
                 state->follow_up_armed = 0;
@@ -3151,8 +3368,7 @@ static void act_on_heard_stop(struct agent_state *state, const char *text)
     record.status = LE_VOICE_TURN_COMPLETED;
     snprintf(record.transcript, sizeof(record.transcript), "%s", text);
     pthread_mutex_lock(&state->metrics_mutex);
-    (void)le_voice_history_add(
-        &state->voice_history,
+  (void)le_voice_history_add(&state->voice_history,
         le_voice_history_generation(&state->voice_history), &record);
     pthread_mutex_unlock(&state->metrics_mutex);
 }
@@ -3213,8 +3429,8 @@ static int command_auth_start(struct agent_state *state, int fd,
     state->auth_error[0] = '\0';
     if (state->provider->auth_start_request(&request) < 0 ||
         http_call(state, &request, &response) < 0 ||
-        state->provider->auth_start_response(
-            response.status, response.body, &state->auth) < 0) {
+      state->provider->auth_start_response(response.status, response.body,
+                                           &state->auth) < 0) {
         state->auth_state = AUTH_ERROR;
         strcpy(state->auth_error, "Unable to start ChatGPT device login");
         return respond(fd, id, 0, state->auth_error);
@@ -3260,13 +3476,12 @@ static int command_auth_poll(struct agent_state *state, int fd,
     if (poll_result == 0)
         return command_status(state, fd, id);
     if (poll_result < 0 ||
-        state->provider->token_exchange_request(
-            &state->auth, &request) < 0 ||
+      state->provider->token_exchange_request(&state->auth, &request) < 0 ||
         http_call(state, &request, &response) < 0 ||
-        state->provider->token_response(
-            response.status, response.body, &state->credentials) < 0 ||
-        le_llm_credentials_save(
-            state->credentials_path, &state->credentials) < 0) {
+      state->provider->token_response(response.status, response.body,
+                                      &state->credentials) < 0 ||
+      le_llm_credentials_save(state->credentials_path, &state->credentials) <
+          0) {
         state->auth_state = AUTH_ERROR;
         strcpy(state->auth_error, "ChatGPT token exchange failed");
         return command_status(state, fd, id);
@@ -3435,7 +3650,11 @@ static void handle_client(struct agent_state *state, int client_fd)
         !strcmp(command, "voice_history_entry") ||
         !strcmp(command, "voice_history_clear") ||
         !strcmp(command, "voice_history_generation") ||
-        !strcmp(command, "voice_log_report")) {
+      !strcmp(command, "voice_log_report") ||
+      !strcmp(command, "voice_counts") ||
+      !strcmp(command, "voice_counts_csv") ||
+      !strcmp(command, "voice_near_miss") ||
+      !strcmp(command, "voice_turn_false_wake")) {
         if (!strcmp(command, "voice_history_generation"))
             (void)command_voice_history_generation(state, client_fd, id);
         else if (!strcmp(command, "voice_history_clear"))
@@ -3443,7 +3662,15 @@ static void handle_client(struct agent_state *state, int client_fd)
         else if (!strcmp(command, "voice_history_entry"))
             (void)command_voice_history_entry(state, args, client_fd, id);
         else if (!strcmp(command, "voice_log_report"))
-            (void)command_voice_log_report(state, args, client_fd, id);
+      (void)command_voice_log_report(state, args, client_fd, id);
+    else if (!strcmp(command, "voice_counts"))
+      (void)command_voice_counts(state, client_fd, id);
+    else if (!strcmp(command, "voice_counts_csv"))
+      (void)command_voice_counts_csv(state, client_fd, id);
+    else if (!strcmp(command, "voice_near_miss"))
+      (void)command_voice_near_miss(state, args, client_fd, id);
+    else if (!strcmp(command, "voice_turn_false_wake"))
+      (void)command_voice_turn_false_wake(state, args, client_fd, id);
         else
             (void)command_voice_history(state, args, client_fd, id);
         return;
@@ -3500,8 +3727,8 @@ static void *agent_client_worker(void *argument)
  */
 static int start_local_pipeline(struct agent_state *state)
 {
-    if (le_voice_playback_start(
-            &state->playback, play_queued_sentence, state) < 0)
+  if (le_voice_playback_start(&state->playback, play_queued_sentence, state) <
+      0)
         return -1;
     state->voice_pipeline = le_voice_pipeline_start(
         state->wake_socket, state->stt_socket, voice_transcript, state);
@@ -3509,13 +3736,15 @@ static int start_local_pipeline(struct agent_state *state)
         le_voice_playback_stop(&state->playback);
         return -1;
     }
-    le_voice_pipeline_set_outcome_callback(
-        state->voice_pipeline, voice_outcome, state);
-    le_voice_pipeline_set_turn_begin_callback(
-        state->voice_pipeline, voice_turn_begin, state);
+  le_voice_pipeline_set_outcome_callback(state->voice_pipeline, voice_outcome,
+                                         state);
+  le_voice_pipeline_set_turn_begin_callback(state->voice_pipeline,
+                                            voice_turn_begin, state);
+  le_voice_pipeline_set_near_miss_callback(state->voice_pipeline,
+                                           voice_near_miss, state);
     /* Register the sink before enabling capture so no finished turn is lost. */
-    le_voice_pipeline_set_turn_audio_callback(
-        state->voice_pipeline, voice_turn_audio, state);
+  le_voice_pipeline_set_turn_audio_callback(state->voice_pipeline,
+                                            voice_turn_audio, state);
     if (agent_apply_keep_audio(state, state->config.keep_audio) < 0) {
         le_log_warn("agentd: keep audio unavailable (out of memory)");
         state->config.keep_audio = 0;
@@ -3536,8 +3765,8 @@ static int start_local_pipeline(struct agent_state *state)
     /* Without the watcher no stop window ever opens; the wake-word stop is
        unaffected, so this degrades rather than failing the assistant. */
     if (state->stop_thread_started)
-        le_voice_pipeline_set_stop_callback(
-            state->voice_pipeline, stop_window_heard, state);
+    le_voice_pipeline_set_stop_callback(state->voice_pipeline,
+                                        stop_window_heard, state);
     else
         le_log_warn("agentd: stop without wake word unavailable");
     if (read_noise_suppression(state)) {
@@ -3565,6 +3794,7 @@ int main(int argc, char **argv)
 
     memset(&state, 0, sizeof(state));
     le_voice_history_init(&state.voice_history);
+  le_voice_counts_init(&state.voice_counts);
     strcpy(state.socket_path, DEFAULT_AGENT_SOCKET);
     strcpy(state.config_path, DEFAULT_AGENT_CONFIG);
     strcpy(state.credentials_path, DEFAULT_AGENT_CREDENTIALS);
@@ -3652,6 +3882,24 @@ int main(int argc, char **argv)
                  state.config_path) >=
         (int)sizeof(state.history_generation_path))
         return 1;
+  if (snprintf(state.voice_counts_path, sizeof(state.voice_counts_path),
+               "%s.voice-counts",
+               state.config_path) >= (int)sizeof(state.voice_counts_path))
+    return 1;
+  /*
+   * The daily totals survive a restart; the session counters do not, because
+   * the counts unit never persists them.  A missing or corrupt file is a log
+   * line, never a fatal start: the assistant must still answer.
+   */
+  {
+    int loaded =
+        le_voice_counts_load(&state.voice_counts, state.voice_counts_path);
+
+    if (loaded < 0)
+      le_log_warn("agentd: voice counts file is unreadable; starting empty");
+    else if (loaded == 0)
+      le_log_info("agentd: no voice counts yet");
+  }
     state.history_generation = 1;
     if (load_history(&state) < 0) {
         char backup[sizeof(state.history_generation_path) + 5];

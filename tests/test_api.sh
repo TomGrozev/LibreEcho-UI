@@ -58,6 +58,32 @@ for body in '{"enabled":"true"}' '{"nested":{"enabled":true}}' '{"note":"\"enabl
 done
 code=$(curl -sS -o /tmp/le-history-method.out -w '%{http_code}' -X POST "$URL/api/v1/assistant/history" -H "$CSRF" -H 'Content-Type: application/json' --data '{}')
 [ "$code" = 405 ]
+# 0.14 counts: the session counters since boot, and the thirty daily rows as
+# CSV. Both are reads; a wrong verb is 405, never a write.
+counts=$(curl -fsS "$URL/api/v1/assistant/voice-log/counts")
+printf '%s' "$counts" | jq -e '.ok and .data.session.wakes == 12 and .data.session.turns == 11 and .data.session.retries == 3 and .data.session.re_wakes == 2 and .data.session.latency.local.wake_to_transcript.p50 == 420 and .data.session.latency.local.wake_to_reply_audio.p90 == 2400 and .data.session.latency.home_assistant.wake_to_transcript.p50 == null' >/dev/null
+csv=$(curl -fsS "$URL/api/v1/assistant/voice-log/counts/csv" | jq -r '.data.csv')
+[ "$(printf '%s\n' "$csv" | awk 'END{print NR}')" = 31 ]
+printf '%s\n' "$csv" | sed -n '1p' | grep -q '^date,wakes,turns,barge_ins,false_wakes_idle,false_wakes_playback,retries,re_wakes,'
+printf '%s\n' "$csv" | sed -n '2p' | grep -q '^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9],0,0,0,0,0,0,0,'
+printf '%s\n' "$csv" | tail -n 1 | grep -q '^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9],12,11,'
+code=$(curl -sS -o /tmp/le-voice-counts-post.out -w '%{http_code}' -X POST "$URL/api/v1/assistant/voice-log/counts" -H "$CSRF" -H 'Content-Type: application/json' --data '{}')
+[ "$code" = 405 ]
+code=$(curl -sS -o /tmp/le-voice-counts-csv-post.out -w '%{http_code}' -X POST "$URL/api/v1/assistant/voice-log/counts/csv" -H "$CSRF" -H 'Content-Type: application/json' --data '{}')
+[ "$code" = 405 ]
+# The one-tap false-wake mark needs CSRF, returns the turn, and counts it once.
+code=$(curl -sS -o /tmp/le-voice-false-wake-csrf.out -w '%{http_code}' -X POST "$URL/api/v1/assistant/history/4242/false-wake" -H 'Content-Type: application/json')
+[ "$code" = 403 ]
+mark=$(curl -fsS -X POST "$URL/api/v1/assistant/history/4242/false-wake" -H "$CSRF" -H 'Content-Type: application/json')
+printf '%s' "$mark" | jq -e '.ok and .data.id == 4242 and .data.false_wake == true' >/dev/null
+again=$(curl -fsS -X POST "$URL/api/v1/assistant/history/4242/false-wake" -H "$CSRF" -H 'Content-Type: application/json')
+[ "$mark" = "$again" ]
+curl -fsS "$URL/api/v1/assistant/history/4242" | jq -e '.ok and .data.false_wake == true' >/dev/null
+[ "$(curl -fsS "$URL/api/v1/assistant/voice-log/counts" | jq -r '.data.session.false_wakes_idle')" = 2 ]
+code=$(curl -sS -o /tmp/le-voice-false-wake-unknown.out -w '%{http_code}' -X POST "$URL/api/v1/assistant/history/999/false-wake" -H "$CSRF" -H 'Content-Type: application/json')
+[ "$code" = 404 ]
+code=$(curl -sS -o /tmp/le-voice-false-wake-get.out -w '%{http_code}' "$URL/api/v1/assistant/history/4242/false-wake")
+[ "$code" = 405 ]
 # DELETE clears the canonical voice ring only; the latency ring is untouched.
 code=$(curl -sS -o /tmp/le-voice-delete.out -w '%{http_code}' -X DELETE "$URL/api/v1/assistant/history" -H "$CSRF" -H 'Content-Type: application/json' --data '{}')
 [ "$code" = 200 ]

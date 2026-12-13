@@ -2533,6 +2533,12 @@ const VOICE_LOG_REFRESH_MS=5000;
 const VOICE_LOG_MAX_RECORDS=50;
 const VOICE_LOG_STATUSES=['completed','stt_failed','assistant_failed','tts_failed','cancelled','timed_out','rejected','self_wake'];
 const VOICE_LOG_PATHS=[['','All paths'],['home_assistant','Home Assistant'],['local','Local']];
+/* The strip above the filters reports the device's since-boot counters: seven
+   tallies, then the two latencies this page already draws in a timeline, as a
+   p50 and a p90 per path over the samples kept since boot. */
+const VOICE_LOG_COUNT_TILES=[['wakes','Wakes'],['turns','Turns'],['barge_ins','Barge-ins'],['false_wakes_idle','False wakes, idle'],['false_wakes_playback','False wakes, playback'],['retries','Retries'],['re_wakes','Re-wakes']];
+const VOICE_LOG_COUNT_PATHS=[['local','Local'],['home_assistant','Home Assistant']];
+const VOICE_LOG_LATENCIES=[['wake_to_transcript','Wake to transcript'],['wake_to_reply_audio','Wake to reply audio']];
 const VOICE_LOG_STEPS=[['wake_ms','listening'],['capture_start_ms','listening'],['speech_start_ms','listening'],['end_of_speech_ms','listening'],['transcript_ms','understanding'],['assistant_start_ms','understanding'],['assistant_end_ms','understanding'],['first_reply_audio_ms','replying'],['end_of_playback_ms','replying']];
 /* Understanding runs from the end of speech to the first reply audio, so the
    three phases cover the turn without a gap for speech synthesis. */
@@ -2604,6 +2610,46 @@ function voiceLogNumber(value){
 function voiceLogMs(value){const n=voiceLogNumber(value);return n!==null&&n>=0?Math.round(n):null}
 function voiceLogTimeHtml(ms){return `<span class="voice-time" title="${ms} ms">${ms<1000?`${ms} ms`:`${(ms/1000).toFixed(2)} s`}</span>`}
 function voiceLogYesNo(value){return value===true||value===1?'Yes':(value===false||value===0?'No':'Not reported')}
+function voiceLogCount(value){const n=voiceLogNumber(value);return n!==null&&n>=0?Math.round(n):null}
+function voiceLogNotReported(){return '<span class="voice-log-not-reported">Not reported</span>'}
+function voiceLogLatencyValue(value){const ms=voiceLogMs(value);return ms===null?voiceLogNotReported():voiceLogTimeHtml(ms)}
+/* A latency row is its two percentiles side by side. The device reports null
+   when it has no samples for that pair, which reads Not reported rather than
+   as a measured 0 ms. */
+function voiceLogLatencyFactsHtml(series){
+ return VOICE_LOG_LATENCIES.map(([kind,label])=>{
+  const entry=series[kind]&&typeof series[kind]==='object'?series[kind]:{};
+  return `<dt>${esc(label)}</dt><dd><span class="voice-log-pair"><span class="voice-log-pair-label">p50</span>${voiceLogLatencyValue(entry.p50)}</span>`+
+   `<span class="voice-log-pair"><span class="voice-log-pair-label">p90</span>${voiceLogLatencyValue(entry.p90)}</span></dd>`;
+ }).join('');
+}
+function voiceLogCountsHtml(counts){
+ const session=counts&&counts.session&&typeof counts.session==='object'?counts.session:{};
+ const latency=session.latency&&typeof session.latency==='object'?session.latency:{};
+ const tiles=VOICE_LOG_COUNT_TILES.map(([key,label])=>{
+  const value=voiceLogCount(session[key]);
+  return `<div class="voice-log-tile"><span class="voice-log-tile-value">${value===null?voiceLogNotReported():value}</span><span class="voice-log-tile-label">${esc(label)}</span></div>`;
+ }).join('');
+ const paths=VOICE_LOG_COUNT_PATHS.map(([key,label])=>{
+  const path=latency[key]&&typeof latency[key]==='object'?latency[key]:{};
+  return `<div class="voice-log-latency-path"><h4 class="voice-log-latency-title">${esc(label)}</h4><dl class="voice-log-latency-facts">${voiceLogLatencyFactsHtml(path)}</dl></div>`;
+ }).join('');
+ return `<div class="voice-log-tiles">${tiles}</div><div class="voice-log-latency">${paths}</div>`;
+}
+function voiceLogRenderCounts(counts){
+ const box=$('#voice-log-strip-body');
+ if(box)box.innerHTML=voiceLogCountsHtml(counts);
+}
+/* Session counters exist only for this boot and are never persisted, so the
+   strip is re-read with the list instead of being kept in the page. */
+async function voiceLogCountsFetch(){try{return await api('/assistant/voice-log/counts')}catch(_){return null}}
+async function voiceLogCountsRefresh(generation,seq){
+ const counts=await voiceLogCountsFetch();
+ /* A failed read leaves the numbers already on screen: blanking them would
+    read as "nothing has happened yet", which is a different fact. */
+ if(counts===null||voiceLogStale(seq,generation))return;
+ voiceLogRenderCounts(counts);
+}
 function voiceLogConfidence(wake){
  const score=voiceLogNumber(wake&&wake.score),cutoff=voiceLogNumber(wake&&wake.cutoff);
  if(score===null)return 'Not reported';
@@ -2796,20 +2842,27 @@ async function voiceLogDetailInto(id,body,generation,seq){
   if(generation===state.renderGeneration&&seq===voiceLogSeq&&body.isConnected!==false)body.innerHTML=`<p class="error-text">${esc(error.message)}</p>`;
  }
 }
+/* The mark is a sibling of the row's open button, never inside it: a button in
+   a button is invalid and would open the row as well as mark it. The device
+   keeps the count, so a marked turn is disabled here and re-read on reload. */
 function voiceLogRowHtml(turn){
  const id=String(turn.id),open=voiceLogOpen.has(id),status=String(turn.status||'completed');
  const preview=String(turn.transcript_preview??turn.transcript??''),kind=voiceLogKindLabel(turn.kind);
- return `<div class="voice-turn voice-log-row" role="listitem" data-id="${esc(id)}">`+
-  `<button type="button" class="voice-log-open" data-id="${esc(id)}" aria-expanded="${open?'true':'false'}">`+
-   `<span class="voice-log-line">`+
-    `<time>${esc(voiceTurnTime(turn))}</time>`+
-    `<span class="voice-log-path">${esc(voiceLogPathLabel(turn.path))}</span>`+
-    (kind?`<span class="voice-log-kind">${esc(kind)}</span>`:'')+
-    `<span class="status ${voiceTurnStatusClass(status)}">${esc(status)}</span>`+
-    `<span class="voice-log-chevron" aria-hidden="true"></span>`+
-   `</span>`+
-   `<span class="voice-preview">${esc(preview)||'<span class="muted">No transcript</span>'}</span>`+
-  `</button>`+
+ const falseWake=turn.false_wake===true;
+ return `<div class="voice-turn voice-log-row${open?' open':''}" role="listitem" data-id="${esc(id)}">`+
+  `<div class="voice-log-row-head">`+
+   `<button type="button" class="voice-log-open" data-id="${esc(id)}" aria-expanded="${open?'true':'false'}">`+
+    `<span class="voice-log-line">`+
+     `<time>${esc(voiceTurnTime(turn))}</time>`+
+     `<span class="voice-log-path">${esc(voiceLogPathLabel(turn.path))}</span>`+
+     (kind?`<span class="voice-log-kind">${esc(kind)}</span>`:'')+
+     `<span class="status ${voiceTurnStatusClass(status)}">${esc(status)}</span>`+
+     `<span class="voice-log-chevron" aria-hidden="true"></span>`+
+    `</span>`+
+    `<span class="voice-preview">${esc(preview)||'<span class="muted">No transcript</span>'}</span>`+
+   `</button>`+
+   `<button type="button" class="voice-log-mark${falseWake?' marked':''}" data-id="${esc(id)}" aria-pressed="${falseWake?'true':'false'}" title="${falseWake?'This turn is counted as a false wake':'Mark this turn as a false wake'}"${falseWake?' disabled':''}>${falseWake?'False wake marked':'False wake'}</button>`+
+  `</div>`+
   `<div class="voice-detail-body"${open?'':' hidden'}>${open?'<p class="muted">Loading…</p>':''}</div>`+
  `</div>`;
 }
@@ -2820,8 +2873,24 @@ function voiceLogBindRows(generation,seq){
   if(!button)return;
   const id=String(button.dataset.id);
   button.onclick=()=>voiceLogToggle(id,row,generation);
+  const mark=row.querySelector('.voice-log-mark');
+  if(mark)mark.onclick=()=>voiceLogMarkFalseWake(id,generation);
   if(voiceLogOpen.has(id))voiceLogDetailInto(id,row.querySelector('.voice-detail-body'),generation,seq);
  });
+}
+/* One tap says the owner felt this wake was false; the device decides which
+   counter that is, so the row and the strip are re-read instead of being
+   edited here. Nothing opens: the row keeps its collapsed state. */
+async function voiceLogMarkFalseWake(id,generation){
+ if(state.busy)return;
+ setBusy(true);
+ try{
+  await api('/assistant/history/'+encodeURIComponent(String(id))+'/false-wake',{method:'POST'});
+  toast('Marked as a false wake');
+ }catch(error){toast(error.message,true);return}
+ finally{setBusy(false)}
+ if(generation!==state.renderGeneration||state.page!=='Voice log')return;
+ await voiceLogReload(generation);
 }
 async function voiceLogToggle(id,row,generation){
  const body=row&&row.querySelector?row.querySelector('.voice-detail-body'):null;
@@ -2841,7 +2910,7 @@ async function voiceLogToggle(id,row,generation){
 }
 function voiceLogTurnsSignature(turns){
  return turns.map(turn=>[turn.id,turn.timestamp,turn.status,turn.path,turn.kind,
-  turn.transcript_preview,turn.history_generation].join('\u0001')).join('\u0002');
+  turn.transcript_preview,turn.history_generation,turn.false_wake].join('\u0001')).join('\u0002');
 }
 function voiceLogAudioPlaying(){
  const list=$('#voice-log-list');
@@ -2868,6 +2937,25 @@ function voiceLogStatsText(settings){
  const count=Number(settings.audio_count)||0,maxCount=Number(settings.max_count)||0,used=Number(settings.audio_bytes)||0,maxBytes=Number(settings.max_bytes)||0;
  return `${count}/${maxCount} clips, ${bytes(used)} of ${bytes(maxBytes)}`;
 }
+/* The route already returns the 30 daily rows, so the browser only wraps them
+   in a download: the file is byte-for-byte what the device sent. */
+function voiceLogToday(now=new Date()){
+ const pad=n=>String(n).padStart(2,'0');
+ return `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}`;
+}
+async function voiceLogDownloadCsv(){
+ if(state.busy)return;
+ setBusy(true);
+ try{
+  const data=await api('/assistant/voice-log/counts/csv');
+  const csv=typeof(data&&data.csv)==='string'?data.csv:'';
+  const url=URL.createObjectURL(new Blob([csv],{type:'text/csv'})),a=document.createElement('a');
+  a.href=url;a.download='voice-log-counts-'+voiceLogToday()+'.csv';a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+  toast('Daily counts downloaded');
+ }catch(error){toast(error.message,true)}
+ finally{setBusy(false)}
+}
 async function voiceLogClear(generation){
  if(state.busy)return;
  if(!confirm('Delete every voice log record and all kept audio? This cannot be undone.'))return;
@@ -2880,7 +2968,9 @@ async function voiceLogClear(generation){
 }
 function voiceLogStale(seq,generation){return seq!==voiceLogSeq||generation!==state.renderGeneration||state.page!=='Voice log'}
 async function voiceLogLoad(generation,seq){
- const data=await voiceLogFetch();
+ /* The strip rides along with the list: both come from agentd's session, and
+    a counts failure must not take the list down with it. */
+ const [data]=await Promise.all([voiceLogFetch(),voiceLogCountsRefresh(generation,seq)]);
  if(voiceLogStale(seq,generation))return;
  voiceLogRenderList(data,generation,seq);
 }
@@ -2927,12 +3017,21 @@ async function voiceLogPage(){
   return;
  }
  if(voiceLogStale(seq,generation))return;
+ const counts=await voiceLogCountsFetch();
+ if(voiceLogStale(seq,generation))return;
  content.innerHTML=`<section class="panel setting-panel voice-log-panel">`+
   `<div class="voice-log-head">`+
    `<h3>Recent turns</h3>`+
    `<p class="muted voice-log-count" id="voice-log-total">${esc(voiceLogTotalText(data))}</p>`+
-   `<button type="button" class="danger-btn voice-log-clear" id="voice-log-clear">Clear log</button>`+
+   `<div class="voice-log-head-actions">`+
+    `<button type="button" class="secondary-btn voice-log-csv" id="voice-log-csv">Download counts CSV</button>`+
+    `<button type="button" class="danger-btn voice-log-clear" id="voice-log-clear">Clear log</button>`+
+   `</div>`+
   `</div>`+
+  `<section class="voice-log-strip" id="voice-log-strip" aria-label="Voice counts since boot">`+
+   `<h4 class="voice-log-strip-title">Since boot</h4>`+
+   `<div class="voice-log-strip-body" id="voice-log-strip-body">${counts===null?'<p class="muted">Counts are unavailable right now.</p>':voiceLogCountsHtml(counts)}</div>`+
+  `</section>`+
   `<div class="voice-log-filters" role="group" aria-label="Filter turns">`+
    `<label class="field"><span>Path</span><select id="voice-log-path">${VOICE_LOG_PATHS.map(([value,label])=>opt(value,label,voiceLogFilter.path)).join('')}</select></label>`+
    `<label class="field"><span>Status</span><select id="voice-log-status">${opt('','All statuses',voiceLogFilter.status)+VOICE_LOG_STATUSES.map(name=>opt(name,name,voiceLogFilter.status)).join('')}</select></label>`+
@@ -2944,6 +3043,8 @@ async function voiceLogPage(){
  voiceLogBindFilters(generation);
  const clear=$('#voice-log-clear');
  if(clear)clear.onclick=()=>voiceLogClear(generation);
+ const csv=$('#voice-log-csv');
+ if(csv)csv.onclick=()=>voiceLogDownloadCsv();
  voiceLogBindRows(generation,seq);
  scheduleVoiceLogRefresh(generation);
 }

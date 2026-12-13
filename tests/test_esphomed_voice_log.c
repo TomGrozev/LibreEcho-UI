@@ -481,6 +481,10 @@ static void scenario_success(const char *dir) {
   assert(strstr(args, "\"continue_conversation\":0"));
   assert(strstr(args, "\"streamed_reply\":0"));
   assert(strstr(args, "\"ha_error_code\":null"));
+  assert(json_get_int(args, "wake_at_ms", &v) == 1 && v == 1000 &&
+         "the absolute wake stamp is reported");
+  assert(json_get_int(args, "reply_end_at_ms", &v) == 1 && v == 5300 &&
+         "the absolute end-of-playback stamp is reported");
   assert(json_get_string(args, "error", text, sizeof text) < 1 &&
          "completed carries no error");
   teardown();
@@ -511,6 +515,34 @@ static void scenario_ha_error_code(const char *dir) {
   assert(strstr(args, "\"wake_cutoff\":null"));
   assert(strstr(args, "\"wake_word\":null"));
   assert(strstr(args, "\"pre_roll_ms\":null"));
+  assert(!strstr(args, "wake_at_ms") && !strstr(args, "reply_end_at_ms") &&
+         "a turn with no wake and no reply omits both absolute stamps");
+  teardown();
+}
+/* waked's near-miss event is forwarded to agentd as voice_near_miss with this
+ * device's monotonic clock; it never opens a turn or a report. */
+static void scenario_near_miss(const char *dir) {
+  char line[4096];
+  const char *args;
+  int v;
+  setup(dir);
+  wake_line("{\"v\":1,\"event\":\"wake_near_miss\",\"data\":{\"detection_"
+            "sample\":512,\"score\":0.421000,\"cutoff\":0.800000,\"vad_"
+            "score\":1.000,\"playback_active\":true}}");
+  assert(S.turn == 0 && !S.voice_log_open &&
+         "a near miss opens no turn of its own");
+  jobs_tick();
+  assert(read_report(line, sizeof line) &&
+         "a near miss must reach agentd");
+  assert(strstr(line, "\"cmd\":\"voice_near_miss\"") &&
+         "the near miss is its own adapter command");
+  args = report_args(line);
+  assert(json_valid_object(args, report_args_len(args)) &&
+         "near-miss args must be a JSON object");
+  assert(json_get_int(args, "at_ms", &v) == 1 && v == 1000 &&
+         "at_ms is this device's monotonic clock");
+  assert(json_get_int(args, "playback_active", &v) == 1 && v == 1 &&
+         "the playback flag is carried through");
   teardown();
 }
 /* A follow-up turn has no wake of its own: a wake event still pending from an
@@ -628,6 +660,7 @@ int main(int argc, char **argv) {
   make_reply_listener();
   scenario_success(argv[1]);
   scenario_ha_error_code(argv[1]);
+  scenario_near_miss(argv[1]);
   scenario_follow_up(argv[1]);
   scenario_wire_budget(argv[1]);
   scenario_cancelled(argv[1]);

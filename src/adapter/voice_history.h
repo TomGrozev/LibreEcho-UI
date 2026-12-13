@@ -149,6 +149,9 @@ struct le_voice_turn_record {
     char response[LE_VOICE_HISTORY_RESPONSE_MAX];
     int transcript_truncated;
     int response_truncated;
+    /* The one-tap "false wake" mark, or an empty transcript that counts as a
+     * felt false wake by itself. Set once; a repeat mark changes nothing. */
+    int false_wake;
 };
 
 struct le_voice_history {
@@ -192,6 +195,12 @@ int le_voice_history_add(struct le_voice_history *history,
 int le_voice_history_set_status(struct le_voice_history *history,
                                 unsigned long long generation, uint64_t id,
                                 int status, const char *reason);
+
+/* Mark a stored turn as a felt false wake. Returns 1 when this call newly set
+ * the flag, 0 when the id is unknown, the generation is stale or the turn was
+ * already marked, so a repeated one-tap mark counts once. */
+int le_voice_history_set_false_wake(struct le_voice_history *history,
+                                    unsigned long long generation, uint64_t id);
 
 /* Set one step on a stored record. Returns 1 when updated, 0 when the id is
  * unknown or the generation is stale. */

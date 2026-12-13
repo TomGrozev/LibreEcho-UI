@@ -1205,7 +1205,8 @@ Returns one page of the canonical private voice-turn store from `agentd`,
 newest first: `capacity` (50), `text_window` (10), `total`, `offset`,
 `next_offset`, `history_generation` and whole `turns`. A page record is the
 summary form: `id`, `conversation_id`, `turn_index`, `kind`, `path`,
-`request_id`, `timestamp`, `status`, `transcript_preview`, `response_preview`
+`request_id`, `timestamp`, `status`, `false_wake`, `transcript_preview`,
+`response_preview`
 (each up to 120 characters) with their matching `*_truncated`/`*_length`
 fields, and a fixed `error` reason. A page record carries no `steps`, no
 `wake` and no `home_assistant`. Only the newest `text_window` turns keep their
@@ -1297,6 +1298,43 @@ A non-boolean value, an extra key, an empty object or a non-object body returns
 current store counts. Kept audio is 16 kHz mono WAV in RAM only (tmpfs under
 `/run`), starting 1.5 s before the wake and capped at 30 s, the newest 10
 turns and 8 MiB. A reboot or a history Clear removes it.
+
+#### GET /api/v1/assistant/voice-log/counts
+
+Returns the counters since boot in a `session` object: `wakes`, `turns`,
+`barge_ins`, `false_wakes_idle`, `false_wakes_playback`, `retries`,
+`re_wakes` and `latency`. `latency` holds the nearest-rank `p50`/`p90`
+milliseconds of `wake_to_transcript` and `wake_to_reply_audio` for each of the
+`local` and `home_assistant` paths; a leg with no sample is `null`, never 0.
+
+A retry is an accepted wake within 5 s of a near miss the wake engine heard
+but rejected; one near miss counts at most one retry. A re-wake is an accepted
+wake within 3 s of the end of the previous reply. A turn whose stored
+transcript is empty is a felt false wake, counted as `false_wakes_idle` or
+`false_wakes_playback` by whether a reply was playing when its wake fired. The
+one-tap mark adds to `false_wakes_idle`, and a turn is counted only once.
+
+These session counters start at zero when `agentd` starts. The thirty daily
+totals are device state: they are written beside the configuration as numbers
+only, survive a restart, and a history Clear leaves them alone.
+
+#### GET /api/v1/assistant/voice-log/counts/csv
+
+Returns `{"csv":"..."}` where `csv` is a text document: a header line naming
+`date`, `wakes`, `turns`, `barge_ins`, `false_wakes_idle`,
+`false_wakes_playback`, `retries`, `re_wakes` and the p50/p90 notes for both
+latency legs and paths, then exactly thirty rows, oldest day first and today
+last. Days without a turn are 0. The totals carry no text, transcript or
+audio.
+
+#### POST /api/v1/assistant/history/{id}/false-wake
+
+Marks one stored turn as a felt false wake, the one-tap correction for a reply
+the person did not want. Requires `X-LibreEcho-CSRF` (`403` without it). The
+response is `{"id":N,"false_wake":true}`. A repeat POST returns the same body
+and does not count the turn twice, and a turn already counted for its empty
+transcript is not counted again either. A non-numeric or unknown id is `404`;
+any verb other than POST is `405`.
 
 The JSON below is the **legacy latency shape**, still served unchanged at
 `GET /api/v1/assistant/latency`:
@@ -3813,6 +3851,13 @@ recovery routes included) bypasses the management auth/CSRF gate.
 - `GET`/`PUT /api/v1/assistant/voice-log` -> `voice_log_settings`: the Keep
   audio switch and store bounds; PUT takes only `{"keep_audio":bool}` and
   requires CSRF.
+- `GET /api/v1/assistant/voice-log/counts` -> `voice_counts`: the session
+  counters since boot plus the p50/p90 latency legs per path.
+- `GET /api/v1/assistant/voice-log/counts/csv` -> `voice_counts_csv`:
+  `{"csv":"..."}`, a header plus exactly 30 daily rows, oldest first.
+- `POST /api/v1/assistant/history/{id}/false-wake` ->
+  `voice_turn_false_wake` (requires CSRF): marks the turn a felt false wake
+  once and returns `{"id":N,"false_wake":true}`; an unknown id is `404`.
 - `GET /api/v1/assistant/latency` -> the unchanged legacy latency history
   (twelve timing-only records) the Simulation page depends on.
 

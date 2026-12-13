@@ -53,6 +53,9 @@ struct capture {
     int transcripts;
     int outcomes;
     uint64_t total_ms;
+    int near_misses;
+    uint64_t near_detected;
+    int near_playback;
     char text[4096];
     int statuses[MAX_OUTCOMES];
     uint64_t detections[MAX_OUTCOMES];
@@ -82,6 +85,18 @@ static void on_outcome(void *context,
     }
     capture->total_ms = outcome->stt_total_ms;
     ++capture->outcomes;
+    pthread_mutex_unlock(&capture->mutex);
+}
+
+static void on_near_miss(void *context,
+                         const struct le_voice_pipeline_near_miss *miss)
+{
+    struct capture *capture = context;
+
+    pthread_mutex_lock(&capture->mutex);
+    ++capture->near_misses;
+    capture->near_detected = miss->detected_ms;
+    capture->near_playback = miss->playback_active;
     pthread_mutex_unlock(&capture->mutex);
 }
 
@@ -156,6 +171,23 @@ static int send_wake_event(int fd, uint64_t detection_sample)
     return length < 0 ? -1 : write_all(fd, event, (size_t)length);
 }
 
+/* The line waked publishes on its wake stream for a near miss (see waked.c). */
+static int send_near_miss(int fd, uint64_t detection_sample, int playback_active)
+{
+    char event[LE_ADAPTER_MSG_MAX];
+    char data[256];
+    int length;
+
+    snprintf(data, sizeof(data),
+             "{\"detection_sample\":%llu,\"score\":0.421000,"
+             "\"cutoff\":0.800000,\"vad_score\":1.000,\"playback_active\":%s}",
+             (unsigned long long)detection_sample,
+             playback_active ? "true" : "false");
+    length = le_adapter_format_event(event, sizeof(event), "wake_near_miss",
+                                     data);
+    return length < 0 ? -1 : write_all(fd, event, (size_t)length);
+}
+
 static int send_transcript(int fd, const char *text)
 {
     char event[LE_ADAPTER_MSG_MAX];
@@ -179,7 +211,8 @@ static void millisleep(unsigned milliseconds)
 }
 
 /* mode: 'f' stt failure, 't' recognition timeout, 'c' superseded wake,
- * 'o' normal transcript. Returns the child exit code. */
+ * 'n' near miss then a normal transcript, 'o' normal transcript. Returns the
+ * child exit code. */
 static int mock_server(char mode, const char *wake_path,
                        const char *stt_path)
 {
@@ -257,6 +290,17 @@ static int mock_server(char mode, const char *wake_path,
             return 1;
         millisleep(700);
         close(stt);
+    } else if (mode == 'n') {
+        /* The near miss must reach the hook and change nothing: the turn that
+         * follows still produces its transcript. */
+        millisleep(150);
+        if (send_near_miss(wake, 640, 1) < 0)
+            return 1;
+        millisleep(50);
+        if (send_transcript(stt, "hello") < 0)
+            return 1;
+        millisleep(100);
+        close(stt);
     } else {
         millisleep(150);
         if (send_transcript(stt, mode == 'e' ? "" : "hello") < 0)
@@ -295,13 +339,15 @@ int main(void)
             int expect_cancelled;
             int expect_timeout;
             int expect_transcript;
+            int expect_near_miss;
         } cases[] = {
-            { 'p', NULL,   LE_VOICE_TURN_NONE, 0, 0, 1 },
-            { 'o', NULL,   LE_VOICE_TURN_NONE, 0, 0, 1 },
-            { 'f', NULL,   LE_VOICE_TURN_STT_FAILED, 0, 0, 0 },
-            { 'e', NULL,   LE_VOICE_TURN_STT_FAILED, 0, 0, 0 },
-            { 't', "300",  LE_VOICE_TURN_NONE, 0, 1, 0 },
-            { 'c', "5000", LE_VOICE_TURN_NONE, 1, 0, 0 }
+            { 'p', NULL,   LE_VOICE_TURN_NONE, 0, 0, 1, 0 },
+            { 'o', NULL,   LE_VOICE_TURN_NONE, 0, 0, 1, 0 },
+            { 'n', NULL,   LE_VOICE_TURN_NONE, 0, 0, 1, 1 },
+            { 'f', NULL,   LE_VOICE_TURN_STT_FAILED, 0, 0, 0, 0 },
+            { 'e', NULL,   LE_VOICE_TURN_STT_FAILED, 0, 0, 0, 0 },
+            { 't', "300",  LE_VOICE_TURN_NONE, 0, 1, 0, 0 },
+            { 'c', "5000", LE_VOICE_TURN_NONE, 1, 0, 0, 0 }
         };
         unsigned case_index;
 
@@ -339,6 +385,8 @@ int main(void)
             CHECK(pipeline != NULL);
             le_voice_pipeline_set_outcome_callback(pipeline, on_outcome,
                                                    &capture);
+            le_voice_pipeline_set_near_miss_callback(pipeline, on_near_miss,
+                                                     &capture);
             for (attempt = 0; attempt < 500; ++attempt) {
                 pthread_mutex_lock(&capture.mutex);
                 transcripts = capture.transcripts;
@@ -386,6 +434,13 @@ int main(void)
                 CHECK(metrics.stt_failures == 1);
             if (cases[case_index].mode == 't')
                 CHECK(metrics.timeouts == 1);
+            if (cases[case_index].expect_near_miss) {
+                CHECK(capture.near_misses == 1);
+                CHECK(capture.near_playback == 1);
+                CHECK(capture.near_detected != 0);
+            } else {
+                CHECK(capture.near_misses == 0);
+            }
             pthread_mutex_unlock(&capture.mutex);
             le_voice_pipeline_stop(pipeline);
             kill(child, SIGTERM);

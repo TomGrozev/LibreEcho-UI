@@ -76,6 +76,8 @@ struct le_voice_pipeline {
     void *outcome_context;
     le_voice_pipeline_turn_begin_fn turn_begin_callback;
     void *turn_begin_context;
+    le_voice_pipeline_near_miss_fn near_miss_callback;
+    void *near_miss_context;
     le_voice_pipeline_stop_fn stop_callback;
     void *stop_context;
     int stop_listen;
@@ -192,6 +194,30 @@ static void emit_turn_begin(struct le_voice_pipeline *pipeline,
     pthread_mutex_unlock(&pipeline->mutex);
     if (callback)
         callback(context, wake);
+}
+
+/*
+ * Report a near miss waked published on its wake stream. It is not a turn and
+ * changes nothing here; the embedder alone decides what it means. Like the
+ * other hooks it runs outside the pipeline mutex.
+ */
+static void emit_near_miss(struct le_voice_pipeline *pipeline,
+                           uint64_t detected_ms, int playback_active)
+{
+    le_voice_pipeline_near_miss_fn callback;
+    void *context;
+    struct le_voice_pipeline_near_miss miss;
+
+    pthread_mutex_lock(&pipeline->mutex);
+    callback = pipeline->near_miss_callback;
+    context = pipeline->near_miss_context;
+    pthread_mutex_unlock(&pipeline->mutex);
+    if (!callback)
+        return;
+    memset(&miss, 0, sizeof(miss));
+    miss.detected_ms = detected_ms;
+    miss.playback_active = playback_active;
+    callback(context, &miss);
 }
 
 static int write_all(int fd, const void *buffer, size_t size)
@@ -876,6 +902,16 @@ static void *capture_worker(void *opaque)
                 close_connection(pipeline, &wake_fd, 1);
                 continue;
             }
+            if (strstr(line, "\"event\":\"wake_near_miss\"")) {
+                int playback_active = 0;
+
+                if (json_get_bool(line, "playback_active",
+                                  &playback_active) <= 0)
+                    playback_active = 0;
+                emit_near_miss(pipeline, monotonic_milliseconds(),
+                               playback_active ? 1 : 0);
+                continue;
+            }
             if (!strstr(line, "\"event\":\"wake_detected\""))
                 continue;
             sample = json_unsigned(
@@ -1298,6 +1334,18 @@ void le_voice_pipeline_set_turn_audio_callback(
     pthread_mutex_lock(&pipeline->mutex);
     pipeline->turn_audio_callback = callback;
     pipeline->turn_audio_context = context;
+    pthread_mutex_unlock(&pipeline->mutex);
+}
+
+void le_voice_pipeline_set_near_miss_callback(
+    struct le_voice_pipeline *pipeline,
+    le_voice_pipeline_near_miss_fn callback, void *context)
+{
+    if (!pipeline)
+        return;
+    pthread_mutex_lock(&pipeline->mutex);
+    pipeline->near_miss_callback = callback;
+    pipeline->near_miss_context = context;
     pthread_mutex_unlock(&pipeline->mutex);
 }
 

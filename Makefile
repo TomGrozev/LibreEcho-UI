@@ -120,6 +120,7 @@ AGENTD_SOURCES = src/adapter/agentd.c src/adapter/stop_intent.c src/adapter/time
 	src/adapter/voice_pipeline.c src/adapter/voice_stream.c src/adapter/voice_ns.c \
 	src/adapter/voice_whisper.c \
 	src/adapter/voice_history.c \
+	src/adapter/voice_counts.c \
 	src/adapter/voice_turn_audio.c src/adapter/voice_clip_store.c \
 	src/adapter/listening_ring.c \
 	src/adapter/voice_listening_led.c \
@@ -1329,6 +1330,12 @@ $(BUILD)/test-agentd-voice-log-only: tests/test_agentd_voice_log_only.c \
 		-Wpedantic -Werror -Isrc tests/test_agentd_voice_log_only.c \
 		src/adapter/adapter_client.c src/log.c -lpthread -o $@
 
+$(BUILD)/test-agentd-voice-counts: tests/test_agentd_voice_counts.c \
+		src/adapter/adapter_client.c src/log.c $(BUILD)/libreecho-agentd
+	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
+		-Wpedantic -Werror -Isrc tests/test_agentd_voice_counts.c \
+		src/adapter/adapter_client.c src/log.c -lpthread -o $@
+
 $(BUILD)/test-agentd-voice-history-race: \
 		tests/test_agentd_voice_history_race.c \
 		src/adapter/adapter_client.c src/adapter/adapter_server.c \
@@ -1747,6 +1754,7 @@ clean:
 		$(BUILD)/test-llm-store \
 		$(BUILD)/test-agentd \
 		$(BUILD)/test-agentd-voice-history-race \
+		$(BUILD)/test-agentd-voice-counts \
 		$(BUILD)/test-live-ring $(BUILD)/test-live-session \
 		$(BUILD)/test-live-tools $(BUILD)/test-live-ha $(BUILD)/test-live-audio-out \
 		$(BUILD)/test-ws-client $(BUILD)/test-live-dns $(BUILD)/test-lived \

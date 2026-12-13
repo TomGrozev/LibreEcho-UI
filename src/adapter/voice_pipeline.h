@@ -115,6 +115,17 @@ struct le_voice_turn_audio;
 typedef void (*le_voice_pipeline_turn_audio_fn)(
     void *context, const struct le_voice_turn_audio *audio, uint64_t wake_ms);
 
+/* A wake attempt waked published on its wake stream that reached the near-miss
+ * floor with speech present but stayed under the accept cutoff. It is not a
+ * turn and never starts one; the voice log counts a retry from it. */
+struct le_voice_pipeline_near_miss {
+    uint64_t detected_ms;
+    int playback_active;
+};
+
+typedef void (*le_voice_pipeline_near_miss_fn)(
+    void *context, const struct le_voice_pipeline_near_miss *miss);
+
 struct le_voice_pipeline *le_voice_pipeline_start(
     const char *wake_socket, const char *stt_socket,
     le_voice_pipeline_transcript_fn transcript, void *context);
@@ -165,6 +176,12 @@ void le_voice_pipeline_set_keep_audio(
 void le_voice_pipeline_set_turn_audio_callback(
     struct le_voice_pipeline *pipeline,
     le_voice_pipeline_turn_audio_fn callback, void *context);
+
+/* Register the near-miss sink. Safe before any wake; NULL disables reporting.
+ * The hook runs on the capture worker outside the pipeline mutex. */
+void le_voice_pipeline_set_near_miss_callback(
+    struct le_voice_pipeline *pipeline,
+    le_voice_pipeline_near_miss_fn callback, void *context);
 
 /* Enable or disable per-turn whisper classification. Off by default; the
  * classification runs on the capture worker over the request audio. */

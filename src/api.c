@@ -3449,7 +3449,7 @@ static void timers_json(struct api_context*c,struct api_response*r){
  */
 static int opt_int_field(const struct api_request*q,const char*key,int*out,int lo,int hi){int f,v=-1;if(json_duplicate_key(q->body,q->body_len,key))return -1;f=json_get_int(q->body,key,&v);if(f<0)return -1;if(f==0){*out=-1;return 0;}if(v<lo||v>hi)return -1;*out=v;return 0;}
 static int opt_bool_field(const struct api_request*q,const char*key,int*out){int f,v=0;if(json_duplicate_key(q->body,q->body_len,key))return -1;f=json_get_bool(q->body,key,&v);if(f<0)return -1;if(f==0){*out=-1;return 0;}*out=v?1:0;return 0;}
-static int history_id_valid(const char*s){size_t i,n;if(!s||!s[0])return 0;n=strlen(s);if(n>20||s[0]=='0')return 0;for(i=0;i<n;i++)if(s[i]<'0'||s[i]>'9')return 0;return 1;}
+static int history_id_span_valid(const char*s,size_t n){size_t i;if(!n||n>20||s[0]=='0')return 0;for(i=0;i<n;i++)if(s[i]<'0'||s[i]>'9')return 0;return 1;}static int history_id_valid(const char*s){return s&&history_id_span_valid(s,strlen(s));}
 /* Sendspin player (Music Assistant multiroom). Status never carries pairing
    material; the token comes only from POST /api/v1/sendspin/pairing, which the
    security gate already limits to an authenticated, CSRF-checked request. */
@@ -3675,6 +3675,16 @@ void api_handle(struct api_context*c,const struct api_request*q,struct api_respo
  if(!strcmp(p,"/api/v1/config/export")&&!strcmp(q->method,"GET")){char config[4096];rc=configuration_json(c,config,sizeof(config));if(rc)err(r,501,rc,"Configuration export is unavailable for this backend");else ok(r,config);return;}if(!strcmp(p,"/api/v1/config/import")&&!strcmp(q->method,"POST")){rc=import_configuration(c,q->body,q->body_len);if(rc)err(r,rc==LE_INVALID?400:501,rc,rc==LE_INVALID?"Configuration file is invalid or incomplete":"Configuration restore is unavailable for this backend");else{api_log(c,"warning","Configuration restored from uploaded JSON");ok(r,"{\"restored\":true,\"schema_version\":1}");}return;}
  if(!strcmp(p,"/api/v1/live")){if(!strcmp(q->method,"GET")){live_result(r,"status",NULL);return;}if(!strcmp(q->method,"PUT")){int enabled;if(json_duplicate_key(q->body,q->body_len,"enabled")||json_get_top_level_bool(q->body,q->body_len,"enabled",&enabled)!=1){err(r,400,LE_INVALID,"enabled must be a single top-level boolean");return;}live_result(r,"set_enabled",enabled?"{\"enabled\":true}":"{\"enabled\":false}");return;}method_not_allowed(r);return;}if(!strcmp(p,"/api/v1/assistant")){if(!strcmp(q->method,"GET")){agent_result(r,"status",NULL);return;}if(!strcmp(q->method,"PUT")){agent_result(r,"configure",q->body);return;}method_not_allowed(r);return;}
  if(!strcmp(p,"/api/v1/assistant/history/clear")){if(!strcmp(q->method,"POST")){agent_result(r,"history_clear",NULL);return;}method_not_allowed(r);return;}
+ {const char*const history_base="/api/v1/assistant/history/";size_t history_base_length=strlen(history_base);
+  if(!strncmp(p,history_base,history_base_length)){
+   const char*mark=p+history_base_length;size_t id_length=strcspn(mark,"/");
+   if(!strcmp(mark+id_length,"/false-wake")){
+    if(strcmp(q->method,"POST")){method_not_allowed(r);return;}
+    if(!history_id_span_valid(mark,id_length)){err(r,404,LE_INVALID,"Voice history entry was not found");return;}
+    {char args[48],data[LE_ADAPTER_MSG_MAX];int mark_rc;snprintf(args,sizeof(args),"{\"id\":%.*s}",(int)id_length,mark);mark_rc=agent_command("voice_turn_false_wake",args,data,sizeof(data));if(mark_rc==LE_INVALID){err(r,404,LE_INVALID,data[0]?data:"Voice history entry was not found");return;}if(mark_rc){err(r,mark_rc==LE_NOT_SUPPORTED?503:502,mark_rc,mark_rc==LE_NOT_SUPPORTED?"Voice assistant service is unavailable":"Voice assistant service request failed");return;}ok(r,data);}
+    return;
+   }
+  }}
  if(!strncmp(p,"/api/v1/assistant/history/",strlen("/api/v1/assistant/history/"))){
   const char*id=p+strlen("/api/v1/assistant/history/");
   if(strcmp(q->method,"GET")){method_not_allowed(r);return;}
@@ -3690,6 +3700,14 @@ void api_handle(struct api_context*c,const struct api_request*q,struct api_respo
    agent_result(r,"voice_history",history_args);return;}
   if(!strcmp(q->method,"DELETE")){agent_result(r,"voice_history_clear",NULL);return;}
   method_not_allowed(r);return;}}
+ if(!strcmp(p,"/api/v1/assistant/voice-log/counts/csv")){
+  if(!strcmp(q->method,"GET")){agent_result(r,"voice_counts_csv",NULL);return;}
+  method_not_allowed(r);return;
+ }
+ if(!strcmp(p,"/api/v1/assistant/voice-log/counts")){
+  if(!strcmp(q->method,"GET")){agent_result(r,"voice_counts",NULL);return;}
+  method_not_allowed(r);return;
+ }
  if(!strcmp(p,"/api/v1/assistant/voice-log")){
   if(!strcmp(q->method,"GET")){agent_result(r,"voice_log_settings",NULL);return;}
   if(!strcmp(q->method,"PUT")){

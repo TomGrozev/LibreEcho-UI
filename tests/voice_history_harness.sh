@@ -28,11 +28,20 @@ $cc $cflags tests/test_voice_pipeline_outcomes.c \
     src/adapter/voice_pipeline.c src/adapter/voice_stream.c src/adapter/voice_ns.c \
     src/adapter/voice_whisper.c \
     src/adapter/adapter_client.c \
-    src/adapter/adapter_server.c src/json.c src/log.c -lpthread -lm \
+    src/adapter/adapter_server.c src/adapter/voice_turn_audio.c \
+    src/adapter/voice_clip_store.c src/json.c src/log.c -lpthread -lm \
     -o "$out/test-voice-pipeline-outcomes"
+
+echo "== building test-voice-counts =="
+# shellcheck disable=SC2086
+$cc $cflags tests/test_voice_counts.c src/adapter/voice_counts.c \
+    -o "$out/test-voice-counts"
 
 echo "== running test-voice-history =="
 "$out/test-voice-history"
+
+echo "== running test-voice-counts =="
+TZ=UTC "$out/test-voice-counts"
 
 echo "== running test-voice-pipeline-outcomes =="
 "$out/test-voice-pipeline-outcomes"

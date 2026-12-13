@@ -20,6 +20,7 @@ This stand-in answers every command the web daemon can send for those routes so
 Wire format mirrors src/adapter/adapter_client.c: one JSON request line in, one
 JSON reply line out.
 """
+import datetime
 import json
 import os
 import socket
@@ -55,6 +56,7 @@ VOICE_TURN = {
     "request_id": "req-4242",
     "timestamp": "2026-10-01T10:00:00+00:00",
     "status": "completed",
+    "false_wake": False,
     "transcript": LOCAL_TRANSCRIPT,
     "response": LOCAL_RESPONSE,
     "transcript_truncated": False,
@@ -92,6 +94,7 @@ VOICE_TURN_OLDER = {
     "request_id": "01J8W3K4Q7",
     "timestamp": "2026-09-30T18:00:00+00:00",
     "status": "completed",
+    "false_wake": False,
     "transcript": HA_TRANSCRIPT,
     "response": HA_RESPONSE,
     "transcript_truncated": False,
@@ -235,6 +238,71 @@ def filter_turns(path, status, wakes):
     return turns
 
 
+def find_turn(server, record_id):
+    """The stored turn for a numeric id, or None when the ring was cleared or
+    no such turn is stored. A marked turn carries false_wake true."""
+    if isinstance(record_id, bool) or not isinstance(record_id, int):
+        return None
+    if server.voice_cleared:
+        return None
+    for turn in VOICE_TURNS:
+        if turn["id"] == record_id:
+            entry = dict(turn)
+            if record_id in server.false_wake_ids:
+                entry["false_wake"] = True
+            return entry
+    return None
+
+
+def counts_data(server):
+    """The session counters the device serves since boot."""
+    return {
+        "session": {
+            "wakes": 12,
+            "turns": 11,
+            "barge_ins": 2,
+            "false_wakes_idle": 1 + len(server.false_wake_ids),
+            "false_wakes_playback": 1,
+            "retries": 3,
+            "re_wakes": 2,
+            "latency": {
+                "local": {
+                    "wake_to_transcript": {"p50": 420, "p90": 900},
+                    "wake_to_reply_audio": {"p50": 1200, "p90": 2400},
+                },
+                "home_assistant": {
+                    "wake_to_transcript": {"p50": None, "p90": None},
+                    "wake_to_reply_audio": {"p50": None, "p90": None},
+                },
+            },
+        }
+    }
+
+
+COUNTS_CSV_HEADER = (
+    "date,wakes,turns,barge_ins,false_wakes_idle,false_wakes_playback,"
+    "retries,re_wakes,wake_to_transcript_p50_local,"
+    "wake_to_transcript_p90_local,wake_to_reply_audio_p50_local,"
+    "wake_to_reply_audio_p90_local,wake_to_transcript_p50_home_assistant,"
+    "wake_to_transcript_p90_home_assistant,"
+    "wake_to_reply_audio_p50_home_assistant,"
+    "wake_to_reply_audio_p90_home_assistant")
+
+
+def counts_csv():
+    """The device's thirty daily totals as text: header, then 30 rows oldest
+    first, today last."""
+    today = datetime.date.today()
+    rows = []
+    for days_back in range(29, -1, -1):
+        date = (today - datetime.timedelta(days=days_back)).isoformat()
+        if days_back == 0:
+            rows.append(date + ",12,11,2,2,1,3,2,420,900,1200,2400,0,0,0,0")
+        else:
+            rows.append(date + ",0,0,0,0,0,0,0,0,0,0,0,0,0,0,0")
+    return COUNTS_CSV_HEADER + "\n" + "\n".join(rows) + "\n"
+
+
 LATENCY_TURN = {
     "at_ms": 1724457600123,
     "stt_audio_ms": 1200,
@@ -274,12 +342,8 @@ class Handler(socketserver.StreamRequestHandler):
                 }
             elif command == "voice_history_entry":
                 args = request_args(request)
-                turn = None
-                for candidate in VOICE_TURNS:
-                    if candidate["id"] == args.get("id"):
-                        turn = candidate
-                        break
-                if self.server.voice_cleared or turn is None:
+                turn = find_turn(self.server, args.get("id"))
+                if turn is None:
                     self.reject(request.get("id", 0),
                                 "voice history entry was not found")
                     return
@@ -295,6 +359,19 @@ class Handler(socketserver.StreamRequestHandler):
                 if "keep_audio" in args:
                     self.server.keep_audio = bool(args["keep_audio"])
                 data = settings_data(self.server.keep_audio)
+            elif command == "voice_counts":
+                data = counts_data(self.server)
+            elif command == "voice_counts_csv":
+                data = {"csv": counts_csv()}
+            elif command == "voice_turn_false_wake":
+                args = request_args(request)
+                turn = find_turn(self.server, args.get("id"))
+                if turn is None:
+                    self.reject(request.get("id", 0),
+                                "voice history entry was not found")
+                    return
+                self.server.false_wake_ids.add(turn["id"])
+                data = {"id": turn["id"], "false_wake": True}
             elif command == "history":
                 data = {"history_generation": self.server.generation,
                         "turns": [] if self.server.latency_cleared else [LATENCY_TURN]}
@@ -336,6 +413,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     keep_audio = False
     generation = 1
     voice_generation = 3
+    false_wake_ids = set()
 
 
 server = Server(SOCKET, Handler)

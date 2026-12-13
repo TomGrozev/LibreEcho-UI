@@ -337,6 +337,7 @@ int le_voice_history_add(struct le_voice_history *history,
     le_voice_history_copy_text(slot->response, sizeof(slot->response),
                                record->response, &slot->response_truncated);
     slot->response_truncated |= record->response_truncated ? 1 : 0;
+    slot->false_wake = record->false_wake ? 1 : 0;
     slot->status = record->status;
     if (record->reason[0])
         snprintf(slot->reason, sizeof(slot->reason), "%s", record->reason);
@@ -452,6 +453,28 @@ int le_voice_history_set_status(struct le_voice_history *history,
             if (fixed)
                 snprintf(record->reason, sizeof(record->reason), "%s", fixed);
         }
+        return 1;
+    }
+    return 0;
+}
+
+int le_voice_history_set_false_wake(struct le_voice_history *history,
+                                    unsigned long long generation, uint64_t id)
+{
+    unsigned i;
+
+    if (!history || generation != history->generation)
+        return 0;
+    for (i = 0; i < history->count; ++i) {
+        struct le_voice_turn_record *record =
+            &history->records[(history->next + LE_VOICE_HISTORY_CAPACITY - 1U -
+                               i) % LE_VOICE_HISTORY_CAPACITY];
+
+        if (record->id != id)
+            continue;
+        if (record->false_wake)
+            return 0;
+        record->false_wake = 1;
         return 1;
     }
     return 0;
@@ -676,6 +699,7 @@ static int append_turn_object(char *out, size_t size,
             "{\"id\":%llu,\"conversation_id\":%llu,\"turn_index\":%u,"
             "\"kind\":\"%s\",\"path\":\"%s\",\"request_id\":\"%s\","
             "\"timestamp\":\"%s\",\"status\":\"%s\","
+            "\"false_wake\":%s,"
             "\"transcript\":\"%s\",\"response\":\"%s\","
             "\"transcript_truncated\":%s,\"response_truncated\":%s,"
             "\"transcript_length\":%u,\"response_length\":%u,"
@@ -692,6 +716,7 @@ static int append_turn_object(char *out, size_t size,
             (unsigned long long)record->conversation_id, record->turn_index,
             turn_kind_name(record->kind), turn_path_name(record->path),
             request_id, stamp, le_voice_turn_status_name(record->status),
+            record->false_wake ? "true" : "false",
             transcript, response,
             transcript_truncated ? "true" : "false",
             response_truncated ? "true" : "false",
@@ -711,6 +736,7 @@ static int append_turn_object(char *out, size_t size,
             "{\"id\":%llu,\"conversation_id\":%llu,\"turn_index\":%u,"
             "\"kind\":\"%s\",\"path\":\"%s\",\"request_id\":\"%s\","
             "\"timestamp\":\"%s\",\"status\":\"%s\","
+            "\"false_wake\":%s,"
             "\"transcript_preview\":\"%s\",\"response_preview\":\"%s\","
             "\"transcript_truncated\":%s,\"response_truncated\":%s,"
             "\"transcript_length\":%u,\"response_length\":%u,"
@@ -719,6 +745,7 @@ static int append_turn_object(char *out, size_t size,
             (unsigned long long)record->conversation_id, record->turn_index,
             turn_kind_name(record->kind), turn_path_name(record->path),
             request_id, stamp, le_voice_turn_status_name(record->status),
+            record->false_wake ? "true" : "false",
             transcript, response,
             transcript_truncated ? "true" : "false",
             response_truncated ? "true" : "false",

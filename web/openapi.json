@@ -451,6 +451,123 @@
     }
    }
   },
+  "/assistant/voice-log/counts": {
+   "get": {
+    "tags": ["Assistant"],
+    "summary": "Read the device voice-log counts (voice_counts)",
+    "description": "Returns the counters since boot in a session object: wakes, turns, barge_ins, false_wakes_idle, false_wakes_playback, retries, re_wakes and latency, which holds p50/p90 milliseconds for wake_to_transcript and wake_to_reply_audio on each of the local and home_assistant paths (both null until that path has a sample). A retry is an accepted wake within 5 s of a near miss; a re-wake is an accepted wake within 3 s of the end of the previous reply. A turn whose transcript came back empty is a felt false wake, split by whether a reply was playing when the wake fired. These session counters start at zero when agentd starts. The thirty daily totals are device state, written as numbers beside the configuration and kept across a restart; Clear history does not touch them. They are served as the CSV below.",
+    "responses": {
+     "200": {
+      "description": "Session counters since boot",
+      "content": {"application/json": {"schema": {
+       "type": "object",
+       "required": ["ok", "data", "error"],
+       "properties": {
+        "ok": {"type": "boolean"},
+        "data": {
+         "type": "object",
+         "required": ["session"],
+         "properties": {
+          "session": {
+           "type": "object",
+           "required": ["wakes", "turns", "barge_ins", "false_wakes_idle", "false_wakes_playback", "retries", "re_wakes", "latency"],
+           "properties": {
+            "wakes": {"type": "integer", "description": "Accepted wakes since boot."},
+            "turns": {"type": "integer", "description": "Stored turns since boot."},
+            "barge_ins": {"type": "integer", "description": "Turns that interrupted playback."},
+            "false_wakes_idle": {"type": "integer", "description": "Empty-transcript turns while nothing played, plus one-tap marks."},
+            "false_wakes_playback": {"type": "integer", "description": "Empty-transcript turns while a reply played."},
+            "retries": {"type": "integer", "description": "Accepted wakes within 5 s of a near miss."},
+            "re_wakes": {"type": "integer", "description": "Accepted wakes within 3 s of the end of a reply."},
+            "latency": {
+             "type": "object",
+             "required": ["local", "home_assistant"],
+             "properties": {
+              "local": {"$ref": "#/components/schemas/VoiceCountsLatency"},
+              "home_assistant": {"$ref": "#/components/schemas/VoiceCountsLatency"}
+             }
+            }
+           }
+          }
+         }
+        },
+        "error": {"$ref": "#/components/schemas/NullableApiError"}
+       }
+      }}}
+     },
+     "405": {"$ref": "#/components/responses/Error"},
+     "502": {"$ref": "#/components/responses/Error"},
+     "503": {"$ref": "#/components/responses/Error"}
+    }
+   }
+  },
+  "/assistant/voice-log/counts/csv": {
+   "get": {
+    "tags": ["Assistant"],
+    "summary": "Read the thirty daily totals as CSV (voice_counts_csv)",
+    "description": "Returns { csv } where csv is a text document: a header line naming date, wakes, turns, barge_ins, false_wakes_idle, false_wakes_playback, retries, re_wakes and the p50/p90 wake_to_transcript and wake_to_reply_audio for both paths, then exactly thirty rows, oldest day first, ending with today. Days without a turn are 0. The totals are persisted beside the configuration on the device and survive a restart and a history Clear. They are numbers only: no transcript, text or audio is stored.",
+    "responses": {
+     "200": {
+      "description": "The thirty daily totals as CSV text",
+      "content": {"application/json": {"schema": {
+       "type": "object",
+       "required": ["ok", "data", "error"],
+       "properties": {
+        "ok": {"type": "boolean"},
+        "data": {
+         "type": "object",
+         "required": ["csv"],
+         "properties": {
+          "csv": {"type": "string", "description": "Header line plus exactly 30 CR-free rows, oldest first."}
+         }
+        },
+        "error": {"$ref": "#/components/schemas/NullableApiError"}
+       }
+      }}}
+     },
+     "405": {"$ref": "#/components/responses/Error"},
+     "502": {"$ref": "#/components/responses/Error"},
+     "503": {"$ref": "#/components/responses/Error"}
+    }
+   }
+  },
+  "/assistant/history/{id}/false-wake": {
+   "post": {
+    "tags": ["Assistant"],
+    "summary": "Mark one stored turn as a felt false wake (voice_turn_false_wake)",
+    "description": "Marks the turn with this id as a felt false wake, the one-tap correction for a reply the person did not want. Requires the CSRF token. Returns the turn's id and false_wake: true. A repeat POST returns the same body and does not count the turn again; a turn whose stored transcript is empty is already counted, so marking it changes nothing either. A non-numeric id or an unknown id is 404.",
+    "parameters": [
+     {"$ref": "#/components/parameters/Csrf"},
+     {"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}
+    ],
+    "responses": {
+     "200": {
+      "description": "The marked turn",
+      "content": {"application/json": {"schema": {
+       "type": "object",
+       "required": ["ok", "data", "error"],
+       "properties": {
+        "ok": {"type": "boolean"},
+        "data": {
+         "type": "object",
+         "required": ["id", "false_wake"],
+         "properties": {
+          "id": {"type": "integer", "minimum": 1},
+          "false_wake": {"type": "boolean", "const": true}
+         }
+        },
+        "error": {"$ref": "#/components/schemas/NullableApiError"}
+       }
+      }}}
+     },
+     "403": {"$ref": "#/components/responses/Error"},
+     "404": {"$ref": "#/components/responses/Error"},
+     "405": {"$ref": "#/components/responses/Error"},
+     "502": {"$ref": "#/components/responses/Error"},
+     "503": {"$ref": "#/components/responses/Error"}
+    }
+   }
+  },
   "/assistant/auth/poll": {
    "post": {
     "tags": [
@@ -6747,6 +6864,24 @@
    }
   },
   "schemas": {
+   "VoiceCountsPercentiles": {
+    "type": "object",
+    "description": "Nearest-rank p50 and p90 of a latency series, in milliseconds. Both are null until that path and kind has a sample.",
+    "required": ["p50", "p90"],
+    "properties": {
+     "p50": {"type": "integer", "nullable": true},
+     "p90": {"type": "integer", "nullable": true}
+    }
+   },
+   "VoiceCountsLatency": {
+    "type": "object",
+    "description": "The two measured legs of a turn: wake to transcript and wake to first reply audio.",
+    "required": ["wake_to_transcript", "wake_to_reply_audio"],
+    "properties": {
+     "wake_to_transcript": {"$ref": "#/components/schemas/VoiceCountsPercentiles"},
+     "wake_to_reply_audio": {"$ref": "#/components/schemas/VoiceCountsPercentiles"}
+    }
+   },
    "VoiceTurnSummary": {
     "type": "object",
     "description": "One page record of the voice log, the summary form: the two text keys are bounded previews and the detail-only keys (steps, wake, home_assistant) are absent.",
@@ -6759,6 +6894,7 @@
      "request_id",
      "timestamp",
      "status",
+     "false_wake",
      "transcript_preview",
      "response_preview",
      "transcript_truncated",
@@ -6819,6 +6955,10 @@
        "self_wake"
       ]
      },
+     "false_wake": {
+      "type": "boolean",
+      "description": "True when the turn is a felt false wake: its transcript came back empty, or the turn was marked one-tap. A turn is counted once."
+     },
      "transcript_preview": {
       "type": "string",
       "maxLength": 120,
@@ -6866,6 +7006,7 @@
      "request_id",
      "timestamp",
      "status",
+     "false_wake",
      "transcript",
      "response",
      "transcript_truncated",
@@ -6929,6 +7070,10 @@
        "rejected",
        "self_wake"
       ]
+     },
+     "false_wake": {
+      "type": "boolean",
+      "description": "True when the turn is a felt false wake: its transcript came back empty, or the turn was marked one-tap. A turn is counted once."
      },
      "transcript": {
       "type": "string",

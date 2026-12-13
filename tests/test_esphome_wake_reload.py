@@ -22,9 +22,12 @@ SOURCES = [
     "src/adapter/smoke_alarm_detector.c",
     "src/log.c", "src/json.c",
     "src/adapter/wake_arbiter.c", "src/peer_auth.c",
+    # waked.c's near-miss callback reads the clip settings, so its store is
+    # part of the daemon's real link too.
+    "src/adapter/voice_clip_store.c",
 ]
 CASES = ["validation", "reload", "failure", "recovery", "queued", "capture",
-         "timeout", "retirement"]
+         "timeout", "retirement", "nearmiss"]
 
 
 def main():

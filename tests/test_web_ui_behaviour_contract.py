@@ -81,6 +81,49 @@ for step in ("wake_ms", "capture_start_ms", "speech_start_ms", "end_of_speech_ms
              "assistant_start_ms", "assistant_end_ms", "first_reply_audio_ms", "end_of_playback_ms"):
     assert f"['{step}'," in voice_log, f"timeline is missing {step}"
 
+# The since-boot strip is one read of the session block, tallies and latencies
+# named from one list each so a counter cannot appear in only half the strip.
+assert "api('/assistant/voice-log/counts')" in source
+assert "voiceLogCountsHtml(counts)" in source
+assert '<h4 class="voice-log-strip-title">Since boot</h4>' in source
+assert 'id="voice-log-strip-body"' in source
+for key in ("wakes", "turns", "barge_ins", "false_wakes_idle", "false_wakes_playback",
+            "retries", "re_wakes"):
+    assert f"['{key}'," in voice_log, f"the strip is missing the {key} tile"
+for latency in ("wake_to_transcript", "wake_to_reply_audio"):
+    assert f"['{latency}'," in voice_log, f"the strip is missing {latency}"
+# A percentile the device has no samples for is reported as missing, never 0 ms.
+assert 'class="voice-log-not-reported">Not reported</span>' in voice_log
+assert "voiceLogMs(value)" in voice_log
+
+# The strip is re-read with the list, so one timer drives both, and a failed
+# read leaves the numbers already on screen instead of blanking them.
+assert "await Promise.all([voiceLogFetch(),voiceLogCountsRefresh(generation,seq)])" in source
+assert "if(counts===null||voiceLogStale(seq,generation))return" in source
+
+# The daily totals are downloaded from the route's own CSV string, so the file
+# is byte-for-byte what the device sent, and the object URL is released.
+assert "api('/assistant/voice-log/counts/csv')" in source
+assert "new Blob([csv],{type:'text/csv'})" in source
+assert "a.download='voice-log-counts-'+voiceLogToday()+'.csv'" in source
+assert "setTimeout(()=>URL.revokeObjectURL(url),1000)" in source
+assert 'id="voice-log-csv"' in source
+
+# The false-wake mark is a sibling of the row's open button, never nested in it:
+# a button inside a button is invalid and would open the row as well as mark it.
+open_button = row[row.index('class="voice-log-open'):row.index("</button>")]
+assert "voice-log-mark" not in open_button, "the mark must not sit inside the open button"
+assert 'class="voice-log-mark${falseWake' in row
+assert "turn.false_wake===true" in row
+assert "aria-pressed=" in row
+# A counted turn is disabled, so one tap cannot count twice; the device keeps it.
+mark_html = row[row.index('aria-pressed="${falseWake'):]
+assert "${falseWake?' disabled':''}" in mark_html
+assert "+'/false-wake',{method:'POST'}" in source
+# Marking re-reads the list, which is why the summary has to change the list's
+# redraw signature as well.
+assert "turn.false_wake].join('\\u0001')" in source
+
 # Privacy owns the Keep audio switch, reads its state through the same route
 # and links to the Voice log.
 privacy = pathlib.Path("web/js/privacy-ui.js").read_text(encoding="utf-8")

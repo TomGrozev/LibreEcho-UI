@@ -154,7 +154,8 @@ function makeCtxEl(id) {
         setAttribute(name, value) { this[name] = String(value); },
         getAttribute(name) { return this[name] === undefined ? null : this[name]; },
         querySelector: () => null, querySelectorAll: () => [],
-        addEventListener() {}, appendChild() {}, remove() {}, focus() {}
+        addEventListener() {}, appendChild() {}, remove() {}, focus() {},
+        click() { this.clicks = (this.clicks || 0) + 1; }
     };
 }
 function parseQuery(query) {
@@ -171,12 +172,38 @@ function voiceLogStamp(id) {
 }
 /* Page records are summaries: no steps, wake or home_assistant. */
 const VOICE_LOG_LONG_PREVIEW = 'turn on the lamp in the living room and then set it to a warm white at about forty percent please, thanks a lot';
+const VOICE_LOG_CSV = 'date,wakes,turns,barge_ins,false_wakes_idle,false_wakes_playback,retries,re_wakes,' +
+    'wake_to_transcript_p50_local,wake_to_transcript_p90_local,wake_to_reply_audio_p50_local,wake_to_reply_audio_p90_local,' +
+    'wake_to_transcript_p50_home_assistant,wake_to_transcript_p90_home_assistant,wake_to_reply_audio_p50_home_assistant,wake_to_reply_audio_p90_home_assistant\n' +
+    '2026-09-30,12,11,3,2,1,4,5,640,1240,2050,4200,,,2480,3900';
+/* The strip's session block: seven tallies and the two latencies per path. The
+   Home Assistant wake-to-transcript pair is unreported, which must read as Not
+   reported rather than as a measured 0 ms. */
+function voiceLogCountsFixture(extra) {
+    return {
+        session: Object.assign({
+            wakes: 12, turns: 11, barge_ins: 3, false_wakes_idle: 2, false_wakes_playback: 1,
+            retries: 4, re_wakes: 5,
+            latency: {
+                local: {
+                    wake_to_transcript: { p50: 640, p90: 1240 },
+                    wake_to_reply_audio: { p50: 2050, p90: 4200 }
+                },
+                home_assistant: {
+                    wake_to_transcript: { p50: null, p90: null },
+                    wake_to_reply_audio: { p50: 2480, p90: 3900 }
+                }
+            }
+        }, extra)
+    };
+}
 function voiceLogTurns() {
     const summary = (id, path, status, preview, kind = 'wake') => ({
         id, conversation_id: id, turn_index: 0, kind, path, request_id: 'req-' + id,
         timestamp: voiceLogStamp(id), status, transcript_preview: preview, response_preview: '',
         transcript_truncated: false, response_truncated: false,
-        transcript_length: preview.length, response_length: 0, error: null, history_generation: 1
+        transcript_length: preview.length, response_length: 0, error: null, history_generation: 1,
+        false_wake: false
     });
     return [
         summary(12, 'local', 'completed', VOICE_LOG_LONG_PREVIEW),
@@ -280,6 +307,8 @@ function voiceLogHarness() {
         const link = makeCtxEl('link-' + id);
         const audioBox = makeCtxEl('audio-' + id);
         const detail = makeCtxEl('detail-' + id);
+        const mark = makeCtxEl('mark-' + id);
+        mark.dataset = { id };
         detail.hidden = !open;
         detail.sections = new Map();
         detail.querySelector = selector =>
@@ -288,15 +317,18 @@ function voiceLogHarness() {
             : selector === '.voice-detail-audio' ? audioBox : null;
         detail.querySelectorAll = selector => selector === 'details[data-open-key]' ? fakeDetails(detail) : [];
         return {
-            dataset: { id }, body: detail, button, player, link,
+            dataset: { id }, body: detail, button, player, link, mark,
             section: key => fakeDetails(detail).find(el => el.getAttribute('data-open-key') === key),
             querySelector: selector => selector === '.voice-log-open' ? button
+                : selector === '.voice-log-mark' ? mark
                 : selector === '.voice-detail-body' ? detail : null
         };
     }
     function rebuildRows(html) {
         listHtml = html;
-        listEl.rows = html.split('class="voice-turn voice-log-row"').slice(1).map(block => {
+        /* A row carries state classes (open) after its base class, so match the
+           row start rather than the exact attribute value. */
+        listEl.rows = html.split(/<div class="voice-turn voice-log-row(?=[\s">])/).slice(1).map(block => {
             const id = /data-id="(\d+)"/.exec(block)[1];
             return makeRow(id, /aria-expanded="true"/.test(block));
         });
@@ -318,14 +350,20 @@ function voiceLogHarness() {
         return makeCtxEl(selector);
     };
     documentEl.querySelectorAll = () => [];
-    documentEl.createElement = tag => makeCtxEl(tag);
+    documentEl.createElement = tag => {
+        const el = makeCtxEl(tag);
+        if (tag === 'a') downloads.push(el);
+        return el;
+    };
     documentEl.body = bodyEl;
     documentEl.activeElement = null;
     documentEl.title = '';
 
     const device = {
         calls: [], detailCalls: {}, keep: false, audioCount: 2,
-        turns: voiceLogTurns(), details: voiceLogDetails()
+        turns: voiceLogTurns(), details: voiceLogDetails(),
+        counts: voiceLogCountsFixture(), countsGets: 0, markPosts: 0,
+        countsFails: false, csvFails: false, csv: VOICE_LOG_CSV
     };
     device.api = async (path, options) => {
         const method = (options && options.method) || 'GET';
@@ -343,6 +381,22 @@ function voiceLogHarness() {
             device.detailCalls[detail[1]] = (device.detailCalls[detail[1]] || 0) + 1;
             return device.details[detail[1]];
         }
+        const mark = /^\/assistant\/history\/(\d+)\/false-wake$/.exec(path);
+        if (mark && method === 'POST') {
+            device.markPosts += 1;
+            const turn = device.turns.find(entry => String(entry.id) === mark[1]);
+            if (turn) turn.false_wake = true;
+            return { id: Number(mark[1]), false_wake: true };
+        }
+        if (path === '/assistant/voice-log/counts') {
+            device.countsGets += 1;
+            if (device.countsFails) throw new Error('The device could not read its counters');
+            return device.counts;
+        }
+        if (path === '/assistant/voice-log/counts/csv') {
+            if (device.csvFails) throw new Error('The device could not build the CSV');
+            return { csv: device.csv };
+        }
         if (path === '/assistant/voice-log') {
             if (method === 'PUT') device.keep = !!JSON.parse(options.body).keep_audio;
             return voiceLogSettingsFixture(device);
@@ -357,6 +411,9 @@ function voiceLogHarness() {
 
     const queued = [];
     const audioFetches = [];
+    const blobs = [];
+    const downloads = [];
+    const revoked = [];
     const context = vm.createContext({
         console,
         document: documentEl,
@@ -369,7 +426,16 @@ function voiceLogHarness() {
             audioFetches.push(String(url));
             return { ok: true, status: 200, blob: async () => ({ size: 1 }) };
         },
-        URL: { createObjectURL: () => 'blob:voice-audio', revokeObjectURL() {} },
+        URL: {
+            createObjectURL: blob => { blobs.push(blob); return 'blob:voice-audio'; },
+            revokeObjectURL: url => { revoked.push(String(url)); }
+        },
+        Blob: class Blob {
+            constructor(parts, options) {
+                this.parts = parts;
+                this.type = (options && options.type) || '';
+            }
+        },
         setTimeout: (fn, delay) => { queued.push({ fn, delay, dead: false }); return queued.length; },
         clearTimeout: id => { const timer = queued[id - 1]; if (timer) timer.dead = true; },
         performance: { now: () => 0 },
@@ -382,6 +448,7 @@ function voiceLogHarness() {
     const historyGets = () => device.calls.filter(call => call.startsWith('GET /assistant/history?'));
     return {
         context, device, elements, contentEl, listEl, settingsEl, audioFetches, historyGets,
+        blobs, downloads, revoked,
         element: id => documentEl.querySelector('#' + id),
         rows: () => listEl.rows,
         row: id => listEl.rows.find(row => row.dataset.id === id),
@@ -428,6 +495,46 @@ async function voiceLogScenario() {
         !html.includes('Keep audio') && !html.includes('Audio is kept in RAM only'), html);
     check('the log page keeps its Clear button', html.includes('id="voice-log-clear"'), html);
 
+    /* The strip is the device's since-boot session: seven counters and the two
+       latencies per path, formatted like a timeline time. */
+    const strip = html.slice(html.indexOf('id="voice-log-strip"'), html.indexOf('id="voice-log-list"'));
+    check('the strip is above the filters', html.indexOf('voice-log-strip') < html.indexOf('voice-log-filters'), html);
+    check('the strip is labelled as since boot', strip.includes('Since boot'), strip);
+    const tiles = [['Wakes', 12], ['Turns', 11], ['Barge-ins', 3], ['False wakes, idle', 2],
+        ['False wakes, playback', 1], ['Retries', 4], ['Re-wakes', 5]];
+    check('the strip shows every counter', tiles.every(([label, value]) => strip.includes(
+        `<span class="voice-log-tile-value">${value}</span><span class="voice-log-tile-label">${label}</span>`)), strip);
+    check('a reported latency reads through the ms/s formatter',
+        strip.includes('<span class="voice-log-pair-label">p50</span><span class="voice-time" title="640 ms">640 ms</span>') &&
+        strip.includes('<span class="voice-log-pair-label">p90</span><span class="voice-time" title="1240 ms">1.24 s</span>') &&
+        strip.includes('<span class="voice-log-pair-label">p50</span><span class="voice-time" title="2050 ms">2.05 s</span>'), strip);
+    check('an unreported latency reads Not reported, never 0 ms',
+        strip.includes('<span class="voice-log-pair-label">p50</span><span class="voice-log-not-reported">Not reported</span>') &&
+        !/p50<\/span><span class="voice-time" title="0 ms"/.test(strip), strip);
+    check('the strip names both paths', strip.includes('>Local</h4>') && strip.includes('>Home Assistant</h4>'), strip);
+
+    const stamp = new Date();
+    const today = `${stamp.getFullYear()}-${String(stamp.getMonth() + 1).padStart(2, '0')}-${String(stamp.getDate()).padStart(2, '0')}`;
+    await h.element('voice-log-csv').onclick();
+    check('the CSV button asks for the daily counts route',
+        h.device.calls.includes('GET /assistant/voice-log/counts/csv'), h.device.calls);
+    check('the download is named for today',
+        h.downloads.length === 1 && h.downloads[0].download === 'voice-log-counts-' + today + '.csv' &&
+        h.downloads[0].clicks === 1, h.downloads.map(a => [a.download, a.clicks]));
+    check('the blob is the CSV the route returned',
+        h.blobs.some(b => b.type === 'text/csv' && b.parts.join('') === VOICE_LOG_CSV),
+        h.blobs.map(b => [b.type, b.parts && b.parts[0] && b.parts[0].length]));
+    check('a successful download says so', /counts/i.test(h.element('toast').textContent),
+        h.element('toast').textContent);
+    await h.runTimer(1000);
+    check('the download URL is revoked', h.revoked.includes('blob:voice-audio'), h.revoked);
+    h.device.csvFails = true;
+    await h.element('voice-log-csv').onclick();
+    check('a failed download says so and downloads nothing',
+        h.downloads.length === 1 && h.element('toast').textContent.includes('could not build the CSV'),
+        [h.downloads.length, h.element('toast').textContent]);
+    h.device.csvFails = false;
+
     h.element('voice-log-path').value = 'home_assistant';
     await h.element('voice-log-path').onchange();
     let request = h.lastHistoryGet();
@@ -452,6 +559,28 @@ async function voiceLogScenario() {
         /data-id="10"/.test(h.listHtml()) && /data-id="9"/.test(h.listHtml()), h.listHtml());
     h.element('voice-log-wakes').checked = false;
     await h.element('voice-log-wakes').onchange();
+
+    /* The mark is a sibling of the open button, and one tap posts, re-reads the
+       list and the strip, and opens nothing. */
+    check('every row offers the false-wake mark', h.rows().every(row => !!row.mark),
+        h.rows().map(row => row.dataset.id));
+    check('the mark sits beside the open button, not inside it',
+        /<\/button><button type="button" class="voice-log-mark/.test(h.listHtml()),
+        h.listHtml().slice(0, 400));
+    const countsBeforeMark = h.device.countsGets;
+    await h.row('12').mark.onclick();
+    check('a mark posts once to the turn route',
+        h.device.markPosts === 1 && h.device.calls.includes('POST /assistant/history/12/false-wake'),
+        h.device.calls);
+    check('a mark opens no row',
+        h.rows().every(row => row.button.ariaExpanded === 'false') && h.device.detailCalls['12'] === undefined,
+        [h.rows().map(row => row.button.ariaExpanded), h.device.detailCalls]);
+    check('a mark re-reads the strip with the list', h.device.countsGets > countsBeforeMark, h.device.countsGets);
+    check('a marked turn shows the marked state and cannot be marked again',
+        /class="voice-log-mark marked" data-id="12" aria-pressed="true" title="[^"]*" disabled>False wake marked<\/button>/.test(h.listHtml()),
+        h.listHtml());
+    check('an unmarked row is still markable',
+        /class="voice-log-mark" data-id="11" aria-pressed="false"/.test(h.listHtml()), h.listHtml());
 
     const row12 = h.row('12');
     await row12.button.onclick();
@@ -519,6 +648,22 @@ async function voiceLogScenario() {
     check('the timer refetches the list', h.historyGets().length > beforeRefresh, h.historyGets());
     check('refresh keeps the open detail without re-fetching it',
         h.device.detailCalls['12'] === 1 && !h.device.detailCalls['11'], h.device.detailCalls);
+
+    /* The strip rides along with the list, and a failed read leaves the numbers
+       that are already on screen rather than blanking them. */
+    const countsBefore = h.device.countsGets;
+    h.device.counts = voiceLogCountsFixture({ wakes: 21 });
+    check('the strip refreshes with the list', await h.runTimer(5000) && h.device.countsGets > countsBefore,
+        h.device.countsGets);
+    check('a refresh shows the new strip numbers',
+        h.element('voice-log-strip-body').innerHTML.includes('<span class="voice-log-tile-value">21</span>'),
+        h.element('voice-log-strip-body').innerHTML.slice(0, 300));
+    h.device.countsFails = true;
+    check('a failed strip read still refreshes the list', await h.runTimer(5000));
+    check('a failed strip read keeps the last numbers on screen',
+        h.element('voice-log-strip-body').innerHTML.includes('<span class="voice-log-tile-value">21</span>'),
+        h.element('voice-log-strip-body').innerHTML.slice(0, 300));
+    h.device.countsFails = false;
 
     h.device.turns.unshift(Object.assign({}, h.device.turns[0],
         { id: 13, timestamp: voiceLogStamp(13), transcript_preview: 'what time is it' }));
