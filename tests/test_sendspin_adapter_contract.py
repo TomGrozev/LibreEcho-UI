@@ -44,7 +44,7 @@ MIRROR = UI / "src/adapter/sendspin/audio_sink_protocol.h"
 PLATFORM_ENV = "SENDSPIN_PLATFORM_DIR"
 PLATFORM_REL = "tools/mt8163-arm32/airplay/audio_sink_protocol.h"
 # sha256 of the authoritative Platform audio_sink_protocol.h (LE_AUDIO_SINK/1).
-EXPECTED_SHA256 = "8f7f265e35c8743dc3dca9ab4e43a90917994cb714b4ea9d1d88249e450e0c26"
+EXPECTED_SHA256 = "7ff017fb3370050f350660f5e63dd003c238570048b39f452e5dff7b27282bc4"
 
 # A C99 syntax-only probe: negative array bounds are a compile-time assert, so a
 # missing header, a non-C99 construct or a drifted ABI constant fails the build.

@@ -456,9 +456,10 @@ SinkResult EngineSink::parse_progress_locked(const uint8_t* pl, uint32_t len,
     out->generation = generation_;
     out->sequence = le_audio_sink_get_u32(pl + 8);
     out->valid = (flags & LE_AUDIO_SINK_PROGRESS_TIMING_VALID) != 0;
+    out->uncalibrated = (flags & LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED) != 0;
     out->error = (flags & LE_AUDIO_SINK_PROGRESS_TIMING_ERROR) != 0;
     out->submitted_frames = le_audio_sink_get_u64(pl + 16);
-    out->finish_us = out->valid ? le_audio_sink_get_u64(pl + 24) : 0u;
+    out->finish_us = (out->valid || out->uncalibrated) ? le_audio_sink_get_u64(pl + 24) : 0u;
     out->played_frames = le_audio_sink_get_u64(pl + 32);
     out->queued_frames = le_audio_sink_get_u32(pl + 40);
     return SinkResult::Ok;

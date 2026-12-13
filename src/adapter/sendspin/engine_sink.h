@@ -27,7 +27,8 @@
  *     never permit audio for a successor.
  *   * The engine owns synchronization. This client never invents a DAC
  *     timestamp, a playhead or a finish time; it reports what the engine
- *     publishes (TIMING_VALID only), and never claims completion.
+ *     publishes (TIMING_VALID, or TIMING_UNCALIBRATED when the chain's output
+ *     latency is unmeasured), and never claims completion.
  *
  * Transport: AF_UNIX SOCK_SEQPACKET, bounded and non-blocking. Every operation
  * takes a wall-clock deadline and returns on it; a stalled engine yields zero
@@ -74,15 +75,18 @@ enum class SinkResult {
     Io              // a local socket error
 };
 
-// Snapshot of engine progress for the live generation. `valid`/`finish_us` are
-// only ever set from a TIMING_VALID reply for the live (epoch, generation); no
-// value is fabricated. `completed` comes only from a FINISH_ACK driven by the
-// engine's physical playhead.
+// Snapshot of engine progress for the live generation. `valid` comes only from
+// a TIMING_VALID reply and `uncalibrated` only from a TIMING_UNCALIBRATED reply,
+// both for the live (epoch, generation). Either bit carries the engine's
+// `finish_us`; it is zero when neither is set and is never fabricated.
+// `completed` comes only from a FINISH_ACK driven by the engine's physical
+// playhead.
 struct EngineSinkTiming {
     uint32_t epoch = 0;
     uint32_t generation = 0;
     uint32_t sequence = 0;
     bool valid = false;
+    bool uncalibrated = false;
     bool error = false;
     uint64_t submitted_frames = 0;
     uint64_t finish_us = 0;

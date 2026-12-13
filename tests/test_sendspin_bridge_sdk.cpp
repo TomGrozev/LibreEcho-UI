@@ -312,9 +312,8 @@ void test_feedback_pair_is_the_played_cursor_finish() {
     BRIDGE_CHECK(!listener.pump_feedback(),
                  "no report for an unchanged played cursor");
 
-    // This engine has forecast a finish, so its chain is calibrated: a later
-    // gap in the horizon is transient and played frames must not be stamped
-    // with the local clock (only an uncalibrated engine gets that fallback).
+    // This engine has published a calibrated horizon, so a later gap in it is
+    // transient: played frames must not be stamped with the local clock.
     BRIDGE_CHECK(server.with_sink([&](le_audio_sink* sink) {
         int16_t scratch[LE_AUDIO_SINK_MAX_DATA_FRAMES * 2];
         uint64_t first = 0;
@@ -332,6 +331,111 @@ void test_feedback_pair_is_the_played_cursor_finish() {
                  "a calibrated engine's horizon gap is not filled with local time");
     BRIDGE_CHECK(listener.reported_frames() == kHw && listener.report_count() == 2,
                  "nothing reported during the gap");
+
+    session.disconnect();
+    server.stop();
+}
+
+// An unmeasured speaker chain publishes TIMING_UNCALIBRATED: still a
+// sample-anchored finish, with the latency treated as zero. The companion must
+// derive the played cursor's finish from that engine estimate exactly as for a
+// calibrated horizon, never stamp the poll instant; and the estimate must not
+// mark the chain calibrated, so a later TIMING_INVALID sample still gets the
+// local-time fallback.
+void test_uncalibrated_finish_feeds_the_report() {
+    const std::string path = unique_socket_path("brdg");
+    EngineServer server;
+    BRIDGE_CHECK(server.start(path), "engine server start");
+
+    EngineSinkSession session(make_session_config(path));
+    BRIDGE_CHECK(session.start_stream() == SinkResult::Ok, "session OPEN gen1");
+
+    SendspinClientConfig cfg;
+    cfg.name = "LibreEcho bridge uncalibrated finish";
+    SendspinClient client(std::move(cfg));
+    PlayerRole& player = client.add_player(make_pcm_player_config());
+    SdkPlayerListener listener(session, &player);
+    listener.on_stream_start();
+
+    const size_t kFrames = 2048;
+    std::vector<int16_t> pcm = ramp_pcm(kFrames, 0);
+    BRIDGE_CHECK(listener.on_audio_write(reinterpret_cast<uint8_t*>(pcm.data()),
+                                         kFrames * kFrameBytes, 1000) ==
+                     kFrames * kFrameBytes,
+                 "engine acknowledged all offered frames");
+
+    const uint32_t epoch = session.epoch();
+    const uint32_t gen = session.generation();
+    const size_t kHw = 1024;
+    const uint64_t kPlayed = 768;
+    const uint64_t kInFlight = kHw - kPlayed;                       // 256 frames
+    const uint64_t kInFlightUs = kInFlight * 1'000'000ull / kRate;  // 5333 us
+    const int64_t engine_finish_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    BRIDGE_CHECK(server.with_sink([&](le_audio_sink* sink) {
+        int16_t scratch[LE_AUDIO_SINK_MAX_DATA_FRAMES * 2];
+        uint64_t first = 0;
+        if (le_audio_sink_render(sink, scratch, kHw, &first) != kHw) return;
+        le_audio_sink_commit(sink, epoch, gen, kHw);
+        le_audio_sink_note_playhead(sink, epoch, gen, kPlayed);
+        le_audio_sink_note_timing(sink, epoch, gen,
+                                  LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED,
+                                  (uint64_t)engine_finish_us);
+    }), "inject an uncalibrated finish");
+
+    EngineSinkTiming t{};
+    BRIDGE_CHECK(session.poll(&t) == SinkResult::Ok && t.uncalibrated && !t.valid &&
+                     !t.error && t.finish_us == (uint64_t)engine_finish_us,
+                 "engine published the uncalibrated finish, not a VALID horizon");
+
+    const auto before = std::chrono::steady_clock::now();
+    BRIDGE_CHECK(listener.pump_feedback(),
+                 "played frames reported from the uncalibrated estimate");
+    const auto after = std::chrono::steady_clock::now();
+    const int64_t before_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                  before.time_since_epoch())
+                                  .count();
+    const int64_t after_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 after.time_since_epoch())
+                                 .count();
+    const int64_t derived_us = engine_finish_us - (int64_t)kInFlightUs;
+    BRIDGE_CHECK(listener.last_report_frames() == kPlayed,
+                 "reported the played-cursor delta");
+    BRIDGE_CHECK(listener.last_report_timestamp_us() == derived_us,
+                 "reported the played cursor's finish derived from the engine estimate");
+    BRIDGE_CHECK(listener.last_report_timestamp_us() < before_us &&
+                     listener.last_report_timestamp_us() <= after_us,
+                 "did not stamp the poll instant");
+
+    // The uncalibrated estimate is not calibration: a later TIMING_INVALID gap
+    // still reports the newly played frames with the local sample time.
+    BRIDGE_CHECK(server.with_sink([&](le_audio_sink* sink) {
+        le_audio_sink_note_playhead(sink, epoch, gen, kHw);
+        le_audio_sink_note_timing(sink, epoch, gen,
+                                  LE_AUDIO_SINK_PROGRESS_TIMING_INVALID, 0);
+    }), "advance playhead through a TIMING_INVALID gap");
+    EngineSinkTiming gap{};
+    BRIDGE_CHECK(session.poll(&gap) == SinkResult::Ok && !gap.valid &&
+                     !gap.uncalibrated && gap.finish_us == 0 &&
+                     gap.played_frames == kHw,
+                 "engine published new played frames with no finish");
+    const auto gap_before = std::chrono::steady_clock::now();
+    BRIDGE_CHECK(listener.pump_feedback(),
+                 "an uncalibrated estimate never hardens a later horizon gap");
+    const auto gap_after = std::chrono::steady_clock::now();
+    const int64_t gap_before_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                      gap_before.time_since_epoch())
+                                      .count();
+    const int64_t gap_after_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     gap_after.time_since_epoch())
+                                     .count();
+    BRIDGE_CHECK(listener.reported_frames() == kHw && listener.report_count() == 2,
+                 "the gap report advanced the played cursor");
+    BRIDGE_CHECK(listener.last_report_timestamp_us() >= gap_before_us &&
+                     listener.last_report_timestamp_us() <= gap_after_us,
+                 "TIMING_INVALID still falls back to the local sample time");
 
     session.disconnect();
     server.stop();
@@ -384,11 +488,13 @@ void test_timing_error_is_never_filled_with_local_time() {
     server.stop();
 }
 
-// An engine whose speaker chain is not calibrated refuses to forecast a finish,
+// An engine with no finish at all (TIMING_INVALID) still refuses to forecast,
 // so PROGRESS carries played frames with no horizon. The companion must still
 // report the played prefix or the SDK never clears initial_decode and sends
-// priming silence forever.
-void test_uncalibrated_engine_still_reports_progress() {
+// priming silence forever. This is the only state that gets the local-time
+// fallback; an unmeasured chain normally reports TIMING_UNCALIBRATED with a
+// finish, covered by test_uncalibrated_finish_feeds_the_report().
+void test_no_horizon_engine_still_reports_progress() {
     const std::string path = unique_socket_path("brdg");
     EngineServer server;
     BRIDGE_CHECK(server.start(path), "engine server start");
@@ -668,6 +774,17 @@ void test_timing_arithmetic_bounds() {
     BRIDGE_CHECK(SdkPlayerListener::derive_played_finish_us(t, &finish) &&
                      finish == (int64_t)(8'000 - in_flight_us),
                  "P3: valid sample derives the played cursor's finish");
+    // The uncalibrated estimate carries a finish too (the chain latency is
+    // treated as zero), so the same derivation applies.
+    t.valid = false;
+    t.uncalibrated = true;
+    BRIDGE_CHECK(SdkPlayerListener::derive_played_finish_us(t, &finish) &&
+                     finish == (int64_t)(8'000 - in_flight_us),
+                 "P3: uncalibrated estimate derives the played cursor's finish");
+    // A finish with no timing bit (TIMING_INVALID payload shape) is not trusted.
+    t.uncalibrated = false;
+    BRIDGE_CHECK(!SdkPlayerListener::derive_played_finish_us(t, &finish),
+                 "P3: a finish without VALID or UNCALIBRATED is never derived");
 }
 
 }  // namespace
@@ -1032,7 +1149,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "test_sendspin_bridge_sdk: real SDK <-> real engine bridge\n");
     test_feedback_pair_is_the_played_cursor_finish();
-    test_uncalibrated_engine_still_reports_progress();
+    test_uncalibrated_finish_feeds_the_report();
+    test_no_horizon_engine_still_reports_progress();
     test_timing_error_is_never_filled_with_local_time();
     test_natural_tail_is_reported_exactly_once();
     test_timing_arithmetic_bounds();
