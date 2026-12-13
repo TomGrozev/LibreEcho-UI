@@ -404,6 +404,7 @@ cc -D_POSIX_C_SOURCE=200809L -DLE_MICD_TARGET -std=c99 -Wall -Wextra \
     -lm -o build/test-micd-lidar
 ./build/test-micd-lidar
 sh tests/test_waked_init_model.sh
+sh tests/test_waked_init_vad_cap.sh
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -Isrc -Isrc/adapter tests/test_voice_dsp.c src/adapter/voice_dsp.c \
     -o build/test-voice-dsp

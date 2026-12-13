@@ -26,6 +26,7 @@ static const char *const reset_files[] = {
     "config/agent.json.tmp",
     "config/tts-voice",
     "config/vad-floor-rms",
+    "config/vad-max-active-ms",
     "config/timers",
     "config/timers.bak",
     "config/timers.tmp",

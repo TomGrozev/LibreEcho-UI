@@ -19,6 +19,12 @@ SOCKET=${SOCKET:-/run/libreecho/wakeword.sock}
 MIC_SOCKET=${MIC_SOCKET:-/run/libreecho/mic.sock}
 REFERENCE_SOCKET=${REFERENCE_SOCKET:-/run/libreecho-audio/aec-reference.sock}
 VAD_FLOOR_FILE=${VAD_FLOOR_FILE:-/data/libreecho/config/vad-floor-rms}
+# How long one stretch may hold the VAD active, in milliseconds. The detector
+# does not revise its noise floor while it is active, so a fan or a vacuum that
+# stays above the gate degrades wake scoring for as long as it runs; past this
+# cap it measures the floor again from the frames arriving now. Read at every
+# start, so it is tunable on the unit without a rebuild.
+VAD_MAX_ACTIVE_MS_FILE=${VAD_MAX_ACTIVE_MS_FILE:-/data/libreecho/config/vad-max-active-ms}
 # Echo cancellation is on unless this file says 0. It exists because a single
 # playback has been observed to stop the wake word detecting until reboot,
 # and the AEC reference is the prime suspect: before anything is spoken the
@@ -64,6 +70,14 @@ VAD_FLOOR_DEFAULT=16
 # LE_VOICE_VAD_MAX_FLOOR_RMS (16384) in src/adapter/voice_dsp.h.
 VAD_FLOOR_MAX=1024
 VAD_FLOOR_RMS=${VAD_FLOOR_RMS:-$VAD_FLOOR_DEFAULT}
+# The daemon refuses a cap it does not accept and exits, taking the wake word
+# with it, so the ceiling here is exactly what it accepts
+# (LE_VOICE_VAD_ACTIVE_CEILING_MS). The environment, sourced from
+# /etc/default/libreecho-waked, overrides the default; the file is still read
+# at start and wins over the environment.
+VAD_MAX_ACTIVE_MS_DEFAULT=8000
+VAD_MAX_ACTIVE_MS_MAX=60000
+VAD_MAX_ACTIVE_MS=${VAD_MAX_ACTIVE_MS:-$VAD_MAX_ACTIVE_MS_DEFAULT}
 
 mount_runtime() {
     [ -f "$PAYLOAD" ] || {
@@ -225,6 +239,26 @@ start_service() {
         echo "libreecho-waked: VAD floor above $VAD_FLOOR_MAX; clamping" >&2
         VAD_FLOOR_RMS=$VAD_FLOOR_MAX
     fi
+    if [ -r "$VAD_MAX_ACTIVE_MS_FILE" ]; then
+        VAD_MAX_ACTIVE_MS=$(sed -n '1p' "$VAD_MAX_ACTIVE_MS_FILE")
+    fi
+    # Same fail-safe as the VAD floor, for the same reason: a bad cap must
+    # never cost the device its wake word, so fall back on junk and clamp when
+    # out of range.
+    case "$VAD_MAX_ACTIVE_MS" in
+        *[!0-9]*|'')
+            echo "libreecho-waked: unreadable VAD active cap '$VAD_MAX_ACTIVE_MS'; using $VAD_MAX_ACTIVE_MS_DEFAULT" >&2
+            VAD_MAX_ACTIVE_MS=$VAD_MAX_ACTIVE_MS_DEFAULT
+            ;;
+    esac
+    if [ "$VAD_MAX_ACTIVE_MS" -lt 1 ]; then
+        echo "libreecho-waked: VAD active cap below 1 ms; using 1" >&2
+        VAD_MAX_ACTIVE_MS=1
+    fi
+    if [ "$VAD_MAX_ACTIVE_MS" -gt "$VAD_MAX_ACTIVE_MS_MAX" ]; then
+        echo "libreecho-waked: VAD active cap above $VAD_MAX_ACTIVE_MS_MAX ms; clamping" >&2
+        VAD_MAX_ACTIVE_MS=$VAD_MAX_ACTIVE_MS_MAX
+    fi
     # Same fail-safe as the VAD floor: a bad value must not cost the device
     # its wake word, so anything other than a literal 0 leaves AEC enabled.
     AEC_REFERENCE_ARG="--reference-socket $REFERENCE_SOCKET"
@@ -260,7 +294,7 @@ start_service() {
         SECOND_ARG="--second-model-dir $SECOND_MODEL_ROOT"
         model_note "listening for a second wake word from $SECOND_MODEL_ROOT"
     fi
-    ARGS=${ARGS:---foreground --socket $SOCKET --mic-socket $MIC_SOCKET $AEC_REFERENCE_ARG --model-dir $MODEL_ROOT --wake-threads 1 --vad-floor-rms $VAD_FLOOR_RMS $DUMP_ARG $SECOND_ARG}
+    ARGS=${ARGS:---foreground --socket $SOCKET --mic-socket $MIC_SOCKET $AEC_REFERENCE_ARG --model-dir $MODEL_ROOT --wake-threads 1 --vad-floor-rms $VAD_FLOOR_RMS --vad-max-active-ms $VAD_MAX_ACTIVE_MS $DUMP_ARG $SECOND_ARG}
     launch_daemon
     # waked exits at startup when it cannot load its models. Only a custom
     # model gets this check, and a failure restarts on the stock model.
