@@ -207,6 +207,8 @@ void le_voice_vad_init(struct le_voice_vad *vad)
      * and MinNoiseLevel.
      */
     vad->noise_energy = vad->minimum_energy;
+    vad->max_active_samples =
+        (uint64_t)LE_VOICE_VAD_MAX_ACTIVE_MS * LE_VOICE_RATE / 1000U;
 }
 
 int le_voice_vad_set_floor_rms(
@@ -220,6 +222,17 @@ int le_voice_vad_set_floor_rms(
     vad->minimum_energy = minimum_energy;
     if (vad->noise_energy < minimum_energy)
         vad->noise_energy = minimum_energy;
+    return 0;
+}
+
+int le_voice_vad_set_max_active_ms(
+    struct le_voice_vad *vad, unsigned int max_active_ms)
+{
+    if (!vad || max_active_ms < 1U ||
+        max_active_ms > LE_VOICE_VAD_ACTIVE_CEILING_MS)
+        return -1;
+    vad->max_active_samples =
+        (uint64_t)max_active_ms * LE_VOICE_RATE / 1000U;
     return 0;
 }
 
@@ -333,6 +346,33 @@ struct le_voice_vad_result le_voice_vad_process(
             (vad->window_index + 1) % LE_VOICE_VAD_MSTAT_FRAMES;
         if (vad->window_filled < LE_VOICE_VAD_MSTAT_FRAMES)
             ++vad->window_filled;
+    }
+    if (vad->active) {
+        /*
+         * A fan or a vacuum holds the gate open for as long as it runs, and
+         * an active detector never revises its floor.  Past the cap, measure
+         * the floor again from this frame and seed the window with it, so the
+         * floor cannot fall through an empty window while the noise is still
+         * loud.
+         */
+        vad->active_samples += count;
+        if (vad->active_samples > vad->max_active_samples) {
+            uint32_t energy = result.frame_energy > UINT32_MAX
+                ? UINT32_MAX : (uint32_t)result.frame_energy;
+
+            vad->noise_energy = result.frame_energy > vad->minimum_energy
+                ? result.frame_energy : vad->minimum_energy;
+            vad->window[0] = energy;
+            vad->window_index = 1;
+            vad->window_filled = 1;
+            vad->active = 0;
+            vad->hangover = 0;
+            vad->speech_run = 0;
+            vad->active_samples = 0;
+            result.speech = 0;
+        }
+    } else {
+        vad->active_samples = 0;
     }
     result.noise_energy = vad->noise_energy;
     result.active = vad->active;

@@ -26,6 +26,18 @@
  */
 #define LE_VOICE_VAD_MAX_FLOOR_RMS 16384U
 /*
+ * The longest a real wake utterance holds the detector on speech.  While the
+ * detector is active it does not revise its noise floor, so a fan or a vacuum
+ * that stays above the six-times gate keeps it active for as long as it runs
+ * and wake scoring stays degraded.  Past this cap the detector measures the
+ * floor again from the frames arriving now.  The value was set at the
+ * before-build review for ticket #50, under the rule that it must exceed the
+ * longest end_of_speech_ms in the development unit's voice log.
+ */
+#define LE_VOICE_VAD_MAX_ACTIVE_MS 8000U
+/* The largest cap le_voice_vad_set_max_active_ms() accepts: one minute. */
+#define LE_VOICE_VAD_ACTIVE_CEILING_MS 60000U
+/*
  * The stock front end tracks its VAD noise floor with minimum statistics:
  * subDuplexVadFlrMstatLength, subDuplexVadFlrMstatSubFrms, FlrAttack,
  * FlrDecay, FlrFastAttack, FlrCountLim, FlrMinDelta, InitialNoiseLevel and
@@ -70,6 +82,12 @@ struct le_voice_vad {
     unsigned int window_filled;
     unsigned int speech_run;
     unsigned int hangover;
+    /* Samples the detector has been continuously active.  It bounds one
+       stretch, so it is expressed in samples and not frames: the caller's
+       frame size is not fixed. */
+    uint64_t active_samples;
+    /* The bound on one such stretch, in samples, for the same reason. */
+    uint64_t max_active_samples;
     int active;
 };
 
@@ -112,6 +130,8 @@ void le_voice_process_interleaved(
 void le_voice_vad_init(struct le_voice_vad *vad);
 int le_voice_vad_set_floor_rms(
     struct le_voice_vad *vad, unsigned int floor_rms);
+int le_voice_vad_set_max_active_ms(
+    struct le_voice_vad *vad, unsigned int max_active_ms);
 struct le_voice_vad_result le_voice_vad_process(
     struct le_voice_vad *vad,
     const int16_t *samples,

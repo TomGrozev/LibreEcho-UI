@@ -218,6 +218,91 @@ int main(void)
     vad_result = le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
     CHECK(vad_result.speech);
 
+    /*
+     * #41: a fan or a vacuum sits above the six-times gate for as long as it
+     * runs.  While the detector is active it never revises its floor, so it
+     * used to report speech forever and leave wake scoring degraded.
+     *
+     * The quiet frames come first: the detector records its first frames
+     * regardless of activity, so a steady sound from the very first frame
+     * would land in the window itself and never turn the detector on.
+     */
+    le_voice_vad_init(&vad);
+    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
+        frame[i] = (i & 1) ? 30 : -30;
+    for (i = 0; i < 200; ++i)
+        (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
+    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
+        frame[i] = (i & 1) ? 150 : -150;
+    for (i = 0; i < 3000; ++i)   /* 3000 frames of 160 samples = 30 s */
+        vad_result = le_voice_vad_process(&vad, frame,
+                                          LE_VOICE_FRAME_SAMPLES);
+    CHECK(!vad_result.active);
+    CHECK(!vad_result.speech);
+    /* The recovery must not make the detector deaf: wake-level sound is
+       still speech on the corrected floor. */
+    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
+        frame[i] = (i & 1) ? 3000 : -3000;
+    vad_result = le_voice_vad_process(&vad, frame,
+                                      LE_VOICE_FRAME_SAMPLES);
+    CHECK(vad_result.speech);
+
+    /*
+     * The cap is deployment-tunable, so the setter refuses a value that would
+     * clamp the detector shut.  Neither refusal may disturb the cap in force.
+     */
+    le_voice_vad_init(&vad);
+    CHECK(vad.max_active_samples == 128000U);  /* 8000 ms at 16 kHz */
+    CHECK(le_voice_vad_set_max_active_ms(&vad, 0) < 0);
+    CHECK(vad.max_active_samples == 128000U);
+    CHECK(le_voice_vad_set_max_active_ms(&vad, 60001) < 0);
+    CHECK(vad.max_active_samples == 128000U);
+    CHECK(le_voice_vad_set_max_active_ms(&vad, 1000) == 0);
+    CHECK(vad.max_active_samples == 16000U);  /* 1000 ms at 16 kHz */
+
+    /*
+     * A short cap releases a steady sound that the default cap holds: the
+     * same 150 RMS stretch is active for a while under the default cap and
+     * has already recovered under a one-second cap.
+     */
+    le_voice_vad_init(&vad);
+    CHECK(le_voice_vad_set_max_active_ms(&vad, 1000) == 0);
+    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
+        frame[i] = (i & 1) ? 30 : -30;
+    for (i = 0; i < 200; ++i)
+        (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
+    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
+        frame[i] = (i & 1) ? 150 : -150;
+    for (i = 0; i < 150; ++i)
+        vad_result = le_voice_vad_process(&vad, frame,
+                                          LE_VOICE_FRAME_SAMPLES);
+    CHECK(!vad_result.active);
+
+    le_voice_vad_init(&vad);
+    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
+        frame[i] = (i & 1) ? 30 : -30;
+    for (i = 0; i < 200; ++i)
+        (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
+    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
+        frame[i] = (i & 1) ? 150 : -150;
+    for (i = 0; i < 150; ++i)
+        vad_result = le_voice_vad_process(&vad, frame,
+                                          LE_VOICE_FRAME_SAMPLES);
+    CHECK(vad_result.active);
+
+    /* A real utterance is shorter than the cap, so it stays active. */
+    le_voice_vad_init(&vad);
+    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
+        frame[i] = (i & 1) ? 30 : -30;
+    for (i = 0; i < 200; ++i)
+        (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
+    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
+        frame[i] = (i & 1) ? 150 : -150;
+    for (i = 0; i < 60; ++i)
+        vad_result = le_voice_vad_process(&vad, frame,
+                                          LE_VOICE_FRAME_SAMPLES);
+    CHECK(vad_result.active);
+
     puts("voice_dsp: conversion, calibration, wake mix, HPF and VAD ok");
     return 0;
 }
