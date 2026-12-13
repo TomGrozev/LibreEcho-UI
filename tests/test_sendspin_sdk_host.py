@@ -62,7 +62,10 @@ def compile_engine(platform, work, sanitize):
             (ssize_t)(g_written_frames * OUTPUT_CHANNELS * sizeof(int16_t))) _exit(4);
         close(fd);
     }
-    _exit(g_audit_denied ? 5 : 0);''')
+    /* The engine's own LED socket is the intended output path; the Platform
+     * fixture counts it in audit_denied but also in audit_led, and its scenes
+     * require audit_denied == audit_led. Any other denial is host access. */
+    _exit(g_audit_denied > g_audit_led ? 5 : 0);''')
     # A period must consume real model time: an instantaneous fake pcm_writei
     # otherwise runs at the engine poll cadence (not 48 kHz), creating a false
     # clock-drift/priming-only success. The Platform fake's opt-in real-time
@@ -158,11 +161,12 @@ def engine_cycle(platform, build, work, sanitize, first_audio_delay_ms=0):
         raise RuntimeError(f'production engine fixture exited {proc.returncode}')
     data = (root / 'engine.log').read_bytes()
     # Platform's struct engine_log header: magic, count, audit_denied,
-    # rt_underruns (the real-time ring ran dry before a write).
-    magic, count, denied, _underruns = struct.unpack_from('=IIII', data)
-    if magic != 0x4C4F4F50 or denied != 0 or count > 16384:
+    # audit_led (the LED socket subset of denied), rt_underruns (the real-time
+    # ring ran dry before a write); the event array starts after all five.
+    magic, count, denied, led, _underruns = struct.unpack_from('=IIIII', data)
+    if magic != 0x4C4F4F50 or denied != led or count > 16384:
         raise RuntimeError('invalid engine audit log or host hardware access attempted')
-    events = [struct.unpack_from('=IIIIi', data, 16 + i * 20) for i in range(count)]
+    events = [struct.unpack_from('=IIIIi', data, 20 + i * 20) for i in range(count)]
     opens = [e for e in events if e[0] == 1]
     closes = [e for e in events if e[0] == 4]
     writes = [e for e in events if e[0] == 3]
@@ -180,7 +184,8 @@ def engine_cycle(platform, build, work, sanitize, first_audio_delay_ms=0):
     evidence = dict(accepted=accepted, reported=reported, completed=True,
                     pcm_opens=len(opens), pcm_closes=len(closes), pcm_writes=len(writes),
                     captured_frames=len(pcm)//4, nonzero_samples=nonzero,
-                    hardware_path_attempts=denied, physical_hardware=False)
+                    hardware_path_attempts=denied - led, led_socket_connects=led,
+                    physical_hardware=False)
     (work / 'engine-result.json').write_text(json.dumps(evidence, indent=2) + '\n')
     print('production-loop SDK integration PASS:', json.dumps(evidence), flush=True)
 
