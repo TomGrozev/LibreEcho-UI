@@ -27,6 +27,26 @@ static void pack_s16_as_s24_3le(int16_t value, uint8_t output[3])
     output[2] = (uint8_t)(packed >> 16);
 }
 
+/*
+ * Feed the detector this many frames of a constant alternating square wave at
+ * this RMS, and return the last result.
+ */
+static struct le_voice_vad_result run_frames(struct le_voice_vad *vad,
+                                            unsigned int rms,
+                                            unsigned int frames)
+{
+    struct le_voice_vad_result result = {0, 0, 0, 0};
+    int16_t frame[LE_VOICE_FRAME_SAMPLES];
+    unsigned int frame_index;
+    int i;
+
+    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
+        frame[i] = (i & 1) ? (int16_t)rms : -(int16_t)rms;
+    for (frame_index = 0; frame_index < frames; ++frame_index)
+        result = le_voice_vad_process(vad, frame, LE_VOICE_FRAME_SAMPLES);
+    return result;
+}
+
 int main(void)
 {
     static const uint8_t identity[LE_VOICE_LOGICAL_CHANNELS] =
@@ -42,7 +62,6 @@ int main(void)
     struct le_voice_highpass highpass;
     struct le_voice_vad vad;
     struct le_voice_vad_result vad_result;
-    int16_t frame[LE_VOICE_FRAME_SAMPLES];
     int i;
 
     {
@@ -118,47 +137,28 @@ int main(void)
     CHECK(le_voice_highpass_sample(&highpass, 1000) <= 1);
 
     le_voice_vad_init(&vad);
-    memset(frame, 0, sizeof(frame));
-    for (i = 0; i < 20; ++i) {
-        vad_result = le_voice_vad_process(&vad, frame,
-                                          LE_VOICE_FRAME_SAMPLES);
-        CHECK(!vad_result.active);
-    }
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 3000 : -3000;
-    vad_result = le_voice_vad_process(&vad, frame,
-                                      LE_VOICE_FRAME_SAMPLES);
+    vad_result = run_frames(&vad, 0, 20);
+    CHECK(!vad_result.active);
+    vad_result = run_frames(&vad, 3000, 1);
     CHECK(vad_result.speech);
     CHECK(!vad_result.active);
-    vad_result = le_voice_vad_process(&vad, frame,
-                                      LE_VOICE_FRAME_SAMPLES);
+    vad_result = run_frames(&vad, 3000, 1);
     CHECK(vad_result.active);
-    memset(frame, 0, sizeof(frame));
-    for (i = 0; i < 20; ++i)
-        vad_result = le_voice_vad_process(&vad, frame,
-                                          LE_VOICE_FRAME_SAMPLES);
+    vad_result = run_frames(&vad, 0, 20);
     CHECK(vad_result.active);
-    vad_result = le_voice_vad_process(&vad, frame,
-                                      LE_VOICE_FRAME_SAMPLES);
+    vad_result = run_frames(&vad, 0, 1);
     CHECK(!vad_result.active);
 
     le_voice_vad_init(&vad);
     CHECK(le_voice_vad_set_floor_rms(&vad, 0) < 0);
     CHECK(le_voice_vad_set_floor_rms(&vad, 16) == 0);
     CHECK(vad.minimum_energy == 256);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 16 : -16;
-    vad_result = le_voice_vad_process(&vad, frame,
-                                      LE_VOICE_FRAME_SAMPLES);
+    vad_result = run_frames(&vad, 16, 1);
     CHECK(!vad_result.speech);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 80 : -80;
-    vad_result = le_voice_vad_process(&vad, frame,
-                                      LE_VOICE_FRAME_SAMPLES);
+    vad_result = run_frames(&vad, 80, 1);
     CHECK(vad_result.speech);
     CHECK(!vad_result.active);
-    vad_result = le_voice_vad_process(&vad, frame,
-                                      LE_VOICE_FRAME_SAMPLES);
+    vad_result = run_frames(&vad, 80, 1);
     CHECK(vad_result.active);
 
     /*
@@ -168,19 +168,11 @@ int main(void)
      * frame and then averaging it down missed it for seconds.
      */
     le_voice_vad_init(&vad);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 3000 : -3000;
-    for (i = 0; i < 4; ++i)
-        (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 30 : -30;
-    for (i = 0; i < 200; ++i)
-        (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 150 : -150;
-    vad_result = le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
+    (void)run_frames(&vad, 3000, 4);
+    (void)run_frames(&vad, 30, 200);
+    vad_result = run_frames(&vad, 150, 1);
     CHECK(vad_result.speech);
-    vad_result = le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
+    vad_result = run_frames(&vad, 150, 1);
     CHECK(vad_result.active);
 
     /*
@@ -189,15 +181,9 @@ int main(void)
      * mistaken for speech.
      */
     le_voice_vad_init(&vad);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 40 : -40;
-    for (i = 0; i < 120; ++i)
-        (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
-    memset(frame, 0, sizeof(frame));
-    (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 40 : -40;
-    vad_result = le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
+    (void)run_frames(&vad, 40, 120);
+    (void)run_frames(&vad, 0, 1);
+    vad_result = run_frames(&vad, 40, 1);
     CHECK(!vad_result.speech);
 
     /*
@@ -206,45 +192,26 @@ int main(void)
      * above that level still clears the gate.
      */
     le_voice_vad_init(&vad);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 45 : -45;
-    for (i = 0; i < 200; ++i)
-        vad_result = le_voice_vad_process(&vad, frame,
-                                          LE_VOICE_FRAME_SAMPLES);
+    vad_result = run_frames(&vad, 45, 200);
     CHECK(!vad_result.speech);
     CHECK(!vad_result.active);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 150 : -150;
-    vad_result = le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
+    vad_result = run_frames(&vad, 150, 1);
     CHECK(vad_result.speech);
 
     /*
-     * #41: a fan or a vacuum sits above the six-times gate for as long as it
-     * runs.  While the detector is active it never revises its floor, so it
-     * used to report speech forever and leave wake scoring degraded.
-     *
-     * The quiet frames come first: the detector records its first frames
-     * regardless of activity, so a steady sound from the very first frame
-     * would land in the window itself and never turn the detector on.
+     * LibreEcho port #50: a fan or a vacuum above the six-times gate must not
+     * hold the detector active.  The quiet frames come first, because the
+     * detector records its first frames regardless of activity: a steady sound
+     * from the very first frame would land in that window and never turn it on.
      */
     le_voice_vad_init(&vad);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 30 : -30;
-    for (i = 0; i < 200; ++i)
-        (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 150 : -150;
-    for (i = 0; i < 3000; ++i)   /* 3000 frames of 160 samples = 30 s */
-        vad_result = le_voice_vad_process(&vad, frame,
-                                          LE_VOICE_FRAME_SAMPLES);
+    (void)run_frames(&vad, 30, 200);
+    vad_result = run_frames(&vad, 150, 3000);   /* 3000 frames = 30 s */
     CHECK(!vad_result.active);
     CHECK(!vad_result.speech);
     /* The recovery must not make the detector deaf: wake-level sound is
        still speech on the corrected floor. */
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 3000 : -3000;
-    vad_result = le_voice_vad_process(&vad, frame,
-                                      LE_VOICE_FRAME_SAMPLES);
+    vad_result = run_frames(&vad, 3000, 1);
     CHECK(vad_result.speech);
 
     /*
@@ -267,40 +234,19 @@ int main(void)
      */
     le_voice_vad_init(&vad);
     CHECK(le_voice_vad_set_max_active_ms(&vad, 1000) == 0);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 30 : -30;
-    for (i = 0; i < 200; ++i)
-        (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 150 : -150;
-    for (i = 0; i < 150; ++i)
-        vad_result = le_voice_vad_process(&vad, frame,
-                                          LE_VOICE_FRAME_SAMPLES);
+    (void)run_frames(&vad, 30, 200);
+    vad_result = run_frames(&vad, 150, 150);
     CHECK(!vad_result.active);
 
     le_voice_vad_init(&vad);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 30 : -30;
-    for (i = 0; i < 200; ++i)
-        (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 150 : -150;
-    for (i = 0; i < 150; ++i)
-        vad_result = le_voice_vad_process(&vad, frame,
-                                          LE_VOICE_FRAME_SAMPLES);
+    (void)run_frames(&vad, 30, 200);
+    vad_result = run_frames(&vad, 150, 150);
     CHECK(vad_result.active);
 
     /* A real utterance is shorter than the cap, so it stays active. */
     le_voice_vad_init(&vad);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 30 : -30;
-    for (i = 0; i < 200; ++i)
-        (void)le_voice_vad_process(&vad, frame, LE_VOICE_FRAME_SAMPLES);
-    for (i = 0; i < LE_VOICE_FRAME_SAMPLES; ++i)
-        frame[i] = (i & 1) ? 150 : -150;
-    for (i = 0; i < 60; ++i)
-        vad_result = le_voice_vad_process(&vad, frame,
-                                          LE_VOICE_FRAME_SAMPLES);
+    (void)run_frames(&vad, 30, 200);
+    vad_result = run_frames(&vad, 150, 60);
     CHECK(vad_result.active);
 
     puts("voice_dsp: conversion, calibration, wake mix, HPF and VAD ok");

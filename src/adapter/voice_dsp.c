@@ -207,8 +207,8 @@ void le_voice_vad_init(struct le_voice_vad *vad)
      * and MinNoiseLevel.
      */
     vad->noise_energy = vad->minimum_energy;
-    vad->max_active_samples =
-        (uint64_t)LE_VOICE_VAD_MAX_ACTIVE_MS * LE_VOICE_RATE / 1000U;
+    (void)le_voice_vad_set_max_active_ms(
+        vad, LE_VOICE_VAD_DEFAULT_MAX_ACTIVE_MS);
 }
 
 int le_voice_vad_set_floor_rms(
@@ -229,7 +229,7 @@ int le_voice_vad_set_max_active_ms(
     struct le_voice_vad *vad, unsigned int max_active_ms)
 {
     if (!vad || max_active_ms < 1U ||
-        max_active_ms > LE_VOICE_VAD_ACTIVE_CEILING_MS)
+        max_active_ms > LE_VOICE_VAD_MAX_ACTIVE_MS)
         return -1;
     vad->max_active_samples =
         (uint64_t)max_active_ms * LE_VOICE_RATE / 1000U;

@@ -1006,9 +1006,7 @@ static int run_waked(const struct waked_config *config)
     if (le_voice_vad_set_floor_rms(
             &vad, config->vad_floor_rms) < 0)
         goto out;
-    /* An active detector never revises its floor, so a sound that stays above
-     * the gate holds it active and wake scoring stays degraded. The cap is
-     * where it measures the floor again from the frames arriving now. */
+    /* Bounds one stretch of detector-active time; see voice_dsp.h. */
     if (le_voice_vad_set_max_active_ms(
             &vad, config->vad_max_active_ms) < 0) {
         fprintf(stderr, "waked: VAD active-time cap out of range\n");
@@ -1231,7 +1229,7 @@ int main(int argc, char **argv)
         0,
         2,
         LE_VOICE_VAD_DEFAULT_FLOOR_RMS,
-        LE_VOICE_VAD_MAX_ACTIVE_MS,
+        LE_VOICE_VAD_DEFAULT_MAX_ACTIVE_MS,
         WAKE_ACCEPT_THRESHOLD,
         NULL
     };
@@ -1314,7 +1312,7 @@ int main(int argc, char **argv)
             long max_active_ms = strtol(argv[++i], &end, 10);
 
             if (!end || *end != '\0' || max_active_ms < 1 ||
-                max_active_ms > (long)LE_VOICE_VAD_ACTIVE_CEILING_MS) {
+                max_active_ms > (long)LE_VOICE_VAD_MAX_ACTIVE_MS) {
                 fprintf(stderr, "waked: invalid VAD max active time\n");
                 return 2;
             }

@@ -26,17 +26,20 @@
  */
 #define LE_VOICE_VAD_MAX_FLOOR_RMS 16384U
 /*
- * The longest a real wake utterance holds the detector on speech.  While the
- * detector is active it does not revise its noise floor, so a fan or a vacuum
- * that stays above the six-times gate keeps it active for as long as it runs
- * and wake scoring stays degraded.  Past this cap the detector measures the
- * floor again from the frames arriving now.  The value was set at the
- * before-build review for ticket #50, under the rule that it must exceed the
- * longest end_of_speech_ms in the development unit's voice log.
+ * The default cap on one stretch of detector-active time.  While the detector
+ * is active it does not revise its noise floor, so a fan or a vacuum that
+ * stays above the six-times gate holds it active for as long as it runs and
+ * wake scoring stays degraded.  Past this cap the detector measures the floor
+ * again from the frames arriving now.
+ *
+ * 8000 ms is the value the before-build review supplied for LibreEcho port
+ * #50, and it is unverified: it still has to be confirmed against the longest
+ * end_of_speech_ms in the development unit's voice log before it can be
+ * claimed to clear that bound.
  */
-#define LE_VOICE_VAD_MAX_ACTIVE_MS 8000U
+#define LE_VOICE_VAD_DEFAULT_MAX_ACTIVE_MS 8000U
 /* The largest cap le_voice_vad_set_max_active_ms() accepts: one minute. */
-#define LE_VOICE_VAD_ACTIVE_CEILING_MS 60000U
+#define LE_VOICE_VAD_MAX_ACTIVE_MS 60000U
 /*
  * The stock front end tracks its VAD noise floor with minimum statistics:
  * subDuplexVadFlrMstatLength, subDuplexVadFlrMstatSubFrms, FlrAttack,
