@@ -1271,6 +1271,33 @@ static void report_flag(const char *args, const char *key, int *out)
         *out = 1;
 }
 
+/* An optional text value.  esphomed sends null for one it has not got
+ * (wake_word on a follow-up, ha_error_code on a clean turn), so null reads as
+ * absent; only a value that is neither a string nor null is malformed.  An
+ * absent or null key leaves out as the caller set it. */
+static int report_text(const char *args, const char *key, char *out,
+                       size_t size)
+{
+    char needle[64];
+    const char *p;
+
+    if (json_get_string(args, key, out, size) >= 0)
+        return 0;
+    out[0] = '\0';
+    if (snprintf(needle, sizeof(needle), "\"%s\"", key) >=
+        (int)sizeof(needle))
+        return -1;
+    p = strstr(args, needle);
+    if (p && (p = strchr(p + strlen(needle), ':')) != NULL) {
+        ++p;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+            ++p;
+        if (!strncmp(p, "null", 4))
+            return 0;
+    }
+    return -1;
+}
+
 static int ha_voice_status(const char *name)
 {
     if (!strcmp(name, "completed"))
@@ -1341,13 +1368,11 @@ static int command_voice_log_report(struct agent_state *state, const char *args,
     ha_code[0] = '\0';
     transcript[0] = '\0';
     response[0] = '\0';
-    if (json_get_string(args, "error", error, sizeof(error)) < 0 ||
-        json_get_string(args, "wake_word", word, sizeof(word)) < 0 ||
-        json_get_string(args, "ha_error_code", ha_code,
-                        sizeof(ha_code)) < 0 ||
-        json_get_string(args, "transcript", transcript,
-                        sizeof(transcript)) < 0 ||
-        json_get_string(args, "response", response, sizeof(response)) < 0)
+    if (report_text(args, "error", error, sizeof(error)) ||
+        report_text(args, "wake_word", word, sizeof(word)) ||
+        report_text(args, "ha_error_code", ha_code, sizeof(ha_code)) ||
+        report_text(args, "transcript", transcript, sizeof(transcript)) ||
+        report_text(args, "response", response, sizeof(response)))
         return respond(client_fd, id, 0, "voice log report text is malformed");
     if (report_step(args, "wake_ms", &steps.wake_ms) ||
         report_step(args, "capture_start_ms", &steps.capture_start_ms) ||

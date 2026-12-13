@@ -124,11 +124,22 @@ int main(void)
                response, sizeof(response)) == 0);
     CHECK(sscanf(response, "{\"history_generation\":%llu}", &generation) == 1);
 
+    /* The report as esphomed sends it for a clean turn: every value it has
+       not got is null, including the text fields. */
     snprintf(report, sizeof(report),
              "{\"generation\":%llu,\"ha_conversation\":\"conversation-1\","
              "\"continued\":0,\"status\":\"completed\","
              "\"transcript\":\"turn on the kitchen light\","
-             "\"response\":\"The kitchen light is on.\"}", generation);
+             "\"response\":\"The kitchen light is on.\","
+             "\"steps\":{\"wake_ms\":null,\"capture_start_ms\":null,"
+             "\"speech_start_ms\":null,\"end_of_speech_ms\":null,"
+             "\"transcript_ms\":null,\"assistant_start_ms\":null,"
+             "\"assistant_end_ms\":null,\"first_reply_audio_ms\":null,"
+             "\"end_of_playback_ms\":null},\"wake_word\":null,"
+             "\"wake_score\":null,\"wake_cutoff\":null,"
+             "\"playback_active\":0,\"pre_roll_ms\":null,"
+             "\"continue_conversation\":0,\"streamed_reply\":0,"
+             "\"ha_error_code\":null}", generation);
     CHECK(call(socket_path, "voice_log_report", report,
                response, sizeof(response)) == 0);
     CHECK(strstr(response, "\"id\":") != NULL);
