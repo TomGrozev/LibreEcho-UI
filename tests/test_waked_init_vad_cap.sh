@@ -1,8 +1,9 @@
 #!/bin/sh
 # The VAD active-time cap as a unit setting: init/libreecho-waked.init passes
-# it to waked, and every bad value falls back or clamps instead of costing the
-# device its wake word. The last check is the daemon's own range refusal, run
-# only when the binary was built.
+# the flag only when the unit sets a value, because a waked from an older wake
+# payload rejects it and exits, and every value that is set but bad falls back
+# or clamps instead of costing the device its wake word. The last check is the
+# daemon's own range refusal, run only when the binary was built.
 set -eu
 
 T=$(mktemp -d /tmp/libreecho-waked-cap-XXXXXX)
@@ -14,11 +15,22 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$T/bin" "$T/root/usr/local/sbin"
+# Both runtime layouts: this branch's init checks the openwakeword folder, and
+# the release line it merges onto checks the word pairs under wakeword/. The
+# cap flag is what this test proves, so it must start under either.
 STOCK=$T/root/usr/local/share/libreecho/openwakeword
 mkdir -p "$STOCK"
 for f in melspectrogram.onnx embedding_model.onnx alexa_v0.1.onnx; do
     echo onnx >"$STOCK/$f"
 done
+STOCK=$T/root/usr/local/share/libreecho/wakeword
+word() {
+    mkdir -p "$1"
+    echo tflite >"$1/$2.tflite"
+    echo json >"$1/$2.json"
+}
+word "$STOCK/alexa" alexa
+word "$STOCK/vad" vad
 : >"$T/payload"
 printf '#!/bin/sh\nexit 0\n' >"$T/bin/mount"
 cp "$T/bin/mount" "$T/bin/umount"
@@ -81,17 +93,43 @@ expect_cap() {
     echo "waked init vad cap: $name"
 }
 
+# expect_no_cap <case>: the started waked got no cap flag at all.
+expect_no_cap() {
+    name=$1
+    : >"$T/args"
+    : >"$T/stderr"
+    run start
+    line=$(tail -n 1 "$T/args")
+    case "$line" in
+        *--vad-max-active-ms*)
+            echo "FAIL $name: recorded: $line" >&2
+            cat "$T/stderr" >&2
+            exit 1
+            ;;
+    esac
+    run stop
+    echo "waked init vad cap: $name"
+}
+
 rm -f "$T/vad-max-active-ms"
-expect_cap "no file runs the default cap" 8000
+expect_no_cap "no file and no environment leaves the build default alone"
 
 echo 6000 >"$T/vad-max-active-ms"
 expect_cap "a file value is passed through" 6000
 
 : >"$T/stderr"
 echo junk >"$T/vad-max-active-ms"
-expect_cap "a junk file falls back to the default cap" 8000
+expect_no_cap "a junk file falls back to the build default"
 grep -q "unreadable VAD active cap" "$T/stderr" || {
-    echo "FAIL a junk file falls back to the default cap: no fallback line" >&2
+    echo "FAIL a junk file falls back to the build default: no fallback line" >&2
+    cat "$T/stderr" >&2
+    exit 1
+}
+
+: >"$T/vad-max-active-ms"
+expect_no_cap "an empty file leaves the build default alone"
+grep -q "empty VAD active cap" "$T/stderr" || {
+    echo "FAIL an empty file leaves the build default alone: no empty-value line" >&2
     cat "$T/stderr" >&2
     exit 1
 }

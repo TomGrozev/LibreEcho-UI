@@ -72,12 +72,12 @@ VAD_FLOOR_MAX=1024
 VAD_FLOOR_RMS=${VAD_FLOOR_RMS:-$VAD_FLOOR_DEFAULT}
 # The daemon refuses a cap it does not accept and exits, taking the wake word
 # with it, so the ceiling here is exactly what it accepts
-# (LE_VOICE_VAD_ACTIVE_CEILING_MS). The environment, sourced from
-# /etc/default/libreecho-waked, overrides the default; the file is still read
-# at start and wins over the environment.
-VAD_MAX_ACTIVE_MS_DEFAULT=8000
+# (LE_VOICE_VAD_MAX_ACTIVE_MS). The environment, sourced from
+# /etc/default/libreecho-waked, sets the cap; the file is still read at start
+# and wins over the environment. Empty means unset: waked's own compiled
+# default then stands.
 VAD_MAX_ACTIVE_MS_MAX=60000
-VAD_MAX_ACTIVE_MS=${VAD_MAX_ACTIVE_MS:-$VAD_MAX_ACTIVE_MS_DEFAULT}
+VAD_MAX_ACTIVE_MS=${VAD_MAX_ACTIVE_MS:-}
 
 mount_runtime() {
     [ -f "$PAYLOAD" ] || {
@@ -241,24 +241,34 @@ start_service() {
     fi
     if [ -r "$VAD_MAX_ACTIVE_MS_FILE" ]; then
         VAD_MAX_ACTIVE_MS=$(sed -n '1p' "$VAD_MAX_ACTIVE_MS_FILE")
+        [ -n "$VAD_MAX_ACTIVE_MS" ] ||
+            echo "libreecho-waked: empty VAD active cap in $VAD_MAX_ACTIVE_MS_FILE; using the built-in default" >&2
     fi
-    # Same fail-safe as the VAD floor, for the same reason: a bad cap must
-    # never cost the device its wake word, so fall back on junk and clamp when
-    # out of range.
+    # The flag travels only when the unit actually sets a value. waked ships in
+    # the wake feature squashfs while this script arrives by OTA, so an older
+    # waked rejects the flag, exits, and leaves the device with no wake word on
+    # every boot, the same skew as VAD_FLOOR_MAX above. An unset cap is left to
+    # the build default; a set one still fails safe, falling back on junk and
+    # clamping out of range.
+    VAD_MAX_ACTIVE_MS_ARG=""
     case "$VAD_MAX_ACTIVE_MS" in
-        *[!0-9]*|'')
-            echo "libreecho-waked: unreadable VAD active cap '$VAD_MAX_ACTIVE_MS'; using $VAD_MAX_ACTIVE_MS_DEFAULT" >&2
-            VAD_MAX_ACTIVE_MS=$VAD_MAX_ACTIVE_MS_DEFAULT
+        '')
+            ;;
+        *[!0-9]*)
+            echo "libreecho-waked: unreadable VAD active cap '$VAD_MAX_ACTIVE_MS'; using the built-in default" >&2
+            ;;
+        *)
+            if [ "$VAD_MAX_ACTIVE_MS" -lt 1 ]; then
+                echo "libreecho-waked: VAD active cap below 1 ms; using 1" >&2
+                VAD_MAX_ACTIVE_MS=1
+            fi
+            if [ "$VAD_MAX_ACTIVE_MS" -gt "$VAD_MAX_ACTIVE_MS_MAX" ]; then
+                echo "libreecho-waked: VAD active cap above $VAD_MAX_ACTIVE_MS_MAX ms; clamping" >&2
+                VAD_MAX_ACTIVE_MS=$VAD_MAX_ACTIVE_MS_MAX
+            fi
+            VAD_MAX_ACTIVE_MS_ARG="--vad-max-active-ms $VAD_MAX_ACTIVE_MS"
             ;;
     esac
-    if [ "$VAD_MAX_ACTIVE_MS" -lt 1 ]; then
-        echo "libreecho-waked: VAD active cap below 1 ms; using 1" >&2
-        VAD_MAX_ACTIVE_MS=1
-    fi
-    if [ "$VAD_MAX_ACTIVE_MS" -gt "$VAD_MAX_ACTIVE_MS_MAX" ]; then
-        echo "libreecho-waked: VAD active cap above $VAD_MAX_ACTIVE_MS_MAX ms; clamping" >&2
-        VAD_MAX_ACTIVE_MS=$VAD_MAX_ACTIVE_MS_MAX
-    fi
     # Same fail-safe as the VAD floor: a bad value must not cost the device
     # its wake word, so anything other than a literal 0 leaves AEC enabled.
     AEC_REFERENCE_ARG="--reference-socket $REFERENCE_SOCKET"
@@ -294,7 +304,7 @@ start_service() {
         SECOND_ARG="--second-model-dir $SECOND_MODEL_ROOT"
         model_note "listening for a second wake word from $SECOND_MODEL_ROOT"
     fi
-    ARGS=${ARGS:---foreground --socket $SOCKET --mic-socket $MIC_SOCKET $AEC_REFERENCE_ARG --model-dir $MODEL_ROOT --wake-threads 1 --vad-floor-rms $VAD_FLOOR_RMS --vad-max-active-ms $VAD_MAX_ACTIVE_MS $DUMP_ARG $SECOND_ARG}
+    ARGS=${ARGS:---foreground --socket $SOCKET --mic-socket $MIC_SOCKET $AEC_REFERENCE_ARG --model-dir $MODEL_ROOT --wake-threads 1 --vad-floor-rms $VAD_FLOOR_RMS $VAD_MAX_ACTIVE_MS_ARG $DUMP_ARG $SECOND_ARG}
     launch_daemon
     # waked exits at startup when it cannot load its models. Only a custom
     # model gets this check, and a failure restarts on the stock model.
