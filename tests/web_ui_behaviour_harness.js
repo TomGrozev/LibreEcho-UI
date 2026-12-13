@@ -169,40 +169,64 @@ function parseQuery(query) {
 function voiceLogStamp(id) {
     return new Date(Date.UTC(2026, 8, 30, 21, 0, id)).toISOString().replace(/\.000Z$/, '+00:00');
 }
+/* Page records are summaries: no steps, wake or home_assistant. */
+const VOICE_LOG_LONG_PREVIEW = 'turn on the lamp in the living room and then set it to a warm white at about forty percent please, thanks a lot';
 function voiceLogTurns() {
+    const summary = (id, path, status, preview, kind = 'wake') => ({
+        id, conversation_id: id, turn_index: 0, kind, path, request_id: 'req-' + id,
+        timestamp: voiceLogStamp(id), status, transcript_preview: preview, response_preview: '',
+        transcript_truncated: false, response_truncated: false,
+        transcript_length: preview.length, response_length: 0, error: null, history_generation: 1
+    });
     return [
-        { id: 12, timestamp: voiceLogStamp(12), path: 'local', status: 'completed',
-          transcript_preview: 'turn on the lamp', scores: { speaker: 'Alice' } },
-        { id: 11, timestamp: voiceLogStamp(11), path: 'home_assistant', status: 'completed',
-          transcript_preview: 'pause the music', scores: { speaker: 'Alice' } },
-        { id: 10, timestamp: voiceLogStamp(10), path: 'local', status: 'rejected',
-          transcript_preview: '', scores: { speaker: '' } },
-        { id: 9, timestamp: voiceLogStamp(9), path: 'local', status: 'self_wake',
-          transcript_preview: '', scores: { speaker: '' } },
-        { id: 8, timestamp: voiceLogStamp(8), path: 'home_assistant', status: 'stt_failed',
-          transcript_preview: '', scores: { speaker: '' } }
+        summary(12, 'local', 'completed', VOICE_LOG_LONG_PREVIEW),
+        summary(11, 'home_assistant', 'completed', 'pause the music'),
+        summary(10, 'local', 'rejected', ''),
+        summary(9, 'local', 'self_wake', ''),
+        summary(8, 'home_assistant', 'stt_failed', '')
     ];
+}
+function voiceLogDetail(id, path, status, extra) {
+    return Object.assign({
+        id, conversation_id: id, turn_index: 0, kind: 'wake', path, request_id: 'req-' + id,
+        timestamp: voiceLogStamp(id), status, transcript: '', response: '',
+        transcript_truncated: false, response_truncated: false, transcript_length: 0, response_length: 0,
+        error: null, audio: false, history_generation: 1, home_assistant: null
+    }, extra);
 }
 function voiceLogDetails() {
     return {
-        12: {
-            id: 12, status: 'completed', path: 'local', kind: 'wake', timestamp: voiceLogStamp(12), audio: true,
+        12: voiceLogDetail(12, 'local', 'completed', {
+            audio: true,
             steps: {
-                wake_ms: 0, capture_start_ms: 120, second_stage_ms: 340, end_of_speech_ms: 900,
-                transcript_ms: 1200, first_reply_audio_ms: 1800, end_of_playback_ms: 4200
+                wake_ms: 0, capture_start_ms: 0, speech_start_ms: null, end_of_speech_ms: 640,
+                transcript_ms: 1240, assistant_start_ms: 1260, assistant_end_ms: 1810,
+                first_reply_audio_ms: 2050, end_of_playback_ms: 4200
             },
-            scores: {
-                first_stage: 0.82, first_stage_threshold: 0.6,
-                second_stage: 0.71, second_stage_threshold: 0.55, second_stage_verdict: 'pass',
-                speaker: 'Alice', speaker_score: 0.66, speaker_threshold: 0.5,
-                speaker_outcome: 'known', playback_active: false
+            wake: { word: 'alexa', score: 0.973, cutoff: 0.85, playback_active: false, pre_roll_ms: 0 },
+            transcript: '<b>hello</b> turn on the lamp', response: 'hi & bye',
+            transcript_length: 29, response_length: 8
+        }),
+        11: voiceLogDetail(11, 'home_assistant', 'completed', {
+            steps: {
+                wake_ms: 0, capture_start_ms: 180, speech_start_ms: 420, end_of_speech_ms: 1530,
+                transcript_ms: 1890, assistant_start_ms: 1900, assistant_end_ms: 2310,
+                first_reply_audio_ms: 2480, end_of_playback_ms: 3900
             },
-            transcript: '<b>hello</b> turn on the lamp', response: 'hi & bye'
-        },
-        11: {
-            id: 11, status: 'completed', path: 'home_assistant', timestamp: voiceLogStamp(11), audio: false,
-            steps: {}, scores: {}, transcript: 'pause the music', response: 'paused'
-        }
+            wake: { word: 'okay_nabu', score: null, cutoff: null, playback_active: true, pre_roll_ms: 200 },
+            home_assistant: { conversation_id: '01JABCXYZ', continue_conversation: true, streamed_reply: true, error_code: null },
+            transcript: 'pause the music', response: 'paused', transcript_length: 15, response_length: 6
+        }),
+        8: voiceLogDetail(8, 'home_assistant', 'stt_failed', {
+            steps: {
+                wake_ms: 0, capture_start_ms: 150, speech_start_ms: null, end_of_speech_ms: 2900,
+                transcript_ms: null, assistant_start_ms: null, assistant_end_ms: null,
+                first_reply_audio_ms: null, end_of_playback_ms: null
+            },
+            wake: { word: 'button', score: 1, cutoff: null, playback_active: false, pre_roll_ms: 200 },
+            home_assistant: { conversation_id: null, continue_conversation: false, streamed_reply: false, error_code: 'stt-no-text-recognized' },
+            error: 'speech recognition failed'
+        })
     };
 }
 function voiceLogSettingsFixture(device) {
@@ -226,6 +250,27 @@ function voiceLogHarness() {
     listEl.rows = [];
     let listHtml = '';
 
+    /* A fake <details> per data-open-key in the row's detail HTML, kept across
+       reads so a test can open one and fire its toggle listener. */
+    function fakeDetails(detail) {
+        const found = [];
+        const re = /<details[^>]*data-open-key="([^"]+)"([^>]*)>/g;
+        let m;
+        while ((m = re.exec(detail.innerHTML))) {
+            const key = m[1];
+            if (!detail.sections.has(key) || detail.sections.get(key).html !== detail.innerHTML) {
+                const listeners = [];
+                detail.sections.set(key, {
+                    html: detail.innerHTML, open: / open/.test(m[2]), listeners,
+                    getAttribute: name => name === 'data-open-key' ? key : null,
+                    addEventListener: (type, fn) => { if (type === 'toggle') listeners.push(fn); },
+                    setOpen(value) { this.open = value; listeners.forEach(fn => fn()); }
+                });
+            }
+            found.push(detail.sections.get(key));
+        }
+        return found;
+    }
     function makeRow(id, open) {
         const button = makeCtxEl('open-' + id);
         button.dataset = { id };
@@ -236,12 +281,15 @@ function voiceLogHarness() {
         const audioBox = makeCtxEl('audio-' + id);
         const detail = makeCtxEl('detail-' + id);
         detail.hidden = !open;
+        detail.sections = new Map();
         detail.querySelector = selector =>
             selector === '[data-voice-audio]' ? (detail.innerHTML.includes('data-voice-audio') ? player : null)
             : selector === '[data-voice-download]' ? (detail.innerHTML.includes('data-voice-download') ? link : null)
             : selector === '.voice-detail-audio' ? audioBox : null;
+        detail.querySelectorAll = selector => selector === 'details[data-open-key]' ? fakeDetails(detail) : [];
         return {
             dataset: { id }, body: detail, button, player, link,
+            section: key => fakeDetails(detail).find(el => el.getAttribute('data-open-key') === key),
             querySelector: selector => selector === '.voice-log-open' ? button
                 : selector === '.voice-detail-body' ? detail : null
         };
@@ -367,8 +415,9 @@ async function voiceLogScenario() {
         h.element('voice-log-path').value === '' && h.element('voice-log-status').value === '' &&
         h.element('voice-log-wakes').checked === false);
     check('the list is newest first', html.indexOf('data-id="12"') < html.indexOf('data-id="11"'), html);
-    check('rows show path, status, speaker and preview', html.includes('Home Assistant') &&
-        html.includes('completed') && html.includes('Alice') && html.includes('turn on the lamp'), html);
+    check('rows show path, status and the long preview', html.includes('Home Assistant') &&
+        html.includes('completed') && html.includes(VOICE_LOG_LONG_PREVIEW), html);
+    check('rows carry no speaker label', !/speaker/i.test(html), html);
     check('rejected and self-wakes are hidden by default',
         !/data-id="10"/.test(html) && !/data-id="9"/.test(html), html);
     check('the filtered total is shown', html.includes('3 turns'),
@@ -408,32 +457,92 @@ async function voiceLogScenario() {
     await row12.button.onclick();
     check('opening a row fetches its detail once', h.device.detailCalls['12'] === 1, h.device.detailCalls);
     let detail = row12.body.innerHTML;
-    check('the detail shows a vertical timeline with step times',
-        detail.includes('voice-timeline') && detail.includes('120 ms') && detail.includes('4200 ms'), detail);
-    check('scores sit next to their thresholds', detail.includes('0.82 / 0.60') &&
-        detail.includes('0.71 / 0.55') && detail.includes('pass') && detail.includes('0.66 / 0.50'), detail);
+    check('the detail shows a vertical timeline of expandable steps',
+        detail.includes('voice-timeline') && detail.includes('<details data-open-key="wake_ms">') &&
+        detail.includes('<summary><span class="voice-step-label">Wake word heard</span>'), detail);
+    check('times under a second read in ms with the exact ms on hover',
+        detail.includes('<span class="voice-time" title="640 ms">640 ms</span>'), detail);
+    check('times from a second read in seconds with two decimals',
+        detail.includes('<span class="voice-time" title="1240 ms">1.24 s</span>') &&
+        detail.includes('<span class="voice-time" title="4200 ms">4.20 s</span>'), detail);
+    check('a step shows the time since the previous measured step',
+        detail.includes('<dt>Since transcript ready</dt><dd><span class="voice-time" title="20 ms">20 ms</span>'), detail);
+    check('the phase summary adds up measured steps',
+        detail.includes('Listening <span class="voice-time" title="640 ms">640 ms</span>') &&
+        detail.includes('Understanding <span class="voice-time" title="1410 ms">1.41 s</span>') &&
+        detail.includes('Replying <span class="voice-time" title="2150 ms">2.15 s</span>'), detail);
+    check('the local timeline uses local wording and skips the unmeasured speech start',
+        detail.includes('>Listening</span>') && detail.includes('>Assistant working</span>') &&
+        !detail.includes('data-open-key="speech_start_ms"'), detail);
+    check('the wake confidence sits next to its cutoff', detail.includes('0.97, needs 0.85'), detail);
+    check('a local turn has no Home Assistant section', !detail.includes('<h4>Home Assistant</h4>'), detail);
+    check('technical details start collapsed',
+        detail.includes('<details class="voice-tech" data-open-key="technical"><summary>Technical details</summary>') &&
+        detail.includes('req-12'), detail);
     check('the transcript and reply are escaped and shown', detail.includes('&lt;b&gt;hello&lt;/b&gt;') &&
         !detail.includes('<b>hello</b>') && detail.includes('hi &amp; bye'), detail);
     check('the audio player and WAV download are present when audio was kept',
         detail.includes('<audio controls') && detail.includes('Download WAV'), detail);
     check('the player fetched the turn audio route',
         h.audioFetches.some(url => url.endsWith('/assistant/history/12/audio')), h.audioFetches);
-    const noAudio = vm.runInContext('voiceLogDetailHtml', ctx)({ id: 11, audio: false, steps: {}, scores: {} });
+    const detailHtml = vm.runInContext('voiceLogDetailHtml', ctx);
+    const noAudio = detailHtml({ id: 11, audio: false, steps: {} });
     check('a turn without audio says Audio not kept', noAudio.includes('Audio not kept') && !noAudio.includes('<audio'));
+    const ha = detailHtml(h.device.details[11]);
+    check('the Home Assistant timeline names its pipeline steps',
+        ha.includes('>Streaming to Home Assistant</span>') && ha.includes('>Home Assistant processing</span>') &&
+        ha.includes('>Speech detected</span>') && ha.includes('(stt-vad-start)') && ha.includes('(intent-end)'), ha);
+    check('an unreported wake score says Not reported, never 0.00',
+        ha.includes('<dt>Confidence</dt><dd>Not reported</dd>') && !ha.includes('0.00'), ha);
+    check('the pre-roll reads as audio from before the wake word',
+        ha.includes('Includes <span class="voice-time" title="200 ms">200 ms</span> from before the wake word'), ha);
+    check('the Home Assistant section reports conversation, continuation and streaming',
+        ha.includes('<h4>Home Assistant</h4>') && ha.includes('01JABCXYZ') &&
+        ha.includes('<dt>Continued conversation</dt><dd>Yes</dd>') && ha.includes('<dt>Streamed reply</dt><dd>Yes</dd>') &&
+        ha.includes('<dt>Continue conversation</dt><dd>Yes</dd>') && ha.includes('Streamed while Home Assistant'), ha);
+    const failed = detailHtml(h.device.details[8]);
+    check('the failing step carries the Home Assistant error code',
+        /voice-step-failed"><details data-open-key="transcript_ms">.*?Failed.*?stt-no-text-recognized/.test(failed) &&
+        failed.includes('speech recognition failed'), failed);
+    check('unmeasured steps stay visible as Not reported',
+        failed.includes('voice-step-empty"><details data-open-key="assistant_start_ms">') &&
+        failed.includes('<span class="voice-step-time">Not reported</span>'), failed);
+    check('an action-button wake shows its source and no confidence',
+        failed.includes('<dt>Wake word</dt><dd>Action button</dd>') && !failed.includes('Confidence'), failed);
+    check('no speaker or second-stage wording anywhere',
+        ![html, detail, ha, failed, noAudio].some(text => /speaker|second.stage|verdict/i.test(text)));
 
+    h.row('12').section('wake_ms').setOpen(true);
+    h.row('12').section('technical').setOpen(true);
     const beforeRefresh = h.historyGets().length;
     check('the page schedules its 5 s refresh', await h.runTimer(5000));
     check('the timer refetches the list', h.historyGets().length > beforeRefresh, h.historyGets());
+    check('refresh keeps the open detail without re-fetching it',
+        h.device.detailCalls['12'] === 1 && !h.device.detailCalls['11'], h.device.detailCalls);
+
+    h.device.turns.unshift(Object.assign({}, h.device.turns[0],
+        { id: 13, timestamp: voiceLogStamp(13), transcript_preview: 'what time is it' }));
+    check('a new turn refreshes the list', await h.runTimer(5000) && /data-id="13"/.test(h.listHtml()), h.listHtml());
     check('refresh does not open a row by itself',
         h.rows().filter(row => row.button.ariaExpanded === 'true').map(row => row.dataset.id).join(',') === '12',
         h.rows().map(row => [row.dataset.id, row.button.ariaExpanded]));
-    check('an open row still shows its detail after refresh',
-        h.row('12').body.innerHTML.includes('120 ms') && h.row('12').body.innerHTML.includes('0.82 / 0.60'));
-    check('refresh keeps the open detail without re-fetching it',
-        h.device.detailCalls['12'] === 1 && !h.device.detailCalls['11'], h.device.detailCalls);
+    const redrawn = h.row('12').body.innerHTML;
+    check('an open row still shows its detail after a list rebuild',
+        redrawn.includes('title="640 ms"') && redrawn.includes('0.97, needs 0.85'), redrawn);
+    check('open steps and technical details stay open across the rebuild',
+        redrawn.includes('<details data-open-key="wake_ms" open>') &&
+        redrawn.includes('data-open-key="technical" open>') &&
+        redrawn.includes('<details data-open-key="transcript_ms">'), redrawn);
+    check('the rebuild draws the open row from its cached detail',
+        h.device.detailCalls['12'] === 1, h.device.detailCalls);
     check('refresh does not re-download the kept audio',
         h.audioFetches.filter(url => url.endsWith('/assistant/history/12/audio')).length === 1,
         h.audioFetches);
+    h.row('12').section('wake_ms').setOpen(false);
+    h.device.turns[0].transcript_preview = 'what time is it now';
+    await h.runTimer(5000);
+    check('a closed step stays closed after the next rebuild',
+        h.row('12').body.innerHTML.includes('<details data-open-key="wake_ms">'), h.row('12').body.innerHTML);
 
     ctx.confirm = () => true;
     await h.element('voice-log-clear').onclick();

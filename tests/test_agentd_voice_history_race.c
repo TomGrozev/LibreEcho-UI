@@ -575,6 +575,17 @@ int main(void)
         CHECK(call(socket_path, "voice_history_entry", args,
                    response, sizeof(response)) == 0);
         CHECK(strstr(response, "\"audio\":true") != NULL);
+        /* The local detail: the wake that opened the turn, no Home Assistant
+           side, and only the steps this path measured (a local wake arms the
+           capture, so it starts at the wake and has no separate speech
+           start). */
+        CHECK(strstr(response, "\"path\":\"local\"") != NULL);
+        CHECK(strstr(response, "\"home_assistant\":null") != NULL);
+        CHECK(strstr(response,
+                     "\"wake\":{\"word\":\"mock\",\"score\":0.800,"
+                     "\"cutoff\":null,") != NULL);
+        CHECK(strstr(response, "\"capture_start_ms\":0") != NULL);
+        CHECK(strstr(response, "\"speech_start_ms\":null") != NULL);
 
         CHECK(call(socket_path, "voice_log_settings", NULL,
                    response, sizeof(response)) == 0);

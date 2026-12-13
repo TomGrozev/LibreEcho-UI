@@ -190,6 +190,10 @@ struct agent_state {
      * record_voice_turn() puts it in the record instead. */
     uint64_t turn_end_of_playback_ms;
     int turn_playback_end_recorded;
+    /* Absolute monotonic stamps around the assistant request, measured from
+     * the wake when the turn's record is stored. */
+    uint64_t turn_assistant_start_ms;
+    uint64_t turn_assistant_end_ms;
     /* Group a wake and its follow-ups into one conversation.  The build
        advances turn_index per turn and reuses the id for a follow-up. */
     uint64_t current_conversation_id;
@@ -1143,6 +1147,53 @@ static int report_step(const char *args, const char *key, int32_t *out)
     return 0;
 }
 
+/*
+ * An optional numeric reading.  Only a key that carries a number counts as
+ * reported; absent, null or a string leaves the caller's flag clear, and the
+ * detail entry then says null instead of a fabricated zero.  The first hit is
+ * the wire key: strings are JSON-escaped, so a key name cannot hide inside
+ * one.
+ */
+static int report_number(const char *args, const char *key, float *out)
+{
+    char needle[64];
+    const char *p;
+    char *end;
+    double value;
+
+    if (snprintf(needle, sizeof(needle), "\"%s\"", key) >=
+        (int)sizeof(needle))
+        return 0;
+    for (p = strstr(args, needle); p; p = strstr(p + 1, needle)) {
+        /* A quote preceded by a backslash lives inside transcript or reply
+         * text, not in the argument object. */
+        if (p > args && p[-1] == '\\')
+            continue;
+        p += strlen(needle);
+        while (*p == ' ' || *p == '\t' || *p == ':')
+            ++p;
+        if (*p == '"' || *p == 'n')
+            continue;
+        errno = 0;
+        value = strtod(p, &end);
+        if (errno || end == p || value != value)
+            continue;
+        *out = (float)value;
+        return 1;
+    }
+    return 0;
+}
+
+/* An optional 0/1 flag: absent or null leaves it clear. */
+static void report_flag(const char *args, const char *key, int *out)
+{
+    long long value;
+
+    *out = 0;
+    if (json_get_int64(args, key, &value) == 1 && value != 0)
+        *out = 1;
+}
+
 static int ha_voice_status(const char *name)
 {
     if (!strcmp(name, "completed"))
@@ -1183,10 +1234,11 @@ static int command_voice_log_report(struct agent_state *state, const char *args,
     struct le_voice_turn_record record;
     struct le_voice_log_steps steps;
     char ha[64], status_name[24], error[LE_VOICE_HISTORY_REASON_MAX * 2U];
+    char word[LE_ADAPTER_MSG_MAX], ha_code[LE_ADAPTER_MSG_MAX];
     char transcript[LE_ADAPTER_MSG_MAX], response[LE_ADAPTER_MSG_MAX];
     char body[64];
     uint64_t generation;
-    long long continued = 0;
+    long long continued = 0, pre_roll = 0;
     unsigned long long added_id = 0;
     int status, entry = -1, added;
 
@@ -1208,18 +1260,25 @@ static int command_voice_log_report(struct agent_state *state, const char *args,
     if (!le_voice_turn_status_valid(status))
         return respond(client_fd, id, 0, "status is not a known turn status");
     error[0] = '\0';
+    word[0] = '\0';
+    ha_code[0] = '\0';
     transcript[0] = '\0';
     response[0] = '\0';
     if (json_get_string(args, "error", error, sizeof(error)) < 0 ||
+        json_get_string(args, "wake_word", word, sizeof(word)) < 0 ||
+        json_get_string(args, "ha_error_code", ha_code,
+                        sizeof(ha_code)) < 0 ||
         json_get_string(args, "transcript", transcript,
                         sizeof(transcript)) < 0 ||
         json_get_string(args, "response", response, sizeof(response)) < 0)
         return respond(client_fd, id, 0, "voice log report text is malformed");
     if (report_step(args, "wake_ms", &steps.wake_ms) ||
         report_step(args, "capture_start_ms", &steps.capture_start_ms) ||
-        report_step(args, "second_stage_ms", &steps.second_stage_ms) ||
+        report_step(args, "speech_start_ms", &steps.speech_start_ms) ||
         report_step(args, "end_of_speech_ms", &steps.end_of_speech_ms) ||
         report_step(args, "transcript_ms", &steps.transcript_ms) ||
+        report_step(args, "assistant_start_ms", &steps.assistant_start_ms) ||
+        report_step(args, "assistant_end_ms", &steps.assistant_end_ms) ||
         report_step(args, "first_reply_audio_ms",
                     &steps.first_reply_audio_ms) ||
         report_step(args, "end_of_playback_ms",
@@ -1228,6 +1287,31 @@ static int command_voice_log_report(struct agent_state *state, const char *args,
 
     memset(&record, 0, sizeof(record));
     record.steps = steps;
+    record.wake.pre_roll_ms = LE_VOICE_STEP_EMPTY;
+    if (json_get_int64(args, "pre_roll_ms", &pre_roll) == 1) {
+        if (pre_roll < 0)
+            pre_roll = 0;
+        if (pre_roll > INT32_MAX)
+            pre_roll = INT32_MAX;
+        record.wake.pre_roll_ms = (int32_t)pre_roll;
+    }
+    record.wake.score_reported =
+        report_number(args, "wake_score", &record.wake.score);
+    record.wake.cutoff_reported =
+        report_number(args, "wake_cutoff", &record.wake.cutoff);
+    report_flag(args, "playback_active", &record.wake.playback_active);
+    le_voice_history_copy_text(record.wake.word, sizeof(record.wake.word),
+                               word, NULL);
+    le_voice_history_copy_text(record.home_assistant.conversation_id,
+                               sizeof(record.home_assistant.conversation_id),
+                               ha, NULL);
+    le_voice_history_copy_text(record.home_assistant.error_code,
+                               sizeof(record.home_assistant.error_code),
+                               ha_code, NULL);
+    report_flag(args, "continue_conversation",
+                &record.home_assistant.continue_conversation);
+    report_flag(args, "streamed_reply",
+                &record.home_assistant.streamed_reply);
     record.path = LE_VOICE_PATH_HOME_ASSISTANT;
     record.kind = continued ? LE_VOICE_TURN_FOLLOW_UP : LE_VOICE_TURN_WAKE;
     record.status = status;
@@ -1870,9 +1954,13 @@ static int generate_response(struct agent_state *state,
     state->first_text_ms = 0;
     state->first_announce_ms = 0;
     state->first_pcm_ms = 0;
+    /* The request starts now; the record measures it from the wake. This is
+       not turn_started_ms: that is the latency baseline, which a caller may
+       set before the wake to attribute recognition work to the turn. */
+    state->turn_assistant_start_ms = monotonic_milliseconds();
     snprintf(state->turn_request_id,
              sizeof(state->turn_request_id), "%llu",
-             (unsigned long long)monotonic_milliseconds());
+             (unsigned long long)state->turn_assistant_start_ms);
     pthread_mutex_unlock(&state->metrics_mutex);
     (void)unlink(state->tts_first_pcm_file);
     memset(&response, 0, sizeof(response));
@@ -1925,6 +2013,7 @@ static int generate_response(struct agent_state *state,
     }
     memcpy(full_text, stream.full_text, stream.used + 1);
     pthread_mutex_lock(&state->metrics_mutex);
+    state->turn_assistant_end_ms = monotonic_milliseconds();
     ++state->completed_turns;
     pthread_mutex_unlock(&state->metrics_mutex);
     return 0;
@@ -2406,11 +2495,28 @@ static void empty_steps(struct le_voice_log_steps *steps)
 {
     steps->wake_ms = LE_VOICE_STEP_EMPTY;
     steps->capture_start_ms = LE_VOICE_STEP_EMPTY;
-    steps->second_stage_ms = LE_VOICE_STEP_EMPTY;
+    steps->speech_start_ms = LE_VOICE_STEP_EMPTY;
     steps->end_of_speech_ms = LE_VOICE_STEP_EMPTY;
     steps->transcript_ms = LE_VOICE_STEP_EMPTY;
+    steps->assistant_start_ms = LE_VOICE_STEP_EMPTY;
+    steps->assistant_end_ms = LE_VOICE_STEP_EMPTY;
     steps->first_reply_audio_ms = LE_VOICE_STEP_EMPTY;
     steps->end_of_playback_ms = LE_VOICE_STEP_EMPTY;
+}
+
+/* Copy the local wake into its history form.  Readings waked did not report
+ * keep their flag clear so the detail entry says null, never zero. */
+static void record_wake(struct le_voice_log_wake *log,
+                        const struct le_voice_wake *wake)
+{
+    snprintf(log->word, sizeof(log->word), "%s", wake->model);
+    log->score_reported = wake->score_reported;
+    log->score = wake->score;
+    log->cutoff_reported = wake->cutoff_reported;
+    log->cutoff = wake->cutoff;
+    log->playback_active = wake->playback_active;
+    /* Local capture starts at the wake, so no pre-roll is carried. */
+    log->pre_roll_ms = 0;
 }
 
 static int32_t step_from_u64(uint64_t ms)
@@ -2587,13 +2693,17 @@ static void record_voice_turn(struct agent_state *state, int status,
     /* A local wake arms the capture, so its own zero is the wake instant. */
     record.steps.wake_ms = 0;
     record.steps.capture_start_ms = 0;
-    if (state->turn_wake_valid) {
-        record.scores.first_stage = state->turn_wake.score;
-        /* waked sends no threshold yet; it stays zero until it does. */
-        record.scores.first_stage_threshold = 0;
-        record.scores.playback_active = state->turn_wake.playback_active;
-    }
+    if (state->turn_wake_valid)
+        record_wake(&record.wake, &state->turn_wake);
     /* Every positive step is measured from the turn's wake. */
+    if (state->turn_assistant_start_ms && begin_ms &&
+        state->turn_assistant_start_ms >= begin_ms)
+        record.steps.assistant_start_ms =
+            step_from_u64(state->turn_assistant_start_ms - begin_ms);
+    if (state->turn_assistant_end_ms && begin_ms &&
+        state->turn_assistant_end_ms >= begin_ms)
+        record.steps.assistant_end_ms =
+            step_from_u64(state->turn_assistant_end_ms - begin_ms);
     if (turn && turn->endpoint_ms && begin_ms &&
         turn->endpoint_ms >= begin_ms)
         record.steps.end_of_speech_ms =
@@ -2673,6 +2783,8 @@ static void voice_turn_begin(void *context, const struct le_voice_wake *wake)
     state->turn_wake_valid = 1;
     state->turn_end_of_playback_ms = 0;
     state->turn_playback_end_recorded = 0;
+    state->turn_assistant_start_ms = 0;
+    state->turn_assistant_end_ms = 0;
     /* A new turn owns fresh audio and a fresh record: whatever was still
      * waiting belongs to a turn that never completed. */
     turn_audio_discard_pending(state);
@@ -2705,10 +2817,9 @@ static void voice_outcome(void *context,
     record.steps.wake_ms = 0;
     record.steps.capture_start_ms = 0;
     record.steps.transcript_ms = step_from_u64(outcome->stt_total_ms);
-    /* A failed wake still shows the first-stage score that opened it. */
-    record.scores.first_stage = outcome->wake.score;
-    record.scores.first_stage_threshold = 0;   /* waked sends none yet */
-    record.scores.playback_active = outcome->wake.playback_active;
+    /* A failed wake still shows the wake word, score and cutoff that opened
+     * it; a reading the device did not report stays null. */
+    record_wake(&record.wake, &outcome->wake);
     pthread_mutex_lock(&state->metrics_mutex);
     assign_conversation(state, &record, outcome->follow_up);
     /*

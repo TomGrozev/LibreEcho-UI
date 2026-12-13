@@ -187,6 +187,44 @@ While it is off (the default) the device info reports
 scanner for the device, a Bluetooth subscribe request is ignored, and
 `esphomed` never asks `btd` to scan.
 
+## Voice log
+
+`agentd` running with `--voice-log-only` owns the voice log. `esphomed` reports
+each Home Assistant turn to it with the `voice_log_report` command: the clear
+generation, Home Assistant's conversation id, whether the turn continues a
+conversation, the status, an optional reason, the transcript and reply, the
+nine steps, the wake word, score and cutoff, whether a reply was playing at the
+wake, the pre-roll, and Home Assistant's own `continue_conversation`,
+`streamed_reply` and error code. A value the device did not report is sent as
+`null`, never as zero. Home Assistant's free-text error message is never read
+or stored; only its machine code is kept, reduced to letters, digits, `.`, `-`
+and `_`.
+
+The nine steps are milliseconds after the wake and are never negative:
+
+- `wake_ms` is 0, the reference point.
+- `capture_start_ms` is when Home Assistant accepted the run (its response to
+  `voice_start`) and the device began streaming the command. Locally the wake
+  itself arms capture, so that value is a measured 0 instead.
+- `speech_start_ms` is the start of speech as Home Assistant's voice activity
+  detection reports it. The local path does not measure speech onset and
+  reports `null`.
+- `end_of_speech_ms` is Home Assistant's end of speech; locally it is the
+  pipeline's own endpoint.
+- `transcript_ms` is when the transcript arrived.
+- `assistant_start_ms` and `assistant_end_ms` bracket Home Assistant's intent
+  handling; locally they are the stamps around the LLM request.
+- `first_reply_audio_ms` is when the first reply audio reached playback.
+- `end_of_playback_ms` is when playback finished.
+
+The record also carries a `wake` object (`word`, `score`, `cutoff`,
+`playback_active`, `pre_roll_ms`) and a `home_assistant` object
+(`conversation_id`, `continue_conversation`, `streamed_reply`, `error_code`),
+which is null for a local turn. On the Home Assistant path a burst capture
+rewinds over the microphone ring, so `pre_roll_ms` is the audio from before the
+wake word that was actually included in the command. Home Assistant reports no
+detection score, so `score` and `cutoff` are null there.
+
 ## Protocol contract
 
 The reviewed interoperability baseline is Home Assistant **2026.9.4**, which

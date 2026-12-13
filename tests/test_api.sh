@@ -34,12 +34,16 @@ expect "$(curl -fsS "$URL/api/v1")" '"swagger":"/swagger.html"'
 latency=$(curl -fsS "$URL/api/v1/assistant/latency")
 printf '%s' "$latency" | jq -e '.ok and .data.history_generation == 1 and (.data.turns | length == 1) and .data.turns[0].first_pcm_ms == 3100' >/dev/null
 history=$(curl -fsS "$URL/api/v1/assistant/history")
-printf '%s' "$history" | jq -e '.ok and .data.capacity == 50 and .data.text_window == 10 and .data.total == 2 and .data.offset == 0 and .data.next_offset == 0 and .data.history_generation == 3 and (.data.turns | length == 2) and .data.turns[0].id == 4242 and (.data.turns[0].conversation_id | type == "number") and .data.turns[0].turn_index == 0 and .data.turns[0].kind == "wake" and .data.turns[0].path == "local" and (.data.turns[0].steps | type == "object") and (.data.turns[0].scores | type == "object") and (.data.turns[0].transcript_preview | type == "string") and (.data.turns[0].response_preview | type == "string")' >/dev/null
+printf '%s' "$history" | jq -e '.ok and .data.capacity == 50 and .data.text_window == 10 and .data.total == 2 and .data.offset == 0 and .data.next_offset == 0 and .data.history_generation == 3 and (.data.turns | length == 2) and .data.turns[0].id == 4242 and (.data.turns[0].conversation_id | type == "number") and .data.turns[0].turn_index == 0 and .data.turns[0].kind == "wake" and .data.turns[0].path == "local" and (.data.turns[1].path == "home_assistant") and ([.data.turns[] | has("steps") or has("wake") or has("home_assistant")] | any | not) and (.data.turns[0].transcript_preview | type == "string" and length > 24) and (.data.turns[0].response_preview | type == "string" and length > 0) and (.data.turns[0].transcript_length | type == "number")' >/dev/null
 # The paged collection forwards ?offset=N to agentd; the mock echoes it back.
 curl -fsS "$URL/api/v1/assistant/history?offset=2" | jq -e '.ok and .data.offset == 2 and .data.total == 2 and .data.next_offset == 0 and (.data.turns | length == 0)' >/dev/null
 code=$(curl -sS -o /tmp/le-voice-offset-invalid.out -w '%{http_code}' "$URL/api/v1/assistant/history?offset=abc")
 [ "$code" = 400 ]
-curl -fsS "$URL/api/v1/assistant/history/4242" | jq -e '.ok and .data.id == 4242 and (.data.transcript | type == "string")' >/dev/null
+# The detail entry carries the nine steps, the wake readings and Home
+# Assistant's side of the turn; a local turn's home_assistant is null.
+curl -fsS "$URL/api/v1/assistant/history/4242" | jq -e '.ok and .data.id == 4242 and (.data.transcript | type == "string") and (.data.steps | keys == ["assistant_end_ms","assistant_start_ms","capture_start_ms","end_of_playback_ms","end_of_speech_ms","first_reply_audio_ms","speech_start_ms","transcript_ms","wake_ms"]) and .data.steps.wake_ms == 0 and .data.steps.capture_start_ms == 0 and .data.steps.speech_start_ms == null and (.data.wake | type == "object") and .data.wake.score == 0.874 and .data.wake.pre_roll_ms == 0 and .data.home_assistant == null and (.data.audio | type == "boolean")' >/dev/null
+# Home Assistant reports no score or cutoff: those stay null, never zero.
+curl -fsS "$URL/api/v1/assistant/history/4241" | jq -e '.ok and .data.path == "home_assistant" and .data.home_assistant.conversation_id == "01J8W3K4Q7" and .data.home_assistant.streamed_reply == true and .data.wake.score == null and .data.wake.cutoff == null and .data.wake.pre_roll_ms == 1480' >/dev/null
 code=$(curl -sS -o /tmp/le-voice-entry-unknown.out -w '%{http_code}' "$URL/api/v1/assistant/history/999")
 [ "$code" = 404 ]
 code=$(curl -sS -o /tmp/le-live-get.out -w '%{http_code}' "$URL/api/v1/live")

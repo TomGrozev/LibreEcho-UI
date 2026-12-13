@@ -13,8 +13,8 @@
  * time.
  *
  * Fifty turns are kept, grouped by conversation.  Only the newest ten retain
- * their text: older records keep their metadata (ids, status, steps, scores)
- * but their transcript and response are scrubbed as soon as they leave that
+ * their text: older records keep their metadata (ids, status, steps, wake) but
+ * their transcript and response are scrubbed as soon as they leave that
  * window.
  *
  * The status vocabulary is shared with the voice pipeline so a turn reported
@@ -28,8 +28,7 @@
 #define LE_VOICE_HISTORY_CAPACITY 50U
 /* Only the newest turns keep their text; older metadata survives the scrub. */
 #define LE_VOICE_HISTORY_TEXT_WINDOW 10U
-#define LE_VOICE_HISTORY_SPEAKER_MAX 48U
-/* A step that was never measured; serialized as null. */
+/* A step or a value that was never measured; serialized as null. */
 #define LE_VOICE_STEP_EMPTY INT32_MIN
 /* Canonical bounded text: matches the live pipeline's user/reply limits. */
 #define LE_VOICE_HISTORY_TRANSCRIPT_MAX 768U
@@ -37,17 +36,26 @@
 #define LE_VOICE_HISTORY_TIMESTAMP_MAX 40U
 #define LE_VOICE_HISTORY_REQUEST_ID_MAX 64U
 #define LE_VOICE_HISTORY_REASON_MAX 48U
+/* The waked model id that fired, and Home Assistant's own identifiers. */
+#define LE_VOICE_HISTORY_WAKE_WORD_MAX 48U
+#define LE_VOICE_HISTORY_HA_CONVERSATION_MAX 64U
+#define LE_VOICE_HISTORY_HA_ERROR_CODE_MAX 48U
 /*
  * Wire budget.  A page of full canonical text cannot fit a 4096-byte adapter
- * message, so the collection route exposes a bounded transcript preview plus
- * the reply preview (newest ten only), and the per-record route returns the
- * full bounded text for one record at a time.  The preview is sized so the
- * worst case (every preview character needing a two-byte JSON escape) still
- * fits.
+ * message, so the collection route exposes a bounded preview of each text and
+ * the per-record route returns the full bounded text one record at a time.
+ *
+ * The detail entry is the widest reply: with every string at its bound and
+ * every preview/detail byte escaped the way the writer assumes (two bytes per
+ * byte), its worst case is 4491 bytes at a 1024-byte reply limit, which does
+ * not fit the 4045-byte payload left by the adapter envelope
+ * ({"v":1,"id":<19>,"ok":true,"data":<payload>}\n inside 4096).  The reply
+ * limit is therefore 768, keeping the worst case inside the envelope; the
+ * test pins that it stays there.
  */
-#define LE_VOICE_HISTORY_PREVIEW_CHARS 24U
+#define LE_VOICE_HISTORY_PREVIEW_CHARS 120U
 #define LE_VOICE_HISTORY_DETAIL_TRANSCRIPT_CHARS 512U
-#define LE_VOICE_HISTORY_DETAIL_RESPONSE_CHARS 1024U
+#define LE_VOICE_HISTORY_DETAIL_RESPONSE_CHARS 768U
 
 enum le_voice_turn_status {
     LE_VOICE_TURN_NONE = 0,
@@ -72,50 +80,56 @@ enum le_voice_log_path {
     LE_VOICE_PATH_HOME_ASSISTANT
 };
 
-enum le_voice_verify_verdict {
-    LE_VOICE_VERDICT_NONE = 0,
-    LE_VOICE_VERDICT_PASS,
-    LE_VOICE_VERDICT_REJECT
-};
-
-enum le_voice_speaker_outcome {
-    LE_VOICE_SPEAKER_UNKNOWN = 0,
-    LE_VOICE_SPEAKER_UNCERTAIN,
-    LE_VOICE_SPEAKER_KNOWN
-};
-
-/* Named stages so callers do not index le_voice_log_steps directly. */
+/* Named stages so callers do not index le_voice_log_steps directly.  Every
+ * value is milliseconds after the wake and never negative. */
 enum le_voice_log_step {
     LE_VOICE_STEP_WAKE = 0,
     LE_VOICE_STEP_CAPTURE_START,
-    LE_VOICE_STEP_SECOND_STAGE,
+    LE_VOICE_STEP_SPEECH_START,
     LE_VOICE_STEP_END_OF_SPEECH,
     LE_VOICE_STEP_TRANSCRIPT,
+    LE_VOICE_STEP_ASSISTANT_START,
+    LE_VOICE_STEP_ASSISTANT_END,
     LE_VOICE_STEP_FIRST_REPLY_AUDIO,
     LE_VOICE_STEP_END_OF_PLAYBACK
 };
 
 struct le_voice_log_steps {
     int32_t wake_ms;              /* 0 for a turn that started at the wake */
-    int32_t capture_start_ms;     /* negative when capture started before the wake */
-    int32_t second_stage_ms;
+    int32_t capture_start_ms;     /* when command audio really began */
+    int32_t speech_start_ms;
     int32_t end_of_speech_ms;
     int32_t transcript_ms;
+    int32_t assistant_start_ms;
+    int32_t assistant_end_ms;
     int32_t first_reply_audio_ms;
     int32_t end_of_playback_ms;
 };
 
-struct le_voice_log_scores {
-    float first_stage;
-    float first_stage_threshold;
-    float second_stage;
-    float second_stage_threshold;
-    int second_stage_verdict;     /* enum le_voice_verify_verdict */
-    char speaker[LE_VOICE_HISTORY_SPEAKER_MAX];
-    float speaker_score;
-    float speaker_threshold;
-    int speaker_outcome;          /* enum le_voice_speaker_outcome */
-    int playback_active;          /* first-stage wake happened during playback */
+/*
+ * The wake that opened the turn.  A reading the device never reported keeps
+ * its *_reported flag clear and is serialized as null, never as zero: the
+ * Home Assistant path reports no score, and a follow-up turn has no wake.
+ */
+struct le_voice_log_wake {
+    char word[LE_VOICE_HISTORY_WAKE_WORD_MAX + 1U];
+    int score_reported;
+    float score;
+    int cutoff_reported;
+    float cutoff;
+    int playback_active;          /* the wake fired while a reply played */
+    int32_t pre_roll_ms;          /* command audio before the wake; EMPTY=null */
+};
+
+/* Home Assistant's side of the turn.  Only meaningful for path
+ * home_assistant; the detail entry is null for a local turn. */
+struct le_voice_log_home_assistant {
+    char conversation_id[LE_VOICE_HISTORY_HA_CONVERSATION_MAX + 1U];
+    int continue_conversation;
+    int streamed_reply;
+    /* HA's fixed error code, sanitized to [A-Za-z0-9_.-]; its free text is
+     * never stored. */
+    char error_code[LE_VOICE_HISTORY_HA_ERROR_CODE_MAX + 1U];
 };
 
 struct le_voice_turn_record {
@@ -129,7 +143,8 @@ struct le_voice_turn_record {
     char request_id[LE_VOICE_HISTORY_REQUEST_ID_MAX]; /* local request or HA run id */
     char timestamp[LE_VOICE_HISTORY_TIMESTAMP_MAX]; /* stable, ISO-8601 */
     struct le_voice_log_steps steps;
-    struct le_voice_log_scores scores;
+    struct le_voice_log_wake wake;
+    struct le_voice_log_home_assistant home_assistant;
     char transcript[LE_VOICE_HISTORY_TRANSCRIPT_MAX];
     char response[LE_VOICE_HISTORY_RESPONSE_MAX];
     int transcript_truncated;
@@ -165,7 +180,8 @@ uint64_t le_voice_history_new_conversation(struct le_voice_history *history);
  * most recent clear), -1 on an invalid status or malformed record.  The record
  * id is assigned here; the caller's id field is ignored.  Timestamp is taken
  * from the record when set, otherwise stamped from the wall clock.  The turn
- * that leaves the newest ten loses its text. */
+ * that leaves the newest ten loses its text.  The Home Assistant error code is
+ * sanitized here, so no other layer has to trust it. */
 int le_voice_history_add(struct le_voice_history *history,
                          unsigned long long generation,
                          const struct le_voice_turn_record *record);
@@ -214,8 +230,8 @@ struct le_voice_history_filter {
 };
 
 /* Paged collection, newest first. offset is the number of newest matching
- * records already returned. Fills whole records (metadata plus bounded
- * transcript and reply previews) until the next one would not fit;
+ * records already returned. Fills whole summary records (metadata plus the
+ * bounded transcript and reply previews) until the next one would not fit;
  * *next_offset is 0 when the last matching record was returned. Returns the
  * body length or -1 when even one record cannot fit. A NULL filter keeps every
  * record, matching the unfiltered page. */

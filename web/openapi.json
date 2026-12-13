@@ -232,7 +232,7 @@
      "Assistant"
     ],
     "summary": "Read one page of the voice-turn history (voice_history)",
-    "description": "Returns a page of the canonical private voice-turn store from agentd, newest first: capacity (50), text_window (10), total, offset, next_offset, history_generation and whole turns with ids, conversation, kind, path, status, steps, scores, transcript_preview and response_preview with their truncation and length fields, and a fixed error reason. Only the newest text_window turns keep text. Pass offset to continue; next_offset is 0 on the last page. Transcripts and replies are RAM-only and cut on UTF-8 codepoint boundaries. The detail entry at /assistant/history/{id} carries the same object with transcript and response in place of the previews. Clients discard cached rows when history_generation changes.",
+    "description": "Returns a page of the canonical private voice-turn store from agentd, newest first: capacity (50), text_window (10), total, offset, next_offset, history_generation and whole turn records with ids, conversation, kind, path, status, transcript_preview and response_preview (each up to 120 characters) with their truncation and length fields, and a fixed error reason. The page record is the summary form: it carries no steps, no wake readings and no home_assistant object. Only the newest text_window turns keep text. Pass offset to continue; next_offset is 0 on the last page. Transcripts and replies are RAM-only and cut on UTF-8 codepoint boundaries. The detail entry at /assistant/history/{id} carries the full transcript and response, the nine steps, the wake readings and Home Assistant's side of the turn. Clients discard cached rows when history_generation changes.",
     "parameters": [
      {
       "name": "offset",
@@ -291,7 +291,7 @@
     ],
     "responses": {
      "200": {
-      "$ref": "#/components/responses/Success"
+      "$ref": "#/components/responses/VoiceTurnPage"
      },
      "405": {
       "$ref": "#/components/responses/Error"
@@ -331,7 +331,7 @@
      "Assistant"
     ],
     "summary": "Read one full voice-turn record (voice_history_entry)",
-    "description": "Returns the bounded full transcript and response for one record id from GET /assistant/history. The record is the page turn object with transcript and response in place of transcript_preview and response_preview, plus audio: true when a kept WAV exists for the id. The id must be a positive decimal integer; a non-numeric id or an unknown id is 404. Text is bounded and codepoint-safe and the serialized error reason is always a fixed status reason, never provider text.",
+    "description": "Returns one bounded voice-log turn by id: the authorized transcript and response (up to 512 and 768 characters), the nine steps measured in milliseconds after the wake, the wake readings, Home Assistant's side of the turn and audio, which is true when a kept WAV exists for the id. A step or reading that was never measured is null. home_assistant is null for a local turn. The id must be a positive decimal integer; a non-numeric id or an unknown id is 404. Text is bounded and codepoint-safe and the serialized error reason is always a fixed status reason, never provider text.",
     "parameters": [
      {
       "name": "id",
@@ -345,7 +345,7 @@
     ],
     "responses": {
      "200": {
-      "$ref": "#/components/responses/Success"
+      "$ref": "#/components/responses/VoiceTurnEntry"
      },
      "404": {
       "$ref": "#/components/responses/Error"
@@ -6590,6 +6590,99 @@
      }
     }
    },
+   "VoiceTurnPage": {
+    "description": "One page of the canonical voice-turn collection, newest first",
+    "content": {
+     "application/json": {
+      "schema": {
+       "type": "object",
+       "required": [
+        "ok",
+        "data",
+        "error"
+       ],
+       "properties": {
+        "ok": {
+         "type": "boolean"
+        },
+        "data": {
+         "type": "object",
+         "required": [
+          "capacity",
+          "text_window",
+          "total",
+          "offset",
+          "next_offset",
+          "history_generation",
+          "turns"
+         ],
+         "properties": {
+          "capacity": {
+           "type": "integer",
+           "description": "How many complete turns the history holds: 50."
+          },
+          "text_window": {
+           "type": "integer",
+           "description": "How many of the newest turns still keep their text: 10."
+          },
+          "total": {
+           "type": "integer",
+           "description": "Matching turns before offset, after any filter."
+          },
+          "offset": {
+           "type": "integer",
+           "description": "Number of newest matching turns already returned."
+          },
+          "next_offset": {
+           "type": "integer",
+           "description": "The offset of the next page, or 0 on the last page."
+          },
+          "history_generation": {
+           "type": "integer",
+           "description": "Clear generation shared by the page; discard cached rows when it changes."
+          },
+          "turns": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/VoiceTurnSummary"
+           }
+          }
+         }
+        },
+        "error": {
+         "$ref": "#/components/schemas/NullableApiError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "VoiceTurnEntry": {
+    "description": "One full voice-log turn",
+    "content": {
+     "application/json": {
+      "schema": {
+       "type": "object",
+       "required": [
+        "ok",
+        "data",
+        "error"
+       ],
+       "properties": {
+        "ok": {
+         "type": "boolean"
+        },
+        "data": {
+         "$ref": "#/components/schemas/VoiceTurnDetail"
+        },
+        "error": {
+         "$ref": "#/components/schemas/NullableApiError"
+        }
+       }
+      }
+     }
+    }
+   },
    "FeatureState": {
     "description": "Feature settings response",
     "content": {
@@ -6654,6 +6747,382 @@
    }
   },
   "schemas": {
+   "VoiceTurnSummary": {
+    "type": "object",
+    "description": "One page record of the voice log, the summary form: the two text keys are bounded previews and the detail-only keys (steps, wake, home_assistant) are absent.",
+    "required": [
+     "id",
+     "conversation_id",
+     "turn_index",
+     "kind",
+     "path",
+     "request_id",
+     "timestamp",
+     "status",
+     "transcript_preview",
+     "response_preview",
+     "transcript_truncated",
+     "response_truncated",
+     "transcript_length",
+     "response_length",
+     "error",
+     "history_generation"
+    ],
+    "properties": {
+     "id": {
+      "type": "integer",
+      "description": "Stable record id, assigned once when the turn was stored."
+     },
+     "conversation_id": {
+      "type": "integer",
+      "description": "Groups a wake and its follow-up turns."
+     },
+     "turn_index": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "0 for the wake turn, 1 and up for Home Assistant follow-ups."
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "wake",
+       "follow_up",
+       "barge_in"
+      ]
+     },
+     "path": {
+      "type": "string",
+      "enum": [
+       "local",
+       "home_assistant"
+      ],
+      "description": "Which pipeline handled the turn."
+     },
+     "request_id": {
+      "type": "string",
+      "description": "The local request id, or Home Assistant's run id."
+     },
+     "timestamp": {
+      "type": "string",
+      "description": "ISO-8601, assigned once when the turn was stored."
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "stt_failed",
+       "assistant_failed",
+       "tts_failed",
+       "cancelled",
+       "timed_out",
+       "rejected",
+       "self_wake"
+      ]
+     },
+     "transcript_preview": {
+      "type": "string",
+      "maxLength": 120,
+      "description": "Up to 120 characters of the recognised transcript; empty once the turn leaves the text window."
+     },
+     "response_preview": {
+      "type": "string",
+      "maxLength": 120,
+      "description": "Up to 120 characters of the reply; empty once the turn leaves the text window."
+     },
+     "transcript_truncated": {
+      "type": "boolean"
+     },
+     "response_truncated": {
+      "type": "boolean"
+     },
+     "transcript_length": {
+      "type": "integer",
+      "description": "Length of the stored transcript, not of the preview."
+     },
+     "response_length": {
+      "type": "integer",
+      "description": "Length of the stored reply, not of the preview."
+     },
+     "error": {
+      "type": "string",
+      "nullable": true,
+      "description": "A fixed reason for a failed status, or null when the turn completed. Never provider text."
+     },
+     "history_generation": {
+      "type": "integer",
+      "description": "The clear generation the record was stored under; discard cached rows when it changes."
+     }
+    }
+   },
+   "VoiceTurnDetail": {
+    "type": "object",
+    "description": "One full voice-log turn: the summary record with the bounded full text in place of the previews, plus the steps, the wake readings and Home Assistant's side of the turn.",
+    "required": [
+     "id",
+     "conversation_id",
+     "turn_index",
+     "kind",
+     "path",
+     "request_id",
+     "timestamp",
+     "status",
+     "transcript",
+     "response",
+     "transcript_truncated",
+     "response_truncated",
+     "transcript_length",
+     "response_length",
+     "steps",
+     "wake",
+     "home_assistant",
+     "error",
+     "audio",
+     "history_generation"
+    ],
+    "properties": {
+     "id": {
+      "type": "integer",
+      "description": "Stable record id, assigned once when the turn was stored."
+     },
+     "conversation_id": {
+      "type": "integer",
+      "description": "Groups a wake and its follow-up turns."
+     },
+     "turn_index": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "0 for the wake turn, 1 and up for Home Assistant follow-ups."
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "wake",
+       "follow_up",
+       "barge_in"
+      ]
+     },
+     "path": {
+      "type": "string",
+      "enum": [
+       "local",
+       "home_assistant"
+      ],
+      "description": "Which pipeline handled the turn."
+     },
+     "request_id": {
+      "type": "string",
+      "description": "The local request id, or Home Assistant's run id."
+     },
+     "timestamp": {
+      "type": "string",
+      "description": "ISO-8601, assigned once when the turn was stored."
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "stt_failed",
+       "assistant_failed",
+       "tts_failed",
+       "cancelled",
+       "timed_out",
+       "rejected",
+       "self_wake"
+      ]
+     },
+     "transcript": {
+      "type": "string",
+      "maxLength": 512,
+      "description": "The recognised transcript, bounded to 512 characters."
+     },
+     "response": {
+      "type": "string",
+      "maxLength": 768,
+      "description": "The final reply, bounded to 768 characters."
+     },
+     "transcript_truncated": {
+      "type": "boolean"
+     },
+     "response_truncated": {
+      "type": "boolean"
+     },
+     "transcript_length": {
+      "type": "integer",
+      "description": "Length of the stored transcript before the detail bound."
+     },
+     "response_length": {
+      "type": "integer",
+      "description": "Length of the stored reply before the detail bound."
+     },
+     "steps": {
+      "$ref": "#/components/schemas/VoiceTurnSteps"
+     },
+     "wake": {
+      "$ref": "#/components/schemas/VoiceTurnWake"
+     },
+     "home_assistant": {
+      "description": "Home Assistant's side of the turn; null for a local turn.",
+      "nullable": true,
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/VoiceTurnHomeAssistant"
+       }
+      ]
+     },
+     "error": {
+      "type": "string",
+      "nullable": true,
+      "description": "A fixed reason for a failed status, or null when the turn completed. Never provider text."
+     },
+     "audio": {
+      "type": "boolean",
+      "description": "True when a kept WAV exists for this id."
+     },
+     "history_generation": {
+      "type": "integer",
+      "description": "The clear generation the record was stored under; discard cached rows when it changes."
+     }
+    }
+   },
+   "VoiceTurnSteps": {
+    "type": "object",
+    "description": "Milliseconds after the wake instant, never negative. null means the step was not measured; it is never reported as zero.",
+    "required": [
+     "wake_ms",
+     "capture_start_ms",
+     "speech_start_ms",
+     "end_of_speech_ms",
+     "transcript_ms",
+     "assistant_start_ms",
+     "assistant_end_ms",
+     "first_reply_audio_ms",
+     "end_of_playback_ms"
+    ],
+    "properties": {
+     "wake_ms": {
+      "type": "integer",
+      "nullable": true,
+      "minimum": 0,
+      "description": "The reference point, 0. A follow-up turn starts at 0 as well."
+     },
+     "capture_start_ms": {
+      "type": "integer",
+      "nullable": true,
+      "minimum": 0,
+      "description": "When command audio really began. On the local path the capture is armed by the wake itself, so this is the measured 0. On the Home Assistant path it is when Home Assistant accepted the run and the device started streaming the command."
+     },
+     "speech_start_ms": {
+      "type": "integer",
+      "nullable": true,
+      "minimum": 0,
+      "description": "When speech actually started. Home Assistant reports this through its voice activity detection; the local path does not measure it, so it is null."
+     },
+     "end_of_speech_ms": {
+      "type": "integer",
+      "nullable": true,
+      "minimum": 0,
+      "description": "When the command ended. Home Assistant reports the end of speech; locally it is the pipeline's own endpoint."
+     },
+     "transcript_ms": {
+      "type": "integer",
+      "nullable": true,
+      "minimum": 0,
+      "description": "When the transcript arrived, on either path."
+     },
+     "assistant_start_ms": {
+      "type": "integer",
+      "nullable": true,
+      "minimum": 0,
+      "description": "When the assistant request went out. Home Assistant reports the start of its intent handling; locally it is the stamp around the LLM request."
+     },
+     "assistant_end_ms": {
+      "type": "integer",
+      "nullable": true,
+      "minimum": 0,
+      "description": "When the assistant finished its text. Home Assistant reports the end of intent handling; locally it is the stamp after the LLM response."
+     },
+     "first_reply_audio_ms": {
+      "type": "integer",
+      "nullable": true,
+      "minimum": 0,
+      "description": "When the first audio of the reply reached playback."
+     },
+     "end_of_playback_ms": {
+      "type": "integer",
+      "nullable": true,
+      "minimum": 0,
+      "description": "When the reply finished playing."
+     }
+    }
+   },
+   "VoiceTurnWake": {
+    "type": "object",
+    "description": "The wake that opened the turn. A reading the device did not report is null, never zero; a follow-up turn has no wake of its own.",
+    "required": [
+     "word",
+     "score",
+     "cutoff",
+     "playback_active",
+     "pre_roll_ms"
+    ],
+    "properties": {
+     "word": {
+      "type": "string",
+      "nullable": true,
+      "description": "The wake model id that fired, or null when the turn had no wake."
+     },
+     "score": {
+      "type": "number",
+      "nullable": true,
+      "description": "The detection score waked reported, or null when it reported none (the Home Assistant path reports no score)."
+     },
+     "cutoff": {
+      "type": "number",
+      "nullable": true,
+      "description": "The detection threshold waked reported beside the score, or null when it reported none."
+     },
+     "playback_active": {
+      "type": "boolean",
+      "description": "The wake fired while a reply was playing."
+     },
+     "pre_roll_ms": {
+      "type": "integer",
+      "nullable": true,
+      "minimum": 0,
+      "description": "Audio from before the wake word that was included in the command. Locally zero, because local capture starts at the wake; on Home Assistant burst capture it is the rewound pre-roll actually sent."
+     }
+    }
+   },
+   "VoiceTurnHomeAssistant": {
+    "type": "object",
+    "description": "Home Assistant's side of the turn. Only present for path home_assistant.",
+    "required": [
+     "conversation_id",
+     "continue_conversation",
+     "streamed_reply",
+     "error_code"
+    ],
+    "properties": {
+     "conversation_id": {
+      "type": "string",
+      "nullable": true,
+      "description": "Home Assistant's conversation id, or null when it named no conversation."
+     },
+     "continue_conversation": {
+      "type": "boolean",
+      "description": "Home Assistant asked for a follow-up turn."
+     },
+     "streamed_reply": {
+      "type": "boolean",
+      "description": "Home Assistant streamed the reply text to TTS before the agent finished."
+     },
+     "error_code": {
+      "type": "string",
+      "nullable": true,
+      "description": "Home Assistant's machine error code (letters, digits, '.', '-', '_'), or null. Its error message is never stored."
+     }
+    }
+   },
    "WakeHealth": {
     "type": "object",
     "required": [

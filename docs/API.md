@@ -1203,15 +1203,56 @@ audio leaves the device only during an active conversation. The request requires
 
 Returns one page of the canonical private voice-turn store from `agentd`,
 newest first: `capacity` (50), `text_window` (10), `total`, `offset`,
-`next_offset`, `history_generation` and whole `turns` with `id`,
-`conversation_id`, `turn_index`, `kind`, `path`, `status`, `steps`, `scores`,
-`transcript_preview`, `response_preview` with their matching
-`*_truncated`/`*_length` fields, and a fixed `error` reason. Only the
-newest `text_window` turns keep their text. Pass `?offset=N` (the number of
-newest turns already returned, 0 when omitted) to continue; `next_offset` is 0
-on the last page. Transcripts and replies are RAM only. The detail entry at
-`GET /api/v1/assistant/history/{id}` is the same turn object with `transcript`
-and `response` in place of the two preview keys.
+`next_offset`, `history_generation` and whole `turns`. A page record is the
+summary form: `id`, `conversation_id`, `turn_index`, `kind`, `path`,
+`request_id`, `timestamp`, `status`, `transcript_preview`, `response_preview`
+(each up to 120 characters) with their matching `*_truncated`/`*_length`
+fields, and a fixed `error` reason. A page record carries no `steps`, no
+`wake` and no `home_assistant`. Only the newest `text_window` turns keep their
+text. Pass `?offset=N` (the number of newest turns already returned, 0 when
+omitted) to continue; `next_offset` is 0 on the last page. Transcripts and
+replies are RAM only.
+
+The detail entry at `GET /api/v1/assistant/history/{id}` is the full record:
+the same metadata, `transcript` and `response` in place of the previews (up to
+512 and 768 characters), and three extra objects.
+
+`steps` holds nine timestamps in milliseconds after the wake. A step that was
+not measured is `null`, never 0, and no step is ever negative.
+
+- `wake_ms`: the reference point, 0 (a follow-up turn starts there too).
+- `capture_start_ms`: when command audio really began. Locally the wake arms
+  the capture, so this is a measured 0. On the Home Assistant path it is when
+  Home Assistant accepted the run and the device started streaming the command.
+- `speech_start_ms`: when speech started, as Home Assistant's voice activity
+  detection reported it. The local pipeline does not measure speech onset, so
+  this is `null` there.
+- `end_of_speech_ms`: when the command ended, as Home Assistant's end of
+  speech, or locally as the pipeline's own endpoint.
+- `transcript_ms`: when the transcript arrived.
+- `assistant_start_ms` / `assistant_end_ms`: when the assistant request went
+  out and when its text was complete. On the Home Assistant path these are the
+  start and end of its intent handling; locally they are the stamps around the
+  LLM request.
+- `first_reply_audio_ms`: when the first audio of the reply reached playback.
+- `end_of_playback_ms`: when the reply finished playing.
+
+`wake` describes the wake that opened the turn: `word` (the model id that
+fired, or `null` when the turn had no wake of its own), `score` and `cutoff`
+(the detection score and threshold `waked` reported, or `null` when it reported
+neither — the Home Assistant path reports no score), `playback_active` (the
+wake fired while a reply played) and `pre_roll_ms` (audio from before the wake
+word that was included in the command; locally 0 because local capture starts
+at the wake, on Home Assistant burst capture the rewound pre-roll actually
+sent).
+
+`home_assistant` is `null` for a local turn. For a Home Assistant turn it holds
+`conversation_id` (Home Assistant's conversation, or `null` when it named
+none), `continue_conversation`, `streamed_reply`, and `error_code`. Home
+Assistant's error message is never stored; only its machine error code is
+kept.
+
+`audio` is `true` when a kept WAV exists for the id.
 
 Three optional filters narrow the collection. Each value is validated before
 the request reaches `agentd`; an unknown or empty value returns `400` with the
@@ -3752,12 +3793,17 @@ recovery routes included) bypasses the management auth/CSRF gate.
 
 ### Voice history
 - `GET /api/v1/assistant/history` -> `voice_history` collection (capacity 50,
-  `history_generation`, `transcript_preview`/`response_preview`) with the
-  `path`, `status` and `wakes` filters; rejected and self-wakes are hidden
-  unless `wakes=all` or an explicit `status` is given.
-- `GET /api/v1/assistant/history/{id}` -> `voice_history_entry` (bounded full
-  `transcript`/`response`, plus `audio` when the detail was requested); a
-  non-numeric or unknown id is `404`.
+  `history_generation`, `transcript_preview`/`response_preview` up to 120
+  characters) in the summary form, with the `path`, `status` and `wakes`
+  filters; rejected and self-wakes are hidden unless `wakes=all` or an
+  explicit `status` is given.
+- `GET /api/v1/assistant/history/{id}` -> `voice_history_entry`: the full
+  `transcript`/`response` (up to 512/768 characters), the nine `steps`
+  measured in milliseconds after the wake, the `wake` readings and, for a
+  Home Assistant turn, the `home_assistant` object (null locally), plus
+  `audio`; an unmeasured step or reading is `null`, and Home Assistant's
+  error text is never stored, only its code. A non-numeric or unknown id is
+  `404`.
 - `GET /api/v1/assistant/history/{id}/audio` -> the kept `audio/wav` body, or
   `404` when no audio was kept for that id.
 - `DELETE /api/v1/assistant/history` -> `voice_history_clear` (requires CSRF);

@@ -143,10 +143,26 @@ struct voice_log_ha_turn {
  int continued;
  /* Whether the generation above was known when the turn opened. */
  int generation_known;
- uint64_t wake_at,end_of_speech_at,transcript_at,first_audio_at,end_of_playback_at;
- struct le_voice_log_steps steps;
+ uint64_t wake_at,capture_start_at,speech_start_at,assistant_start_at,assistant_end_at,end_of_speech_at,transcript_at,first_audio_at,end_of_playback_at;
+ /* The local wake_detected event that opened this turn; a follow-up turn has
+  * none at all, so its wake fields stay "not reported". */
+ int wake_known,score_known,cutoff_known,playback_active;
+ char wake_word[LE_WAKE_MODEL_NAME_MAX];
+ double wake_score,wake_cutoff;
+ /* Milliseconds of pre-wake audio in the command audio; -1 when no wake. */
+ int pre_roll_ms;
+ int continue_conversation,streamed_reply;
+ /* The code from Home Assistant's error event, never its message. */
+ char ha_error_code[49];
  char transcript[LE_VOICE_HISTORY_TRANSCRIPT_MAX];
  char response[LE_VOICE_HISTORY_RESPONSE_MAX];
+};
+/* The last local wake_detected event, waiting for voice_start() to open its
+ * turn.  Consumed once, so a follow-up turn cannot inherit it. */
+struct voice_log_wake {
+ int known,score_known,cutoff_known,playback_active;
+ double score,cutoff;
+ char word[LE_WAKE_MODEL_NAME_MAX];
 };
 struct client { int fd,mode,phase,hello,states,closing,light,led_light,text_speech,level;unsigned char rx[RX_CAP],tx[TX_CAP];size_t rx_n,tx_n,tx_sent;uint64_t deadline,last_seen,ping_at,time_at;struct en_session noise; };
 struct io {int fd,stage,kind;char tx[LE_ADAPTER_MSG_MAX],rx[4096];size_t tx_n,tx_sent,rx_n;uint64_t deadline;int target;};
@@ -165,7 +181,7 @@ struct state {
  int set_sent_known[4],set_sent_value[4],reply_sent_known,reply_sent;
  char name[32],friendly[64],mac[18];unsigned char psk[32];int provisioned,plaintext,ha_selected,ready,owner,turn,muted,local_mute_gate,privacy,volume,output_muted,restore_volume,radio_state,active_wake,reply_volume,voice_open,server_wake,server_turn;
  /* Voice log: one accumulated HA turn, reported once by turn_clear(). */
- int voice_log_open;struct voice_log_ha_turn voice_log_turn;
+ int voice_log_open;struct voice_log_ha_turn voice_log_turn;struct voice_log_wake wake_pending;
  /* Keep audio (#48): agentd's opt-in setting, and the 30 s ring that holds
   * this turn's samples until the report returns the record id that names the
   * WAV. Nothing is captured while the setting is off. */
@@ -416,8 +432,8 @@ static void turn_audio_frame(uint64_t at,const int16_t *samples){
  if(at+320U>S.turn_audio_next)S.turn_audio_next=at+320U;
 }
 /* Open the accumulated turn.  Only a real HA turn (voice_start) does this;
- * announcements and failed starts leave voice_log_open clear.  Steps that do
- * not exist yet stay EMPTY so the report can send null. */
+ * announcements and failed starts leave voice_log_open clear.  A step that has
+ * not happened yet keeps a 0 stamp so the report can send null. */
 static void voice_log_open_turn(uint64_t sample,int continued){
  struct voice_log_ha_turn *t=&S.voice_log_turn;
  memset(t,0,sizeof *t);
@@ -426,13 +442,38 @@ static void voice_log_open_turn(uint64_t sample,int continued){
  snprintf(t->ha_conversation,sizeof t->ha_conversation,"%s",S.conversation);
  t->continued=continued;
  t->wake_at=S.now;
- t->steps.wake_ms=0;
- t->steps.capture_start_ms=(int32_t)(((int64_t)S.capture_next-(int64_t)sample)*1000/16000);
- t->steps.second_stage_ms=LE_VOICE_STEP_EMPTY;
+ t->pre_roll_ms=-1;
+ /* A follow-up turn has no wake of its own, so the previous event's word,
+  * score and cutoff must not leak into it. */
+ if(!continued&&S.wake_pending.known){
+  t->wake_known=1;
+  t->score_known=S.wake_pending.score_known;t->wake_score=S.wake_pending.score;
+  t->cutoff_known=S.wake_pending.cutoff_known;t->wake_cutoff=S.wake_pending.cutoff;
+  t->playback_active=S.wake_pending.playback_active;
+  snprintf(t->wake_word,sizeof t->wake_word,"%s",S.wake_pending.word);
+  /* Capture rewinds over the pre-roll, clamped by the ring: only the part
+   * that really existed before the wake is sent as command audio. */
+  t->pre_roll_ms=sample>S.capture_next?(int)(((int64_t)sample-(int64_t)S.capture_next)*1000/16000):0;
+ }
+ S.wake_pending.known=0;
  S.voice_log_open=1;
 }
 /* Record the first absolute monotonic stamp for a step. */
 static void voice_log_mark(uint64_t *at){if(S.voice_log_open&&!*at)*at=S.now;}
+/* Milliseconds from the wake to a stamp: never negative, null when the step
+ * was not measured. */
+static int32_t voice_log_ms(const struct voice_log_ha_turn *t,uint64_t at){if(!at)return LE_VOICE_STEP_EMPTY;return at>t->wake_at?(int32_t)(at-t->wake_at):0;}
+/* Home Assistant's error event carries a machine code beside a free-text
+ * message.  Only the code is kept, bounded and reduced to a safe alphabet. */
+static void voice_log_error_code(const char *code){char *out=S.voice_log_turn.ha_error_code;size_t n=0;
+ if(!S.voice_log_open)return;
+ for(;*code&&n<sizeof S.voice_log_turn.ha_error_code-1;code++)if(isalnum((unsigned char)*code)||*code=='_'||*code=='.'||*code=='-')out[n++]=*code;
+ out[n]=0;}
+/* A real number member; the JSON helper only decodes integers, and waked
+ * publishes the wake score and cutoff as %.6f. */
+static int json_get_real(const char *json,const char *key,double *out){char needle[32];const char *p;char *end;double value;
+ snprintf(needle,sizeof needle,"\"%s\":",key);p=strstr(json,needle);if(!p)return 0;p+=strlen(needle);
+ errno=0;value=strtod(p,&end);if(errno||end==p)return 0;*out=value;return 1;}
 /* Fixed vocabulary; any other reason still reports as cancelled with the raw
  * reason in error, never as a success. */
 static const char *voice_log_status(const char *result){
@@ -462,28 +503,37 @@ static int voice_log_report(const char *result){
  char conv[6*sizeof t->ha_conversation+8],err[6*LE_VOICE_HISTORY_REASON_MAX+8],error_field[6*LE_VOICE_HISTORY_REASON_MAX+24];
  char transcript[6*LE_VOICE_HISTORY_TRANSCRIPT_MAX+8],response[6*LE_VOICE_HISTORY_RESPONSE_MAX+8];
  char raw_t[sizeof t->transcript],raw_r[sizeof t->response];
- char args[LE_ADAPTER_MSG_MAX],steps[256];
- char wake[8],capture[16],second[8],speech[16],stt[16],audio[16],playback[16];
+ char args[LE_ADAPTER_MSG_MAX],steps[384],head[64];
+ char wake[8],capture[16],vad[16],speech[16],stt[16],intent_start[16],intent_end[16],audio[16],playback[16];
+ char word[6*LE_WAKE_MODEL_NAME_MAX+8],score[24],cutoff[24],pre_roll[16],code[6*sizeof t->ha_error_code+8];
  snprintf(raw_t,sizeof raw_t,"%s",t->transcript);snprintf(raw_r,sizeof raw_r,"%s",t->response);
- int32_t speech_ms=t->end_of_speech_at?(int32_t)(t->end_of_speech_at-t->wake_at):LE_VOICE_STEP_EMPTY;
- int32_t stt_ms=t->transcript_at?(int32_t)(t->transcript_at-t->wake_at):LE_VOICE_STEP_EMPTY;
- int32_t audio_ms=t->first_audio_at?(int32_t)(t->first_audio_at-t->wake_at):LE_VOICE_STEP_EMPTY;
- int32_t playback_ms=t->end_of_playback_at?(int32_t)(t->end_of_playback_at-t->wake_at):LE_VOICE_STEP_EMPTY;
- voice_log_step(wake,sizeof wake,t->steps.wake_ms);
- voice_log_step(capture,sizeof capture,t->steps.capture_start_ms);
- voice_log_step(second,sizeof second,t->steps.second_stage_ms);
- voice_log_step(speech,sizeof speech,speech_ms);
- voice_log_step(stt,sizeof stt,stt_ms);
- voice_log_step(audio,sizeof audio,audio_ms);
- voice_log_step(playback,sizeof playback,playback_ms);
- snprintf(steps,sizeof steps,"\"steps\":{\"wake_ms\":%s,\"capture_start_ms\":%s,\"second_stage_ms\":%s,\"end_of_speech_ms\":%s,\"transcript_ms\":%s,\"first_reply_audio_ms\":%s,\"end_of_playback_ms\":%s}",wake,capture,second,speech,stt,audio,playback);
+ voice_log_step(wake,sizeof wake,0);
+ voice_log_step(capture,sizeof capture,voice_log_ms(t,t->capture_start_at));
+ voice_log_step(vad,sizeof vad,voice_log_ms(t,t->speech_start_at));
+ voice_log_step(speech,sizeof speech,voice_log_ms(t,t->end_of_speech_at));
+ voice_log_step(stt,sizeof stt,voice_log_ms(t,t->transcript_at));
+ voice_log_step(intent_start,sizeof intent_start,voice_log_ms(t,t->assistant_start_at));
+ voice_log_step(intent_end,sizeof intent_end,voice_log_ms(t,t->assistant_end_at));
+ voice_log_step(audio,sizeof audio,voice_log_ms(t,t->first_audio_at));
+ voice_log_step(playback,sizeof playback,voice_log_ms(t,t->end_of_playback_at));
+ snprintf(steps,sizeof steps,"\"steps\":{\"wake_ms\":%s,\"capture_start_ms\":%s,\"speech_start_ms\":%s,\"end_of_speech_ms\":%s,\"transcript_ms\":%s,\"assistant_start_ms\":%s,\"assistant_end_ms\":%s,\"first_reply_audio_ms\":%s,\"end_of_playback_ms\":%s}",wake,capture,vad,speech,stt,intent_start,intent_end,audio,playback);
+ /* An unreported value is null, never 0: a zero score or cutoff would read
+  * as a real measurement. */
+ if(t->wake_known&&t->wake_word[0]){char esc[6*LE_WAKE_MODEL_NAME_MAX+8];json_escape(esc,sizeof esc,t->wake_word);snprintf(word,sizeof word,"\"%.*s\"",(int)(sizeof word-3),esc);}else snprintf(word,sizeof word,"null");
+ if(t->score_known)snprintf(score,sizeof score,"%.6f",t->wake_score);else snprintf(score,sizeof score,"null");
+ if(t->cutoff_known)snprintf(cutoff,sizeof cutoff,"%.6f",t->wake_cutoff);else snprintf(cutoff,sizeof cutoff,"null");
+ if(t->pre_roll_ms>=0)snprintf(pre_roll,sizeof pre_roll,"%d",t->pre_roll_ms);else snprintf(pre_roll,sizeof pre_roll,"null");
+ if(t->ha_error_code[0]){char esc[6*sizeof t->ha_error_code+8];json_escape(esc,sizeof esc,t->ha_error_code);snprintf(code,sizeof code,"\"%.*s\"",(int)(sizeof code-3),esc);}else snprintf(code,sizeof code,"null");
+ /* The adapter request must stay inside one 4096-byte message as a whole,
+  * envelope included, so the fit check counts the head the job adds. */
+ int head_n=snprintf(head,sizeof head,"{\"v\":1,\"id\":1,\"cmd\":\"%s\",\"args\":","voice_log_report");
  int n;
  for(;;){
   json_escape(conv,sizeof conv,t->ha_conversation);json_escape(err,sizeof err,error);
   json_escape(transcript,sizeof transcript,raw_t);json_escape(response,sizeof response,raw_r);
   if(error[0])snprintf(error_field,sizeof error_field,"\"error\":\"%s\",",err);else error_field[0]=0;
-  n=snprintf(args,sizeof args,"{\"generation\":%llu,\"ha_conversation\":\"%s\",\"continued\":%d,\"status\":\"%s\",%s\"transcript\":\"%s\",\"response\":\"%s\",%s}",generation,conv,t->continued?1:0,status,error_field,transcript,response,steps);
-  if(n>=0&&(size_t)n<sizeof args)break;
+  n=snprintf(args,sizeof args,"{\"generation\":%llu,\"ha_conversation\":\"%s\",\"continued\":%d,\"status\":\"%s\",%s\"transcript\":\"%s\",\"response\":\"%s\",%s,\"wake_word\":%s,\"wake_score\":%s,\"wake_cutoff\":%s,\"playback_active\":%d,\"pre_roll_ms\":%s,\"continue_conversation\":%d,\"streamed_reply\":%d,\"ha_error_code\":%s}",generation,conv,t->continued?1:0,status,error_field,transcript,response,steps,word,score,cutoff,t->wake_known&&t->playback_active?1:0,pre_roll,t->continue_conversation,t->streamed_reply,code);
+  if(n>=0&&head_n>0&&(size_t)head_n+(size_t)n+2<LE_ADAPTER_MSG_MAX)break;
   if(raw_r[0])raw_r[voice_log_trim_utf8(raw_r)]=0;
   else if(raw_t[0])raw_t[voice_log_trim_utf8(raw_t)]=0;
   else{/* Even the metadata does not fit: dropping the report is safer than a torn line. */fprintf(stderr,"esphomed: voice log report too large\n");return -1;}
@@ -824,9 +874,13 @@ static void voice_event(const void *p,size_t n){unsigned event=(unsigned)ep_get_
   /* The voice log keeps both texts regardless of the sensor setting. */
   if(S.voice_log_open){char *slot=event==4?S.voice_log_turn.transcript:S.voice_log_turn.response;size_t cap=event==4?sizeof S.voice_log_turn.transcript:sizeof S.voice_log_turn.response,len=strlen(t);if(len>=sizeof t)len=sizeof t-1;if(len>=cap)len=cap-1;memcpy(slot,t,len);slot[len]=0;if(event==4)voice_log_mark(&S.voice_log_turn.transcript_at);}
  }}
- if(event==0){cancel_turn("ha_error");return;}if(event==12)capture_end();if(event==3||event==10)S.server_heard=1;
- if(event==6){if(event_data(p,n,"conversation_id",S.conversation,sizeof S.conversation)<0){cancel_turn("bad_event");return;}if(S.voice_log_open)snprintf(S.voice_log_turn.ha_conversation,sizeof S.voice_log_turn.ha_conversation,"%s",S.conversation);if(event_data(p,n,"continue_conversation",v,sizeof v)<0){cancel_turn("bad_event");return;}S.continue_turn=!strcmp(v,"1");}
- if(event==100){if(event_data(p,n,"tts_start_streaming",v,sizeof v)<0){cancel_turn("bad_event");return;}S.early_tts=!strcmp(v,"1");}
+ if(event==0){/* Only the machine code is kept; the message is never read. */
+  char code[64];voice_log_error_code(event_data(p,n,"code",code,sizeof code)>0?code:"");cancel_turn("ha_error");return;}
+ if(event==11)voice_log_mark(&S.voice_log_turn.speech_start_at);
+ if(event==5)voice_log_mark(&S.voice_log_turn.assistant_start_at);
+ if(event==12)capture_end();if(event==3||event==10)S.server_heard=1;
+ if(event==6){if(event_data(p,n,"conversation_id",S.conversation,sizeof S.conversation)<0){cancel_turn("bad_event");return;}if(S.voice_log_open)snprintf(S.voice_log_turn.ha_conversation,sizeof S.voice_log_turn.ha_conversation,"%s",S.conversation);if(event_data(p,n,"continue_conversation",v,sizeof v)<0){cancel_turn("bad_event");return;}S.continue_turn=!strcmp(v,"1");voice_log_mark(&S.voice_log_turn.assistant_end_at);if(S.voice_log_open)S.voice_log_turn.continue_conversation=S.continue_turn;}
+ if(event==100){if(event_data(p,n,"tts_start_streaming",v,sizeof v)<0){cancel_turn("bad_event");return;}S.early_tts=!strcmp(v,"1");if(S.voice_log_open)S.voice_log_turn.streamed_reply=S.early_tts;}
  if((event==100&&S.early_tts)||event==8){voice_log_mark(&S.voice_log_turn.first_audio_at);capture_end();if(!S.playing&&!S.tts_done&&S.tts_url[0]){event_send(ACTIVITY_VOICE_KEY,"replying");if(playback_start(S.tts_url)<0){(void)announce_done(0);cancel_turn("playback_error");return;}}}
  if(event==2){S.run_end=1;if(!S.playing&&(S.tts_done||!S.tts_url[0])){capture_end();completed();}
   /* U541: a pipeline run HA ends after announcing a reply but before any
@@ -893,7 +947,7 @@ static int dispatch(unsigned idx,unsigned type,const unsigned char *p,size_t n){
  case 89:if(!ep_get_uint(p,n,1,0)){if(S.owner==(int)idx){cancel_turn("unsubscribed");S.owner=-1;timer_owner_end();}return 0;}if(S.owner>=0&&S.owner!=(int)idx)return -1;
  /* Pinned client API_AUDIO subscription flag is 1<<2 (4), not 1. */
  if(!(ep_get_uint(p,n,2,0)&4))return -1;S.owner=(int)idx;return 0;
- case 91:if(S.owner!=(int)idx||S.turn!=1)return 0;if(ep_get_uint(p,n,2,0)||ep_get_uint(p,n,1,0)){cancel_turn("ha_rejected");return 0;}S.turn=2;if(S.server_turn)status_write();return 0;
+ case 91:if(S.owner!=(int)idx||S.turn!=1)return 0;if(ep_get_uint(p,n,2,0)||ep_get_uint(p,n,1,0)){cancel_turn("ha_rejected");return 0;}S.turn=2;voice_log_mark(&S.voice_log_turn.capture_start_at);if(S.server_turn)status_write();return 0;
  case 92:if(S.owner==(int)idx)voice_event(p,n);return 0;
  case 119:if(S.owner!=(int)idx)return -1;if(S.turn){(void)announce_done(0);return 0;}
  if(dnd_on()){(void)announce_done(1);return 0;}
@@ -963,7 +1017,15 @@ static void stream_tick(struct io *j,int audio){if(j->fd<0)return;
  if(audio){char format[32];int rate,channels,header,indexed;if(json_get_string(j->rx,"format",format,sizeof format)<=0||strcmp(format,"pcm_s16_le")||json_get_int(j->rx,"sample_rate",&rate)<=0||rate!=16000||json_get_int(j->rx,"channels",&channels)<=0||channels!=1||json_get_int(j->rx,"frame_header_bytes",&header)<=0||header!=24||json_get_bool(j->rx,"sample_indexed",&indexed)<=0||!indexed){stream_loss(j);return;}}
  size_t used=(size_t)(end-j->rx)+1;memmove(j->rx,j->rx+used,j->rx_n-used);j->rx_n-=used;j->stage=3;j->deadline=UINT64_MAX;}
  if(!audio){/* Bounded event lines, including fragmented/coalesced reads. */
- for(unsigned loop=0;loop<8;loop++){char *end=memchr(j->rx,'\n',j->rx_n);if(!end)break;*end=0;long long sample;char event[64];if(json_get_string(j->rx,"event",event,sizeof event)>0&&!strcmp(event,"wake_detected")){char model[TEXT_VALUE_MAX];if(json_get_string(j->rx,"model",model,sizeof model)>0)text_set(TEXT_WAKE_KEY,model);}
+ for(unsigned loop=0;loop<8;loop++){char *end=memchr(j->rx,'\n',j->rx_n);if(!end)break;*end=0;long long sample;char event[64];double real;int playing;
+ if(json_get_string(j->rx,"event",event,sizeof event)>0&&!strcmp(event,"wake_detected")){char model[TEXT_VALUE_MAX];struct voice_log_wake *w=&S.wake_pending;
+  if(json_get_string(j->rx,"model",model,sizeof model)>0){text_set(TEXT_WAKE_KEY,model);snprintf(w->word,sizeof w->word,"%.*s",(int)(sizeof w->word-1),model);}
+  /* The event is the only place the wake score and the cutoff in force
+   * appear; a value waked did not send stays unreported. */
+  w->known=1;w->score_known=json_get_real(j->rx,"score",&real)>0;if(w->score_known)w->score=real;
+  w->cutoff_known=json_get_real(j->rx,"cutoff",&real)>0;if(w->cutoff_known)w->cutoff=real;
+  w->playback_active=json_get_bool(j->rx,"playback_active",&playing)>0&&playing;
+ }
  if(json_get_string(j->rx,"event",event,sizeof event)>0&&!strcmp(event,"wake_detected")&&json_get_int64(j->rx,"detection_sample",&sample)>0&&sample>=0&&!S.server_wake)wake_detected((uint64_t)sample);size_t z=(size_t)(end-j->rx)+1;memmove(j->rx,j->rx+z,j->rx_n-z);j->rx_n-=z;}
  if(j->rx_n==sizeof j->rx-1){stream_loss(j);return;}ssize_t n=recv(j->fd,j->rx+j->rx_n,sizeof j->rx-1-j->rx_n,MSG_DONTWAIT);if(n>0){j->rx_n+=(size_t)n;j->rx[j->rx_n]=0;}else if(!n||(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR))stream_loss(j);return;
  }

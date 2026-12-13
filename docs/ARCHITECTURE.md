@@ -570,8 +570,12 @@ A bounded, tracked HTTP child stops the local STT/TTS assistant owner before
 starting ESPHome, then starts `libreecho-agentd` again with `--voice-log-only`:
 in that mode it serves the voice-log control socket (history, reports from the
 satellite, settings and status) and opens no wake, STT, audio or TTS socket, so
-it never competes with `esphomed` for the microphone or the wake word. The
-accepted response is 202/pending; ordinary APIs continue
+it never competes with `esphomed` for the microphone or the wake word. Each
+turn arrives through the `voice_log_report` command and is stored in the same
+nine-step record the local pipeline writes, with Home Assistant's side of the
+turn (its conversation id, continuation and streaming flags, and its error
+code) in the `home_assistant` object. The accepted response is 202/pending;
+ordinary APIs continue
 to work. Only the voice-owned fields are snapshotted. If activation fails, the
 HTTP parent restores those fields and persisted intent before starting a tracked
 rollback worker for the previous service graph. Concurrent unrelated settings

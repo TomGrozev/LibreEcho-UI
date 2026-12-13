@@ -34,8 +34,18 @@ try:
 except FileNotFoundError:
     pass
 
-# The canonical voice-log page is newest first. 4242 is the turn the detail
-# route serves, escaping-heavy so the API pass-through is exercised too.
+# The canonical voice-log page is newest first and carries the summary form:
+# bounded previews and metadata only. 4242 is the local turn the detail route
+# serves, escaping-heavy so the API pass-through is exercised too; 4241 is a
+# Home Assistant turn whose wake score and cutoff Home Assistant never reports.
+LOCAL_TRANSCRIPT = ('What time does the library close tonight, and is the '
+                    'one on "Main" street open later on Thursdays?')
+LOCAL_RESPONSE = ('The Main Street library closes at 8 PM tonight; Thursday '
+                  'hours are the same.')
+HA_TRANSCRIPT = ('Turn the kitchen lights down to twenty percent and start '
+                 'the coffee maker for the morning.')
+HA_RESPONSE = 'Kitchen lights are at 20 percent and the coffee maker starts at 6:30.'
+
 VOICE_TURN = {
     "id": 4242,
     "conversation_id": 4241,
@@ -45,35 +55,32 @@ VOICE_TURN = {
     "request_id": "req-4242",
     "timestamp": "2026-10-01T10:00:00+00:00",
     "status": "completed",
-    "transcript": "turn \"quoted\" \\ backslash caf\u00e9",
-    "response": "ok",
+    "transcript": LOCAL_TRANSCRIPT,
+    "response": LOCAL_RESPONSE,
     "transcript_truncated": False,
     "response_truncated": False,
-    "transcript_length": 32,
-    "response_length": 2,
+    "transcript_length": len(LOCAL_TRANSCRIPT),
+    "response_length": len(LOCAL_RESPONSE),
     "steps": {
         "wake_ms": 0,
         "capture_start_ms": 0,
-        "second_stage_ms": None,
-        "end_of_speech_ms": 410,
-        "transcript_ms": 520,
-        "first_reply_audio_ms": 900,
-        "end_of_playback_ms": 1800,
+        "speech_start_ms": None,
+        "end_of_speech_ms": 1180,
+        "transcript_ms": 1420,
+        "assistant_start_ms": 1450,
+        "assistant_end_ms": 2860,
+        "first_reply_audio_ms": 3410,
+        "end_of_playback_ms": 7240,
     },
-    "scores": {
-        "first_stage": 0.8,
-        "first_stage_threshold": 0.5,
-        "second_stage": 0.9,
-        "second_stage_threshold": 0.7,
-        "second_stage_verdict": "pass",
-        "speaker": "alice",
-        "speaker_score": 0.93,
-        "speaker_threshold": 0.75,
-        "speaker_outcome": "known",
+    "wake": {
+        "word": "alexa",
+        "score": 0.874,
+        "cutoff": 0.5,
         "playback_active": False,
+        "pre_roll_ms": 0,
     },
+    "home_assistant": None,
     "error": None,
-    "history_generation": 3,
 }
 
 VOICE_TURN_OLDER = {
@@ -82,51 +89,82 @@ VOICE_TURN_OLDER = {
     "turn_index": 0,
     "kind": "wake",
     "path": "home_assistant",
-    "request_id": "run-4241",
+    "request_id": "01J8W3K4Q7",
     "timestamp": "2026-09-30T18:00:00+00:00",
     "status": "completed",
-    "transcript": "older turn",
-    "response": "ok",
+    "transcript": HA_TRANSCRIPT,
+    "response": HA_RESPONSE,
     "transcript_truncated": False,
     "response_truncated": False,
-    "transcript_length": 10,
-    "response_length": 2,
+    "transcript_length": len(HA_TRANSCRIPT),
+    "response_length": len(HA_RESPONSE),
     "steps": {
         "wake_ms": 0,
-        "capture_start_ms": -40,
-        "second_stage_ms": None,
-        "end_of_speech_ms": 380,
-        "transcript_ms": 500,
-        "first_reply_audio_ms": 760,
-        "end_of_playback_ms": 1500,
+        "capture_start_ms": 240,
+        "speech_start_ms": 610,
+        "end_of_speech_ms": 2380,
+        "transcript_ms": 3910,
+        "assistant_start_ms": 4020,
+        "assistant_end_ms": 6180,
+        "first_reply_audio_ms": 7030,
+        "end_of_playback_ms": 11420,
     },
-    "scores": {
-        "first_stage": 0.7,
-        "first_stage_threshold": 0.5,
-        "second_stage": 0.0,
-        "second_stage_threshold": 0.0,
-        "second_stage_verdict": "none",
-        "speaker": "",
-        "speaker_score": 0.0,
-        "speaker_threshold": 0.0,
-        "speaker_outcome": "unknown",
+    "wake": {
+        "word": "ok_nabu",
+        "score": None,
+        "cutoff": None,
         "playback_active": False,
+        "pre_roll_ms": 1480,
+    },
+    "home_assistant": {
+        "conversation_id": "01J8W3K4Q7",
+        "continue_conversation": False,
+        "streamed_reply": True,
+        "error_code": None,
     },
     "error": None,
-    "history_generation": 3,
 }
 
 VOICE_TURNS = [VOICE_TURN, VOICE_TURN_OLDER]
 
+# The page record is the summary form: previews instead of the full text, and
+# none of the detail-only objects.
+DETAIL_ONLY_KEYS = ("steps", "wake", "home_assistant")
+PREVIEW_CHARS = 120
+
+
+def turn_audio_exists(record_id):
+    """The kept WAV is the truth, as in agentd's voice_history_entry."""
+    directory = os.environ.get("LIBREECHO_VOICE_LOG_AUDIO_DIR")
+    if not directory:
+        return False
+    name = "turn-%010d-0000.wav" % record_id
+    return os.path.exists(os.path.join(directory, name))
+
 
 def page_turn(turn, generation):
-    """One page record: the two text keys are previews, everything else is
-    shared with the detail entry."""
-    page = dict(turn)
-    page["transcript_preview"] = page.pop("transcript")
-    page["response_preview"] = page.pop("response")
+    """One page record: the two text keys are bounded previews, everything
+    else is metadata shared with the detail entry."""
+    page = {key: value for key, value in turn.items()
+            if key not in DETAIL_ONLY_KEYS
+            and key not in ("transcript", "response")}
+    page["transcript_preview"] = turn["transcript"][:PREVIEW_CHARS]
+    page["response_preview"] = turn["response"][:PREVIEW_CHARS]
+    page["transcript_truncated"] = len(turn["transcript"]) > PREVIEW_CHARS
+    page["response_truncated"] = len(turn["response"]) > PREVIEW_CHARS
+    page["transcript_length"] = len(turn["transcript"])
+    page["response_length"] = len(turn["response"])
     page["history_generation"] = generation
     return page
+
+
+def detail_turn(turn, generation):
+    """One detail entry: the full bounded text plus steps, the wake readings
+    and Home Assistant's side of the turn."""
+    detail = dict(turn)
+    detail["audio"] = turn_audio_exists(turn["id"])
+    detail["history_generation"] = generation
+    return detail
 
 TURN_AUDIO_LIMITS = {
     "max_count": 10,
@@ -236,12 +274,16 @@ class Handler(socketserver.StreamRequestHandler):
                 }
             elif command == "voice_history_entry":
                 args = request_args(request)
-                if self.server.voice_cleared or args.get("id") != VOICE_TURN["id"]:
+                turn = None
+                for candidate in VOICE_TURNS:
+                    if candidate["id"] == args.get("id"):
+                        turn = candidate
+                        break
+                if self.server.voice_cleared or turn is None:
                     self.reject(request.get("id", 0),
                                 "voice history entry was not found")
                     return
-                data = dict(VOICE_TURN)
-                data["history_generation"] = self.server.voice_generation
+                data = detail_turn(turn, self.server.voice_generation)
             elif command == "voice_history_clear":
                 self.server.voice_cleared = True
                 self.server.voice_generation += 1

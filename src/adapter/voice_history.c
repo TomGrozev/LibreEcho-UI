@@ -2,6 +2,7 @@
 
 #include "voice_history.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -257,6 +258,30 @@ void le_voice_history_timestamp(char *out, size_t size, time_t when)
     }
 }
 
+/*
+ * A Home Assistant error code is a fixed token, not prose: keep only
+ * [A-Za-z0-9_.-], drop anything else and stop at the bound.  HA's free-text
+ * message never reaches this store.
+ */
+static void sanitize_code(char *destination, size_t size, const char *source)
+{
+    size_t out = 0;
+
+    if (!destination || size == 0U)
+        return;
+    destination[0] = '\0';
+    if (!source)
+        return;
+    while (*source && out + 1U < size) {
+        unsigned char c = (unsigned char)*source++;
+
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')
+            destination[out++] = (char)c;
+    }
+    destination[out] = '\0';
+}
+
 int le_voice_history_add(struct le_voice_history *history,
                          unsigned long long generation,
                          const struct le_voice_turn_record *record)
@@ -280,7 +305,21 @@ int le_voice_history_add(struct le_voice_history *history,
     slot->path = record->path;
     /* Steps start empty; the caller fills each stage it measured. */
     slot->steps = record->steps;
-    slot->scores = record->scores;
+    slot->wake = record->wake;
+    /* A non-finite reading is not a reading. */
+    if (!isfinite(slot->wake.score))
+        slot->wake.score_reported = 0;
+    if (!isfinite(slot->wake.cutoff))
+        slot->wake.cutoff_reported = 0;
+    le_voice_history_copy_text(slot->wake.word, sizeof(slot->wake.word),
+                               record->wake.word, NULL);
+    slot->home_assistant = record->home_assistant;
+    le_voice_history_copy_text(slot->home_assistant.conversation_id,
+                               sizeof(slot->home_assistant.conversation_id),
+                               record->home_assistant.conversation_id, NULL);
+    sanitize_code(slot->home_assistant.error_code,
+                  sizeof(slot->home_assistant.error_code),
+                  record->home_assistant.error_code);
     snprintf(slot->request_id, sizeof(slot->request_id), "%s",
              record->request_id);
     if (record->timestamp[0])
@@ -353,14 +392,20 @@ int le_voice_history_set_step(struct le_voice_history *history,
         case LE_VOICE_STEP_CAPTURE_START:
             record->steps.capture_start_ms = ms;
             break;
-        case LE_VOICE_STEP_SECOND_STAGE:
-            record->steps.second_stage_ms = ms;
+        case LE_VOICE_STEP_SPEECH_START:
+            record->steps.speech_start_ms = ms;
             break;
         case LE_VOICE_STEP_END_OF_SPEECH:
             record->steps.end_of_speech_ms = ms;
             break;
         case LE_VOICE_STEP_TRANSCRIPT:
             record->steps.transcript_ms = ms;
+            break;
+        case LE_VOICE_STEP_ASSISTANT_START:
+            record->steps.assistant_start_ms = ms;
+            break;
+        case LE_VOICE_STEP_ASSISTANT_END:
+            record->steps.assistant_end_ms = ms;
             break;
         case LE_VOICE_STEP_FIRST_REPLY_AUDIO:
             record->steps.first_reply_audio_ms = ms;
@@ -494,24 +539,6 @@ static const char *turn_path_name(int path)
     return path == LE_VOICE_PATH_HOME_ASSISTANT ? "home_assistant" : "local";
 }
 
-static const char *verdict_name(int verdict)
-{
-    switch (verdict) {
-    case LE_VOICE_VERDICT_PASS: return "pass";
-    case LE_VOICE_VERDICT_REJECT: return "reject";
-    default: return "none";
-    }
-}
-
-static const char *speaker_outcome_name(int outcome)
-{
-    switch (outcome) {
-    case LE_VOICE_SPEAKER_UNCERTAIN: return "uncertain";
-    case LE_VOICE_SPEAKER_KNOWN: return "known";
-    default: return "unknown";
-    }
-}
-
 /* "null" for a stage that was never measured, otherwise its millisecond value. */
 static void format_step(char *out, size_t size, int32_t ms)
 {
@@ -521,26 +548,41 @@ static void format_step(char *out, size_t size, int32_t ms)
         snprintf(out, size, "%d", (int)ms);
 }
 
-/* One turn object, shared by the detail entry and every page record.  Text is
- * bounded by the caller's limits, and the truncation flags reflect both the
- * stored flag and any cut this serialization makes.  A preview names its text
- * fields *_preview; the detail entry keeps transcript/response.  Returns the
- * would-be length, which may exceed 'size' (the caller decides whether it
- * fits), or -1 when a value could not be escaped. */
+/* A reading the device reported, or null when it did not. */
+static void format_score(char *out, size_t size, int reported, float value)
+{
+    if (reported)
+        snprintf(out, size, "%.3f", (double)value);
+    else
+        snprintf(out, size, "null");
+}
+
+/* One turn object.  The detail form carries every step, the wake readings and
+ * Home Assistant's side of the turn; the page form is the summary record with
+ * previews and none of those.  Text is bounded by the caller's limits, and the
+ * truncation flags reflect both the stored flag and any cut this serialization
+ * makes.  Returns the would-be length, which may exceed 'size' (the caller
+ * decides whether it fits), or -1 when a value could not be escaped. */
 static int append_turn_object(char *out, size_t size,
                               const struct le_voice_turn_record *record,
-                              unsigned long long generation, int preview,
+                              unsigned long long generation, int detail,
                               size_t transcript_limit,
                               size_t response_limit, int audio)
 {
     char stamp[LE_VOICE_HISTORY_TIMESTAMP_MAX * 2U + 1U];
     char request_id[LE_VOICE_HISTORY_REQUEST_ID_MAX * 2U + 1U];
-    char speaker[LE_VOICE_HISTORY_SPEAKER_MAX * 2U + 1U];
+    char wake_word[LE_VOICE_HISTORY_WAKE_WORD_MAX * 2U + 3U];
+    char ha_conversation[LE_VOICE_HISTORY_HA_CONVERSATION_MAX * 2U + 1U];
+    char ha_error[LE_VOICE_HISTORY_HA_ERROR_CODE_MAX * 2U + 3U];
+    char ha_object[LE_VOICE_HISTORY_HA_CONVERSATION_MAX * 2U +
+                   LE_VOICE_HISTORY_HA_ERROR_CODE_MAX * 2U + 160U];
     char transcript[LE_VOICE_HISTORY_DETAIL_TRANSCRIPT_CHARS * 2U + 1U];
     char response[LE_VOICE_HISTORY_DETAIL_RESPONSE_CHARS * 2U + 1U];
-    char wake_ms[16], capture_start_ms[16], second_stage_ms[16];
+    char wake_ms[16], capture_start_ms[16], speech_start_ms[16];
     char end_of_speech_ms[16], transcript_ms[16];
+    char assistant_start_ms[16], assistant_end_ms[16];
     char first_reply_audio_ms[16], end_of_playback_ms[16];
+    char score[16], cutoff[16], pre_roll_ms[16];
     const char *reason;
     char error[LE_VOICE_HISTORY_REASON_MAX * 2U + 2U];
     int transcript_truncated;
@@ -551,7 +593,6 @@ static int append_turn_object(char *out, size_t size,
         return -1;
     if (escape_into(stamp, sizeof(stamp), record->timestamp, 0) < 0 ||
         escape_into(request_id, sizeof(request_id), record->request_id, 0) < 0 ||
-        escape_into(speaker, sizeof(speaker), record->scores.speaker, 0) < 0 ||
         escape_into(transcript, sizeof(transcript), record->transcript,
                     transcript_limit) < 0 ||
         escape_into(response, sizeof(response), record->response,
@@ -560,16 +601,61 @@ static int append_turn_object(char *out, size_t size,
     format_step(wake_ms, sizeof(wake_ms), record->steps.wake_ms);
     format_step(capture_start_ms, sizeof(capture_start_ms),
                 record->steps.capture_start_ms);
-    format_step(second_stage_ms, sizeof(second_stage_ms),
-                record->steps.second_stage_ms);
+    format_step(speech_start_ms, sizeof(speech_start_ms),
+                record->steps.speech_start_ms);
     format_step(end_of_speech_ms, sizeof(end_of_speech_ms),
                 record->steps.end_of_speech_ms);
     format_step(transcript_ms, sizeof(transcript_ms),
                 record->steps.transcript_ms);
+    format_step(assistant_start_ms, sizeof(assistant_start_ms),
+                record->steps.assistant_start_ms);
+    format_step(assistant_end_ms, sizeof(assistant_end_ms),
+                record->steps.assistant_end_ms);
     format_step(first_reply_audio_ms, sizeof(first_reply_audio_ms),
                 record->steps.first_reply_audio_ms);
     format_step(end_of_playback_ms, sizeof(end_of_playback_ms),
                 record->steps.end_of_playback_ms);
+    format_score(score, sizeof(score), record->wake.score_reported,
+                 record->wake.score);
+    format_score(cutoff, sizeof(cutoff), record->wake.cutoff_reported,
+                 record->wake.cutoff);
+    format_step(pre_roll_ms, sizeof(pre_roll_ms), record->wake.pre_roll_ms);
+    if (record->wake.word[0]) {
+        if (escape_into(wake_word + 1, sizeof(wake_word) - 2U,
+                        record->wake.word, 0) < 0)
+            return -1;
+        wake_word[0] = '\"';
+        strcat(wake_word, "\"");
+    } else {
+        snprintf(wake_word, sizeof(wake_word), "null");
+    }
+    if (record->path == LE_VOICE_PATH_HOME_ASSISTANT) {
+        if (escape_into(ha_conversation, sizeof(ha_conversation),
+                        record->home_assistant.conversation_id, 0) < 0)
+            return -1;
+        if (record->home_assistant.error_code[0]) {
+            if (escape_into(ha_error + 1, sizeof(ha_error) - 2U,
+                            record->home_assistant.error_code, 0) < 0)
+                return -1;
+            ha_error[0] = '\"';
+            strcat(ha_error, "\"");
+        } else {
+            snprintf(ha_error, sizeof(ha_error), "null");
+        }
+        if (snprintf(ha_object, sizeof(ha_object),
+                     "{\"conversation_id\":\"%s\","
+                     "\"continue_conversation\":%s,\"streamed_reply\":%s,"
+                     "\"error_code\":%s}",
+                     ha_conversation,
+                     record->home_assistant.continue_conversation
+                         ? "true" : "false",
+                     record->home_assistant.streamed_reply
+                         ? "true" : "false",
+                     ha_error) >= (int)sizeof(ha_object))
+            return -1;
+    } else {
+        snprintf(ha_object, sizeof(ha_object), "null");
+    }
     transcript_truncated = record->transcript_truncated ||
         strlen(record->transcript) > transcript_limit;
     response_truncated = record->response_truncated ||
@@ -584,45 +670,62 @@ static int append_turn_object(char *out, size_t size,
     } else {
         snprintf(error, sizeof(error), "null");
     }
-    written = snprintf(
-        out, size,
-        "{\"id\":%llu,\"conversation_id\":%llu,\"turn_index\":%u,"
-        "\"kind\":\"%s\",\"path\":\"%s\",\"request_id\":\"%s\","
-        "\"timestamp\":\"%s\",\"status\":\"%s\","
-        "\"%s\":\"%s\",\"%s\":\"%s\","
-        "\"transcript_truncated\":%s,\"response_truncated\":%s,"
-        "\"transcript_length\":%u,\"response_length\":%u,"
-        "\"steps\":{\"wake_ms\":%s,\"capture_start_ms\":%s,"
-        "\"second_stage_ms\":%s,\"end_of_speech_ms\":%s,"
-        "\"transcript_ms\":%s,\"first_reply_audio_ms\":%s,"
-        "\"end_of_playback_ms\":%s},"
-        "\"scores\":{\"first_stage\":%.3f,\"first_stage_threshold\":%.3f,"
-        "\"second_stage\":%.3f,\"second_stage_threshold\":%.3f,"
-        "\"second_stage_verdict\":\"%s\",\"speaker\":\"%s\","
-        "\"speaker_score\":%.3f,\"speaker_threshold\":%.3f,"
-        "\"speaker_outcome\":\"%s\",\"playback_active\":%s},"
-        "\"error\":%s%s,\"history_generation\":%llu}",
-        (unsigned long long)record->id,
-        (unsigned long long)record->conversation_id, record->turn_index,
-        turn_kind_name(record->kind), turn_path_name(record->path), request_id,
-        stamp, le_voice_turn_status_name(record->status),
-        preview ? "transcript_preview" : "transcript", transcript,
-        preview ? "response_preview" : "response", response,
-        transcript_truncated ? "true" : "false",
-        response_truncated ? "true" : "false",
-        (unsigned)strlen(record->transcript),
-        (unsigned)strlen(record->response),
-        wake_ms, capture_start_ms, second_stage_ms, end_of_speech_ms,
-        transcript_ms, first_reply_audio_ms, end_of_playback_ms,
-        record->scores.first_stage, record->scores.first_stage_threshold,
-        record->scores.second_stage, record->scores.second_stage_threshold,
-        verdict_name(record->scores.second_stage_verdict), speaker,
-        record->scores.speaker_score, record->scores.speaker_threshold,
-        speaker_outcome_name(record->scores.speaker_outcome),
-        record->scores.playback_active ? "true" : "false",
-        error,
-        audio < 0 ? "" : (audio ? ",\"audio\":true" : ",\"audio\":false"),
-        generation);
+    if (detail) {
+        written = snprintf(
+            out, size,
+            "{\"id\":%llu,\"conversation_id\":%llu,\"turn_index\":%u,"
+            "\"kind\":\"%s\",\"path\":\"%s\",\"request_id\":\"%s\","
+            "\"timestamp\":\"%s\",\"status\":\"%s\","
+            "\"transcript\":\"%s\",\"response\":\"%s\","
+            "\"transcript_truncated\":%s,\"response_truncated\":%s,"
+            "\"transcript_length\":%u,\"response_length\":%u,"
+            "\"steps\":{\"wake_ms\":%s,\"capture_start_ms\":%s,"
+            "\"speech_start_ms\":%s,\"end_of_speech_ms\":%s,"
+            "\"transcript_ms\":%s,\"assistant_start_ms\":%s,"
+            "\"assistant_end_ms\":%s,\"first_reply_audio_ms\":%s,"
+            "\"end_of_playback_ms\":%s},"
+            "\"wake\":{\"word\":%s,\"score\":%s,\"cutoff\":%s,"
+            "\"playback_active\":%s,\"pre_roll_ms\":%s},"
+            "\"home_assistant\":%s,"
+            "\"error\":%s%s,\"history_generation\":%llu}",
+            (unsigned long long)record->id,
+            (unsigned long long)record->conversation_id, record->turn_index,
+            turn_kind_name(record->kind), turn_path_name(record->path),
+            request_id, stamp, le_voice_turn_status_name(record->status),
+            transcript, response,
+            transcript_truncated ? "true" : "false",
+            response_truncated ? "true" : "false",
+            (unsigned)strlen(record->transcript),
+            (unsigned)strlen(record->response),
+            wake_ms, capture_start_ms, speech_start_ms, end_of_speech_ms,
+            transcript_ms, assistant_start_ms, assistant_end_ms,
+            first_reply_audio_ms, end_of_playback_ms,
+            wake_word, score, cutoff,
+            record->wake.playback_active ? "true" : "false", pre_roll_ms,
+            ha_object, error,
+            audio < 0 ? "" : (audio ? ",\"audio\":true" : ",\"audio\":false"),
+            generation);
+    } else {
+        written = snprintf(
+            out, size,
+            "{\"id\":%llu,\"conversation_id\":%llu,\"turn_index\":%u,"
+            "\"kind\":\"%s\",\"path\":\"%s\",\"request_id\":\"%s\","
+            "\"timestamp\":\"%s\",\"status\":\"%s\","
+            "\"transcript_preview\":\"%s\",\"response_preview\":\"%s\","
+            "\"transcript_truncated\":%s,\"response_truncated\":%s,"
+            "\"transcript_length\":%u,\"response_length\":%u,"
+            "\"error\":%s,\"history_generation\":%llu}",
+            (unsigned long long)record->id,
+            (unsigned long long)record->conversation_id, record->turn_index,
+            turn_kind_name(record->kind), turn_path_name(record->path),
+            request_id, stamp, le_voice_turn_status_name(record->status),
+            transcript, response,
+            transcript_truncated ? "true" : "false",
+            response_truncated ? "true" : "false",
+            (unsigned)strlen(record->transcript),
+            (unsigned)strlen(record->response),
+            error, generation);
+    }
     return written;
 }
 
@@ -644,7 +747,7 @@ int le_voice_history_serialize_entry_audio(const struct le_voice_history *histor
     record = le_voice_history_find(history, id);
     if (!record)
         return -1;
-    written = append_turn_object(out, size, record, history->generation, 0,
+    written = append_turn_object(out, size, record, history->generation, 1,
                                  LE_VOICE_HISTORY_DETAIL_TRANSCRIPT_CHARS,
                                  LE_VOICE_HISTORY_DETAIL_RESPONSE_CHARS,
                                  audio < 0 ? -1 : (audio ? 1 : 0));
@@ -750,7 +853,7 @@ int le_voice_history_serialize_filtered_page(
     for (i = 0; i < count; ++i) {
         int len = append_turn_object(
             NULL, 0, matches[offset + i],
-            history->generation, 1, LE_VOICE_HISTORY_PREVIEW_CHARS,
+            history->generation, 0, LE_VOICE_HISTORY_PREVIEW_CHARS,
             LE_VOICE_HISTORY_PREVIEW_CHARS, -1);
 
         if (len < 0)
@@ -812,7 +915,7 @@ int le_voice_history_serialize_filtered_page(
             out[pos++] = ',';
         len = append_turn_object(out + pos, size - pos,
                                  matches[offset + i],
-                                 history->generation, 1,
+                                 history->generation, 0,
                                  LE_VOICE_HISTORY_PREVIEW_CHARS,
                                  LE_VOICE_HISTORY_PREVIEW_CHARS, -1);
         if (len < 0 || (size_t)len >= size - pos)

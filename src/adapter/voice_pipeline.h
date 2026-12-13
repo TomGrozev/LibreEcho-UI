@@ -16,6 +16,9 @@ struct le_voice_wake {
        Steps the voice log records are measured from here. */
     uint64_t detected_ms;
     float score;
+    int score_reported;
+    float cutoff;              /* the cutoff in force after sensitivity */
+    int cutoff_reported;
     float vad_score;
     int playback_active;
     char model[LE_VOICE_WAKE_MODEL_MAX];

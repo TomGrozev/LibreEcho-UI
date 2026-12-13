@@ -336,24 +336,34 @@ static void publish_wake_event(struct waked_ipc *ipc,
                                const struct le_wake_event *event) {
   char data[512];
   char message[LE_ADAPTER_MSG_MAX];
+  char cutoff_field[32] = "";
   int length;
 
     ++ipc->detected_count;
     ipc->last_event = *event;
     fprintf(stderr,
-            "waked: wake_event sample=%llu score=%.6f "
+            "waked: wake_event sample=%llu score=%.6f cutoff=%.3f "
             "vad_score=%.3f playback=%s model=%s\n",
             (unsigned long long)event->detection_sample,
-            event->score, event->vad_score,
+            event->score, event->cutoff, event->vad_score,
             event->playback_active ? "true" : "false",
             event->model_name);
+    /*
+     * The cutoff member is additive and appears only for a real detection:
+     * a button push or synthetic test carries 0, which a consumer must not
+     * mistake for the cutoff really used.
+     */
+    if (event->cutoff > 0.0f)
+      snprintf(cutoff_field, sizeof(cutoff_field), ",\"cutoff\":%.6f",
+               event->cutoff);
     if (snprintf(
             data, sizeof(data),
-            "{\"detection_sample\":%llu,\"score\":%.6f,"
+            "{\"detection_sample\":%llu,\"score\":%.6f%s,"
             "\"vad_score\":%.3f,\"playback_active\":%s,"
             "\"model\":\"%s\"}",
             (unsigned long long)event->detection_sample,
-            event->score, event->vad_score,
+            event->score, cutoff_field,
+            event->vad_score,
             event->playback_active ? "true" : "false",
             event->model_name) < (int)sizeof(data)) {
         length = le_adapter_format_event(
@@ -719,7 +729,7 @@ static void handle_control_client(struct waked_ipc *ipc,
   } else if (!strcmp(command, "test")) {
     const struct le_wake_event event = {metrics->processed_frames *
                                             LE_VOICE_AEC_FRAME_SAMPLES,
-                                        1.0f, 1.0f, 0, "synthetic-test"};
+                                        1.0f, 1.0f, 0, "synthetic-test", 0.0f};
 
     /* Settled like a real wake, so the owner can try the
      * nearest-device setting from any device. */
@@ -736,7 +746,7 @@ static void handle_control_client(struct waked_ipc *ipc,
      */
     const struct le_wake_event event = {
         metrics->processed_frames * LE_VOICE_AEC_FRAME_SAMPLES, 1.0f, 1.0f,
-        metrics->playback_active, "button"};
+        metrics->playback_active, "button", 0.0f};
 
     publish_wake_event(ipc, &event);
     (void)respond(client_fd, id, 1, "{\"listening\":true}");

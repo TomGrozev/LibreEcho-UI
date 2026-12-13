@@ -198,7 +198,7 @@ adapter "$RUN/wake.sock" listen >/dev/null
 
 PYTHONPATH="$H/lib" python3 - "$RUN/agent.sock" <<'PY'
 import json, sys, time
-from voice_log_probe import voice_log_page
+from voice_log_probe import voice_log_entry, voice_log_page
 
 sock = sys.argv[1]
 deadline = time.time() + 15
@@ -211,20 +211,11 @@ while time.time() < deadline:
 else:
     raise SystemExit("voice log stayed empty: %r" % (page,))
 
-deadline = time.time() + 8
-while time.time() < deadline:
-    step = ((page.get("turns") or [{}])[0].get("steps") or {}).get(
-        "end_of_playback_ms")
-    if step is not None:
-        break
-    time.sleep(0.1)
-    page = voice_log_page(sock)
-
 turns = page.get("turns") or []
 
-def check(ok, message):
+def check(ok, message, seen=None):
     if not ok:
-        raise SystemExit("FAIL: %s\npage=%s" % (message, json.dumps(page)))
+        raise SystemExit("FAIL: %s\npage=%s" % (message, json.dumps(seen or page)))
 
 check(page.get("total") == 1, "expected exactly one turn, total=%r"
       % page.get("total"))
@@ -237,32 +228,65 @@ check(turn.get("transcript_preview") == "what time is it",
       "transcript_preview=%r" % turn.get("transcript_preview"))
 check(turn.get("response_preview") == "Hello",
       "response_preview=%r" % turn.get("response_preview"))
-steps = turn.get("steps") or {}
-check(steps.get("wake_ms") == 0, "steps.wake_ms=%r" % steps.get("wake_ms"))
-check(type(steps.get("end_of_speech_ms")) is int,
-      "steps.end_of_speech_ms=%r" % steps.get("end_of_speech_ms"))
-check(type(steps.get("transcript_ms")) is int,
-      "steps.transcript_ms=%r" % steps.get("transcript_ms"))
-first_reply_audio_ms = steps.get("first_reply_audio_ms")
-check(type(first_reply_audio_ms) is int,
-      "steps.first_reply_audio_ms=%r" % (first_reply_audio_ms,))
-end_of_playback_ms = steps.get("end_of_playback_ms")
-check(type(end_of_playback_ms) is int,
-      "steps.end_of_playback_ms=%r" % (end_of_playback_ms,))
-check(end_of_playback_ms >= first_reply_audio_ms,
-      "steps.end_of_playback_ms=%r < steps.first_reply_audio_ms=%r"
-      % (end_of_playback_ms, first_reply_audio_ms))
-scores = turn.get("scores") or {}
-check(scores.get("first_stage") == 1.0,
-      "scores.first_stage=%r" % scores.get("first_stage"))
-first_stage_threshold = scores.get("first_stage_threshold")
-check(isinstance(first_stage_threshold, (int, float)) and
-      not isinstance(first_stage_threshold, bool),
-      "scores.first_stage_threshold=%r" % (first_stage_threshold,))
+# The page record is the summary form: the detail-only objects are absent.
+check(not any(key in turn for key in ("steps", "wake", "home_assistant")),
+      "page record carries detail keys")
+record_id = turn.get("id")
+check(type(record_id) is int and record_id > 0, "id=%r" % (record_id,))
 # le_voice_history_init() starts a fresh history at generation 1; only a
 # clear bumps it.
 check(page.get("history_generation") == 1,
       "history_generation=%r" % page.get("history_generation"))
 
-print("PASS voice-log-turn: one local turn with steps and scores")
+deadline = time.time() + 8
+entry = None
+while time.time() < deadline:
+    entry = voice_log_entry(sock, record_id)
+    if ((entry.get("steps") or {}).get("end_of_playback_ms")) is not None:
+        break
+    time.sleep(0.1)
+
+check(entry.get("id") == record_id, "entry id=%r" % (entry.get("id"),), entry)
+check(entry.get("transcript") == "what time is it",
+      "transcript=%r" % entry.get("transcript"), entry)
+check(entry.get("response") == "Hello", "response=%r" % entry.get("response"),
+      entry)
+steps = entry.get("steps") or {}
+check(sorted(steps) == [
+    "assistant_end_ms", "assistant_start_ms", "capture_start_ms",
+    "end_of_playback_ms", "end_of_speech_ms", "first_reply_audio_ms",
+    "speech_start_ms", "transcript_ms", "wake_ms"], "steps keys=%r"
+    % sorted(steps), entry)
+check(steps.get("wake_ms") == 0, "steps.wake_ms=%r" % steps.get("wake_ms"),
+      entry)
+# The local pipeline arms capture at the wake and does not measure speech
+# onset, so capture_start_ms is a measured 0 and speech_start_ms is null.
+check(steps.get("capture_start_ms") == 0,
+      "steps.capture_start_ms=%r" % steps.get("capture_start_ms"), entry)
+check(steps.get("speech_start_ms") is None,
+      "steps.speech_start_ms=%r" % steps.get("speech_start_ms"), entry)
+check(type(steps.get("end_of_speech_ms")) is int,
+      "steps.end_of_speech_ms=%r" % steps.get("end_of_speech_ms"), entry)
+check(type(steps.get("transcript_ms")) is int,
+      "steps.transcript_ms=%r" % steps.get("transcript_ms"), entry)
+first_reply_audio_ms = steps.get("first_reply_audio_ms")
+check(type(first_reply_audio_ms) is int,
+      "steps.first_reply_audio_ms=%r" % (first_reply_audio_ms,), entry)
+end_of_playback_ms = steps.get("end_of_playback_ms")
+check(type(end_of_playback_ms) is int,
+      "steps.end_of_playback_ms=%r" % (end_of_playback_ms,), entry)
+check(end_of_playback_ms >= first_reply_audio_ms,
+      "steps.end_of_playback_ms=%r < steps.first_reply_audio_ms=%r"
+      % (end_of_playback_ms, first_reply_audio_ms), entry)
+wake = entry.get("wake") or {}
+check(wake.get("pre_roll_ms") == 0, "wake.pre_roll_ms=%r"
+      % (wake.get("pre_roll_ms"),), entry)
+check(wake.get("playback_active") is False,
+      "wake.playback_active=%r" % (wake.get("playback_active"),), entry)
+check(entry.get("home_assistant") is None,
+      "home_assistant=%r" % (entry.get("home_assistant"),), entry)
+check(entry.get("history_generation") == 1,
+      "entry history_generation=%r" % (entry.get("history_generation"),), entry)
+
+print("PASS voice-log-turn: one local turn with its nine steps")
 PY

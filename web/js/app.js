@@ -2523,16 +2523,24 @@ function bindRecovery(){
 }
 /* Voice log (#48): agentd's RAM voice history as a page. One record per turn,
    newest first, from both the local and Home Assistant paths. The ring holds 50
-   records, so the list is fetched page by page; a turn's transcript, reply,
-   scores and audio are fetched only when the owner opens that row. The 5 s
-   refresh re-renders only when the turn list changed and otherwise leaves the
-   open row and its audio alone. It never opens a row by itself, and a row the
-   filters removed takes its detail with it. */
+   records, so the list is fetched page by page as summaries; a turn's timeline,
+   wake and Home Assistant facts, text and audio are fetched only when the owner
+   opens that row. The 5 s refresh re-renders only when the turn list changed and
+   otherwise leaves the open row and its audio alone; a rebuild redraws an open
+   row from its cached detail with the same sections expanded. It never opens a
+   row by itself, and a row the filters removed takes its detail with it. */
 const VOICE_LOG_REFRESH_MS=5000;
 const VOICE_LOG_MAX_RECORDS=50;
 const VOICE_LOG_STATUSES=['completed','stt_failed','assistant_failed','tts_failed','cancelled','timed_out','rejected','self_wake'];
 const VOICE_LOG_PATHS=[['','All paths'],['home_assistant','Home Assistant'],['local','Local']];
-const VOICE_LOG_STEPS=[['wake_ms','Wake'],['capture_start_ms','Capture started'],['second_stage_ms','Second-stage check'],['end_of_speech_ms','End of speech'],['transcript_ms','Transcript ready'],['first_reply_audio_ms','First reply audio'],['end_of_playback_ms','End of playback']];
+const VOICE_LOG_STEPS=[['wake_ms','listening'],['capture_start_ms','listening'],['speech_start_ms','listening'],['end_of_speech_ms','listening'],['transcript_ms','understanding'],['assistant_start_ms','understanding'],['assistant_end_ms','understanding'],['first_reply_audio_ms','replying'],['end_of_playback_ms','replying']];
+/* Understanding runs from the end of speech to the first reply audio, so the
+   three phases cover the turn without a gap for speech synthesis. */
+const VOICE_LOG_PHASES=[['listening','Listening','wake_ms','end_of_speech_ms'],['understanding','Understanding','end_of_speech_ms','first_reply_audio_ms'],['replying','Replying','first_reply_audio_ms','end_of_playback_ms']];
+const VOICE_LOG_FAILED_STEP={stt_failed:'transcript_ms',assistant_failed:'assistant_end_ms',tts_failed:'first_reply_audio_ms'};
+/* waked reports these two sources in place of a model name; their score is
+   fixed, so a confidence line would mean nothing. */
+const VOICE_LOG_WAKE_SOURCES={button:'Action button','synthetic-test':'Wake test'};
 let voiceLogSeq=0;
 let voiceLogOpen=new Map();
 let voiceLogFilter={path:'',status:'',wakes:false};
@@ -2588,36 +2596,150 @@ function voiceLogTotalText(data){
  const reported=Number(data&&data.total),total=Number.isFinite(reported)&&reported>=0?reported:shown;
  return `${total} turn${total===1?'':'s'}${total>shown?` · showing the newest ${shown}`:''}`;
 }
-function voiceLogStepTime(value){
- if(value===null||value===undefined||value==='')return '—';
+function voiceLogNumber(value){
+ if(value===null||value===undefined||value==='')return null;
  const n=Number(value);
- return Number.isFinite(n)?`${n} ms`:'—';
+ return Number.isFinite(n)?n:null;
 }
-function voiceLogScore(value){const n=Number(value);return Number.isFinite(n)?n.toFixed(2):'—'}
-function voiceLogScorePair(value,threshold){return `${voiceLogScore(value)} / ${voiceLogScore(threshold)}`}
+function voiceLogMs(value){const n=voiceLogNumber(value);return n!==null&&n>=0?Math.round(n):null}
+function voiceLogTimeHtml(ms){return `<span class="voice-time" title="${ms} ms">${ms<1000?`${ms} ms`:`${(ms/1000).toFixed(2)} s`}</span>`}
+function voiceLogYesNo(value){return value===true||value===1?'Yes':(value===false||value===0?'No':'Not reported')}
+function voiceLogConfidence(wake){
+ const score=voiceLogNumber(wake&&wake.score),cutoff=voiceLogNumber(wake&&wake.cutoff);
+ if(score===null)return 'Not reported';
+ return cutoff===null?`${score.toFixed(2)}, cutoff not reported`:`${score.toFixed(2)}, needs ${cutoff.toFixed(2)}`;
+}
+/* [wake word text, confidence text or null when the source has no score]. */
+function voiceLogWakeFacts(wake){
+ const source=VOICE_LOG_WAKE_SOURCES[wake.word];
+ return source?[source,null]:[wake.word?String(wake.word):'Not reported',voiceLogConfidence(wake)];
+}
 function voiceLogPathLabel(path){return path==='home_assistant'?'Home Assistant':'Local'}
-function voiceLogDetailHtml(d){
- const steps=d&&d.steps?d.steps:{},scores=d&&d.scores?d.scores:{},id=esc(d&&d.id);
- const timeline=VOICE_LOG_STEPS.map(([key,label])=>`<li class="${steps[key]===null||steps[key]===undefined?'voice-step-empty':''}"><span class="voice-step-label">${esc(label)}</span><span class="voice-step-time">${esc(voiceLogStepTime(steps[key]))}</span></li>`).join('');
- const audio=d&&d.audio===true
+function voiceLogKindLabel(kind){return kind==='follow_up'?'Follow-up':(kind==='barge_in'?'Barge-in':'')}
+/* [label, what happened] for one step. The Home Assistant wording names the
+   pipeline event a step comes from, so it can be matched against HA's own
+   pipeline debug view. */
+function voiceLogStepCopy(key,d){
+ const ha=d.path==='home_assistant',word=d.wake&&d.wake.word;
+ switch(key){
+  case 'wake_ms':
+   if(d.kind==='follow_up')return ['Follow-up started',ha?'Home Assistant asked to continue the conversation, so the device listened again without a wake word.':'The reply expected an answer, so the device listened again without a wake word.'];
+   if(word==='button')return ['Action button pressed',ha?'The action button started the turn and the device asked Home Assistant to start a voice pipeline run.':'The action button started the turn.'];
+   if(word==='synthetic-test')return ['Wake test',ha?'A wake test started the turn and the device asked Home Assistant to start a voice pipeline run.':'A wake test started the turn.'];
+   return [d.kind==='barge_in'?'Wake word heard over the reply':'Wake word heard',(d.kind==='barge_in'?'The wake word interrupted a reply that was playing. ':'')+(ha?'The device heard the wake word and asked Home Assistant to start a voice pipeline run.':'The device heard the wake word on its own microphone.')];
+  case 'capture_start_ms':return ha?['Streaming to Home Assistant','Home Assistant accepted the run (run-start) and the device began streaming microphone audio to it.']:['Listening','The device began recording the command.'];
+  case 'speech_start_ms':return ['Speech detected',ha?"Home Assistant's voice activity detector heard speech begin (stt-vad-start).":'The device heard speech begin.'];
+  case 'end_of_speech_ms':return ['Speech ended',ha?"Home Assistant's voice activity detector heard speech stop (stt-vad-end), or the device stopped streaming, whichever came first.":'The device decided the command had ended and stopped recording.'];
+  case 'transcript_ms':return ['Transcript ready',ha?"Home Assistant's speech-to-text finished (stt-end) and sent back the transcript.":'On-device speech recognition produced the transcript.'];
+  case 'assistant_start_ms':return ha?['Home Assistant processing','Home Assistant handed the transcript to its conversation agent (intent-start).']:['Assistant working','The assistant started working on the request.'];
+  case 'assistant_end_ms':return ['Reply ready',ha?"Home Assistant's conversation agent finished (intent-end) with the reply text.":'The assistant finished with the reply text.'];
+  case 'first_reply_audio_ms':return ['Reply audio started','The device started playing the spoken reply.'];
+  default:return ['Reply finished','The spoken reply finished playing.'];
+ }
+}
+function voiceLogOutcomeText(status){
+ return ({completed:'The turn completed.',cancelled:'The turn was cancelled before it finished.',timed_out:'The turn ran out of time before it finished.',rejected:'The wake was rejected, so no command was taken.',self_wake:"The wake word came from the device's own playback, so it was ignored."})[status]||`The turn ended with status ${status}.`;
+}
+function voiceLogErrorFacts(d){
+ const facts=[],code=d.home_assistant&&d.home_assistant.error_code;
+ if(d.error)facts.push(['Reason',esc(d.error)]);
+ if(code)facts.push(['Home Assistant error',`<code>${esc(code)}</code>`]);
+ return facts;
+}
+function voiceLogStepHtml(key,phase,label,sentence,time,facts,classes,open){
+ return `<li class="voice-step voice-phase-${phase}${classes}"><details data-open-key="${esc(key)}"${open.has(key)?' open':''}>`+
+  `<summary><span class="voice-step-label">${esc(label)}</span><span class="voice-step-time">${time}</span></summary>`+
+  `<div class="voice-step-body"><p>${esc(sentence)}</p>${facts.length?`<dl class="voice-step-facts">${facts.map(([name,value])=>`<dt>${esc(name)}</dt><dd>${value}</dd>`).join('')}</dl>`:''}</div>`+
+ `</details></li>`;
+}
+function voiceLogTimelineHtml(d,open){
+ const steps=d.steps&&typeof d.steps==='object'?d.steps:{},ha=d.path==='home_assistant';
+ const wake=d.wake&&typeof d.wake==='object'?d.wake:{},assistant=d.home_assistant&&typeof d.home_assistant==='object'?d.home_assistant:{};
+ const failedKey=VOICE_LOG_FAILED_STEP[d.status],origin=d.kind==='follow_up'?'After listening started':'After the wake';
+ const rows=[];let previous=null;
+ for(const [key,phase] of VOICE_LOG_STEPS){
+  const ms=voiceLogMs(steps[key]),failed=key===failedKey;
+  /* The local path does not measure speech start, so a row there would only
+     ever say Not reported. */
+  if(ms===null&&key==='speech_start_ms'&&!ha)continue;
+  const [label,sentence]=voiceLogStepCopy(key,d),facts=[];
+  if(ms!==null&&key!=='wake_ms'){
+   facts.push([origin,voiceLogTimeHtml(ms)]);
+   if(previous)facts.push(['Since '+previous.label.toLowerCase(),voiceLogTimeHtml(Math.max(0,ms-previous.ms))]);
+  }
+  if(key==='wake_ms'&&d.kind!=='follow_up'){
+   const [word,confidence]=voiceLogWakeFacts(wake),preRoll=voiceLogMs(wake.pre_roll_ms);
+   facts.push(['Wake word',esc(word)]);
+   if(confidence!==null)facts.push(['Confidence',esc(confidence)]);
+   facts.push(['During playback',voiceLogYesNo(wake.playback_active===true)],
+    ['Command audio',preRoll===null?'Not reported':(preRoll===0?'Starts at the wake':`Includes ${voiceLogTimeHtml(preRoll)} from before the wake word`)]);
+  }
+  if(key==='transcript_ms'&&ms!==null&&voiceLogNumber(d.transcript_length)!==null){
+   const length=voiceLogNumber(d.transcript_length),kept=[...String(d.transcript||'')].length;
+   facts.push(['Transcript',d.transcript_truncated===true?`${length} characters; the first ${kept} are kept`:`${length} characters`]);
+  }
+  if(key==='assistant_end_ms'&&ha)facts.push(['Continue conversation',voiceLogYesNo(assistant.continue_conversation)]);
+  if(key==='first_reply_audio_ms'&&ha)facts.push(['Reply audio',typeof assistant.streamed_reply!=='boolean'?'Not reported':(assistant.streamed_reply?'Streamed while Home Assistant was still synthesizing it':'Played after the full reply was synthesized')]);
+  if(failed)facts.push(...voiceLogErrorFacts(d));
+  rows.push(voiceLogStepHtml(key,phase,label,sentence,ms===null?(failed?'Failed':'Not reported'):voiceLogTimeHtml(ms),facts,(ms===null?' voice-step-empty':'')+(failed?' voice-step-failed':''),open));
+  if(ms!==null)previous={ms,label};
+ }
+ const errorFacts=voiceLogErrorFacts(d),status=String(d.status||'completed');
+ if(!failedKey&&(status!=='completed'||errorFacts.length)){
+  const tone=voiceTurnStatusClass(status);
+  rows.push(voiceLogStepHtml('outcome','outcome','Turn ended',voiceLogOutcomeText(status),esc(status),errorFacts,tone==='error'?' voice-step-failed':(tone==='neutral'?' voice-step-neutral':''),open));
+ }
+ return rows.join('');
+}
+function voiceLogPhasesHtml(steps){
+ const parts=[];
+ for(const [phase,label,from,to] of VOICE_LOG_PHASES){
+  const start=voiceLogMs(steps[from]),end=voiceLogMs(steps[to]);
+  if(start!==null&&end!==null&&end>=start)parts.push(`<span class="voice-phase voice-phase-${phase}">${label} ${voiceLogTimeHtml(end-start)}</span>`);
+ }
+ return parts.length?`<p class="voice-phases">${parts.join('')}</p>`:'';
+}
+function voiceLogWakeHtml(d){
+ const wake=d.wake&&typeof d.wake==='object'?d.wake:{};
+ if(d.kind==='follow_up'&&!wake.word&&voiceLogNumber(wake.score)===null)return '<section><h4>Wake</h4><p class="muted">A follow-up turn; no wake word was needed.</p></section>';
+ const [word,confidence]=voiceLogWakeFacts(wake);
+ return `<section><h4>Wake</h4><dl class="facts"><dt>Wake word</dt><dd>${esc(word)}</dd>${confidence===null?'':`<dt>Confidence</dt><dd>${esc(confidence)}</dd>`}<dt>During playback</dt><dd>${voiceLogYesNo(wake.playback_active===true)}</dd></dl></section>`;
+}
+function voiceLogAssistantHtml(d){
+ if(d.path!=='home_assistant')return '';
+ const h=d.home_assistant&&typeof d.home_assistant==='object'?d.home_assistant:{};
+ return `<section><h4>Home Assistant</h4><dl class="facts">`+
+  `<dt>Conversation</dt><dd class="voice-log-id">${esc(h.conversation_id||'Not reported')}</dd>`+
+  `<dt>Continued conversation</dt><dd>${voiceLogYesNo(h.continue_conversation)}</dd>`+
+  `<dt>Streamed reply</dt><dd>${voiceLogYesNo(h.streamed_reply)}</dd>`+
+  `<dt>Error code</dt><dd>${h.error_code?`<code>${esc(h.error_code)}</code>`:'None'}</dd>`+
+ `</dl></section>`;
+}
+function voiceLogTechHtml(d,open){
+ const row=(name,value)=>`<dt>${name}</dt><dd class="voice-log-id">${esc(value===null||value===undefined||value===''?'Not reported':value)}</dd>`;
+ return `<details class="voice-tech" data-open-key="technical"${open.has('technical')?' open':''}><summary>Technical details</summary>`+
+  `<dl class="facts">${row('Record',d.id)}${row('Request id',d.request_id)}${row('Conversation',d.conversation_id)}${row('Turn index',d.turn_index)}${row('Kind',d.kind)}${row('History generation',d.history_generation)}</dl>`+
+ `</details>`;
+}
+/* `open` holds the data-open-key of every expanded step and section, so a
+   redraw after a list refresh keeps them expanded. */
+function voiceLogDetailHtml(d,open=new Set()){
+ d=d&&typeof d==='object'?d:{};
+ const id=esc(d.id),steps=d.steps&&typeof d.steps==='object'?d.steps:{};
+ const audio=d.audio===true
   ?`<audio controls preload="none" data-voice-audio="${id}"></audio><a class="secondary-btn action-link" data-voice-download="${id}" href="/api/v1/assistant/history/${encodeURIComponent(String(d.id))}/audio" download="turn-${id}.wav">Download WAV</a><p class="muted voice-detail-note">Kept in RAM only; it disappears on reboot or Clear.</p>`
   :'<p class="muted voice-detail-note">Audio not kept for this turn.</p>';
  return `<div class="voice-detail">`+
   `<div class="voice-detail-top">`+
-   `<section><h4>Timeline</h4><ol class="voice-timeline">${timeline}</ol></section>`+
-   `<section><h4>Scores</h4><dl class="facts">`+
-    (d&&d.status?`<dt>Status</dt><dd>${esc(String(d.status))}</dd>`:'')+
-    `<dt>Wake score</dt><dd>${esc(voiceLogScorePair(scores.first_stage,scores.first_stage_threshold))}</dd>`+
-    `<dt>Second stage</dt><dd>${esc(voiceLogScorePair(scores.second_stage,scores.second_stage_threshold))} · ${esc(String(scores.second_stage_verdict||'none'))}</dd>`+
-    `<dt>Speaker</dt><dd>${esc(String(scores.speaker||'Unknown'))} · ${esc(voiceLogScorePair(scores.speaker_score,scores.speaker_threshold))} · ${esc(String(scores.speaker_outcome||'unknown'))}</dd>`+
-    (scores.playback_active?'<dt>During playback</dt><dd>Yes</dd>':'')+
-   `</dl></section>`+
+   `<section><h4>Timeline</h4>${voiceLogPhasesHtml(steps)}<ol class="voice-timeline">${voiceLogTimelineHtml(d,open)}</ol></section>`+
+   `<div class="voice-detail-facts">${voiceLogWakeHtml(d)}${voiceLogAssistantHtml(d)}</div>`+
   `</div>`+
   `<div class="voice-detail-words">`+
-   `<section><h4>Transcript</h4><p class="voice-log-text">${esc((d&&d.transcript)||'—')}</p></section>`+
-   `<section><h4>Reply</h4><p class="voice-log-text">${esc((d&&d.response)||'—')}</p></section>`+
+   `<section><h4>Transcript</h4><p class="voice-log-text">${d.transcript?esc(d.transcript):'<span class="muted">No transcript</span>'}</p></section>`+
+   `<section><h4>Reply</h4><p class="voice-log-text">${d.response?esc(d.response):'<span class="muted">No reply</span>'}</p></section>`+
   `</div>`+
   `<div class="voice-detail-audio"><h4>Audio</h4>${audio}</div>`+
+  voiceLogTechHtml(d,open)+
  `</div>`;
 }
 function voiceLogReleaseAudio(){
@@ -2649,12 +2771,26 @@ async function voiceLogAttachAudio(id,body){
   if(box)box.innerHTML=`<h4>Audio</h4><p class="error-text">${esc(error.message)}</p>`;
  }
 }
+function voiceLogShowDetail(body,d,open){
+ body.innerHTML=voiceLogDetailHtml(d,open);
+ for(const el of $$('details[data-open-key]',body)){
+  const key=el.getAttribute('data-open-key');
+  el.addEventListener('toggle',()=>{if(el.open)open.add(key);else open.delete(key)});
+ }
+}
+/* A recorded turn does not change, so an open row keeps its detail and only a
+   new history_generation (see voiceLogRenderList) sends it back to the device. */
 async function voiceLogDetailInto(id,body,generation,seq){
  if(!body)return;
+ const entry=voiceLogOpen.get(id)||{detail:null,open:new Set()};
  try{
-  const d=await api('/assistant/history/'+encodeURIComponent(String(id)));
-  if(generation!==state.renderGeneration||seq!==voiceLogSeq||body.isConnected===false)return;
-  body.innerHTML=voiceLogDetailHtml(d);
+  let d=entry.detail;
+  if(!d){
+   d=await api('/assistant/history/'+encodeURIComponent(String(id)));
+   if(voiceLogOpen.get(id)===entry)entry.detail=d;
+   if(generation!==state.renderGeneration||seq!==voiceLogSeq||body.isConnected===false)return;
+  }
+  voiceLogShowDetail(body,d,entry.open);
   if(d&&d.audio===true)await voiceLogAttachAudio(id,body);
  }catch(error){
   if(generation===state.renderGeneration&&seq===voiceLogSeq&&body.isConnected!==false)body.innerHTML=`<p class="error-text">${esc(error.message)}</p>`;
@@ -2662,15 +2798,14 @@ async function voiceLogDetailInto(id,body,generation,seq){
 }
 function voiceLogRowHtml(turn){
  const id=String(turn.id),open=voiceLogOpen.has(id),status=String(turn.status||'completed');
- const preview=String(turn.transcript_preview??turn.transcript??'');
- const speaker=turn.scores&&turn.scores.speaker?String(turn.scores.speaker):'';
+ const preview=String(turn.transcript_preview??turn.transcript??''),kind=voiceLogKindLabel(turn.kind);
  return `<div class="voice-turn voice-log-row" role="listitem" data-id="${esc(id)}">`+
   `<button type="button" class="voice-log-open" data-id="${esc(id)}" aria-expanded="${open?'true':'false'}">`+
    `<span class="voice-log-line">`+
     `<time>${esc(voiceTurnTime(turn))}</time>`+
     `<span class="voice-log-path">${esc(voiceLogPathLabel(turn.path))}</span>`+
+    (kind?`<span class="voice-log-kind">${esc(kind)}</span>`:'')+
     `<span class="status ${voiceTurnStatusClass(status)}">${esc(status)}</span>`+
-    `<span class="voice-log-speaker${speaker?'':' muted'}">${esc(speaker||'Unknown speaker')}</span>`+
     `<span class="voice-log-chevron" aria-hidden="true"></span>`+
    `</span>`+
    `<span class="voice-preview">${esc(preview)||'<span class="muted">No transcript</span>'}</span>`+
@@ -2698,15 +2833,15 @@ async function voiceLogToggle(id,row,generation){
   if(button)button.setAttribute('aria-expanded','false');
   return;
  }
- voiceLogOpen.set(id,true);
+ voiceLogOpen.set(id,{detail:null,open:new Set()});
  body.hidden=false;
  if(button)button.setAttribute('aria-expanded','true');
  body.innerHTML='<p class="muted">Loading…</p>';
  await voiceLogDetailInto(id,body,generation,voiceLogSeq);
 }
 function voiceLogTurnsSignature(turns){
- return turns.map(turn=>[turn.id,turn.timestamp,turn.status,turn.path,
-  turn.transcript_preview,turn.scores&&turn.scores.speaker].join('\u0001')).join('\u0002');
+ return turns.map(turn=>[turn.id,turn.timestamp,turn.status,turn.path,turn.kind,
+  turn.transcript_preview,turn.history_generation].join('\u0001')).join('\u0002');
 }
 function voiceLogAudioPlaying(){
  const list=$('#voice-log-list');
@@ -2724,6 +2859,7 @@ function voiceLogRenderList(data,generation,seq){
  voiceLogListSignature=signature;
  const present=new Set(turns.map(t=>String(t.id)));
  for(const id of Array.from(voiceLogOpen.keys()))if(!present.has(id))voiceLogOpen.delete(id);
+ for(const turn of turns){const entry=voiceLogOpen.get(String(turn.id));if(entry&&entry.detail&&entry.detail.history_generation!==turn.history_generation)entry.detail=null}
  list.innerHTML=turns.length?turns.map(voiceLogRowHtml).join(''):'<p class="muted">No turns match these filters.</p>';
  voiceLogBindRows(generation,seq);
 }

@@ -118,7 +118,7 @@ int main(int argc, char **argv)
             return 1;
     length = le_adapter_format_event(
         event, sizeof(event), "wake_detected",
-        "{\"detection_sample\":640,\"score\":0.8,"
+        "{\"detection_sample\":640,\"score\":0.8,\"cutoff\":0.62,"
         "\"vad_score\":1.0,\"playback_active\":false,"
         "\"model\":\"mock\"}");
     if (length < 0 ||

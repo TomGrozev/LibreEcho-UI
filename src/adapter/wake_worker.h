@@ -25,6 +25,12 @@ struct le_wake_event {
    * self-contained rather than copying a process-local pointer.
    */
   char model_name[24];
+  /*
+   * Accept cutoff in force after the owner sensitivity was applied. 0 means
+   * the event did not come from a model detection (button push, synthetic
+   * test), so the consumer must report it as not measured rather than 0.
+   */
+  float cutoff;
 };
 
 struct le_wake_worker_metrics {

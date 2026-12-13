@@ -173,6 +173,12 @@ int main(void)
         struct le_voice_wake begin_wake;
         int begin_called;
         float first_score;
+        float first_cutoff;
+        int first_score_reported;
+        int first_cutoff_reported;
+        int follow_up_score_reported;
+        int follow_up_cutoff_reported;
+        float follow_up_cutoff;
         float first_vad;
         int first_playback;
         char first_model[LE_VOICE_WAKE_MODEL_MAX];
@@ -183,6 +189,12 @@ int main(void)
         begin_wake = state.begin_wake;
         begin_called = state.begin_called;
         first_score = state.first_turn.wake.score;
+        first_score_reported = state.first_turn.wake.score_reported;
+        first_cutoff = state.first_turn.wake.cutoff;
+        first_cutoff_reported = state.first_turn.wake.cutoff_reported;
+        follow_up_score_reported = state.turn.wake.score_reported;
+        follow_up_cutoff_reported = state.turn.wake.cutoff_reported;
+        follow_up_cutoff = state.turn.wake.cutoff;
         first_vad = state.first_turn.wake.vad_score;
         first_playback = state.first_turn.wake.playback_active;
         snprintf(first_model, sizeof(first_model), "%s",
@@ -214,6 +226,19 @@ int main(void)
         CHECK(begin_wake.vad_score > 0.99f);
         CHECK(begin_wake.playback_active == 0);
         CHECK(!strcmp(begin_wake.model, "mock"));
+        /* The wake event carries its score and the cutoff in force: both are
+           parsed and marked reported on the hook and on the turn. */
+        CHECK(begin_wake.score_reported == 1);
+        CHECK(begin_wake.cutoff_reported == 1);
+        CHECK(begin_wake.cutoff > 0.61f && begin_wake.cutoff < 0.63f);
+        CHECK(first_score_reported == 1);
+        CHECK(first_cutoff_reported == 1);
+        CHECK(first_cutoff > 0.61f && first_cutoff < 0.63f);
+        /* A follow-up turn begins without a wake event, so nothing invented
+           is reported: the record keeps it null rather than 0. */
+        CHECK(!follow_up_score_reported);
+        CHECK(!follow_up_cutoff_reported);
+        CHECK(follow_up_cutoff == 0.0f);
         CHECK(first_score > 0.79f && first_score < 0.81f);
         CHECK(first_vad > 0.99f);
         CHECK(first_playback == 0);

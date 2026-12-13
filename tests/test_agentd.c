@@ -376,6 +376,121 @@ static int test_voice_log_empty_conversation(const char *socket_path)
     return 0;
 }
 
+/*
+ * The Home Assistant side of a turn, the bounded summary and the not-measured
+ * readings. The collection keeps a 120-character preview of each text; the
+ * entry carries every step, the wake that opened the turn and HA's own
+ * identifiers. A score or cutoff the report never carried is null, never 0.
+ */
+static int test_voice_log_home_assistant(const char *socket_path)
+{
+    char response[LE_ADAPTER_MSG_MAX];
+    char args[2048];
+    char transcript[201];
+    char needle[256];
+    unsigned long long generation;
+    unsigned long long id;
+    unsigned i;
+
+    PAGE_CHECK(call(socket_path, "voice_history", NULL,
+                    response, sizeof(response)) == 0);
+    generation = json_u64_at(response, "history_generation", 0);
+    PAGE_CHECK(generation != ULLONG_MAX);
+    for (i = 0; i < 200; ++i)
+        transcript[i] = (char)('0' + (int)(i % 10));
+    transcript[200] = '\0';
+    snprintf(args, sizeof(args),
+             "{\"generation\":%llu,\"ha_conversation\":\"ha-turn-1\","
+             "\"continued\":0,\"status\":\"completed\","
+             "\"transcript\":\"%s\",\"response\":\"The light is on.\","
+             "\"wake_ms\":0,\"capture_start_ms\":5,\"speech_start_ms\":120,"
+             "\"end_of_speech_ms\":900,\"transcript_ms\":950,"
+             "\"assistant_start_ms\":1000,\"assistant_end_ms\":2000,"
+             "\"first_reply_audio_ms\":2100,\"end_of_playback_ms\":4000,"
+             "\"wake_word\":\"okay_nabu\",\"wake_score\":0.973,"
+             "\"playback_active\":1,\"pre_roll_ms\":40,"
+             "\"continue_conversation\":1,\"streamed_reply\":1}",
+             generation, transcript);
+    PAGE_CHECK(call(socket_path, "voice_log_report", args,
+                    response, sizeof(response)) == 0);
+    id = json_u64_at(response, "id", 0);
+    PAGE_CHECK(id != ULLONG_MAX && id != 0);
+
+    PAGE_CHECK(call(socket_path, "voice_history", NULL,
+                    response, sizeof(response)) == 0);
+    PAGE_CHECK(json_valid(response));
+    /* 120 characters of preview, not 24 and not the whole 200. */
+    snprintf(needle, sizeof(needle), "\"transcript_preview\":\"%.120s\"",
+             transcript);
+    PAGE_CHECK(strstr(response, needle) != NULL);
+    snprintf(needle, sizeof(needle), "\"transcript_preview\":\"%.121s",
+             transcript);
+    PAGE_CHECK(strstr(response, needle) == NULL);
+    PAGE_CHECK(strstr(response, "\"transcript_length\":200") != NULL);
+    PAGE_CHECK(strstr(response, "\"transcript_truncated\":false") != NULL);
+    PAGE_CHECK(strstr(response, "\"steps\":") == NULL);
+    PAGE_CHECK(strstr(response, "\"wake\":") == NULL);
+    PAGE_CHECK(strstr(response, "\"home_assistant\":") == NULL);
+
+    snprintf(args, sizeof(args), "{\"id\":%llu}", id);
+    PAGE_CHECK(call(socket_path, "voice_history_entry", args,
+                    response, sizeof(response)) == 0);
+    PAGE_CHECK(json_valid(response));
+    PAGE_CHECK(strstr(
+        response,
+        "\"steps\":{\"wake_ms\":0,\"capture_start_ms\":5,"
+        "\"speech_start_ms\":120,\"end_of_speech_ms\":900,"
+        "\"transcript_ms\":950,\"assistant_start_ms\":1000,"
+        "\"assistant_end_ms\":2000,\"first_reply_audio_ms\":2100,"
+        "\"end_of_playback_ms\":4000}") != NULL);
+    PAGE_CHECK(strstr(response,
+                     "\"wake\":{\"word\":\"okay_nabu\",\"score\":0.973,"
+                     "\"cutoff\":null,\"playback_active\":true,"
+                     "\"pre_roll_ms\":40}") != NULL);
+    PAGE_CHECK(strstr(
+        response,
+        "\"home_assistant\":{\"conversation_id\":\"ha-turn-1\","
+        "\"continue_conversation\":true,\"streamed_reply\":true,"
+        "\"error_code\":null}") != NULL);
+    PAGE_CHECK(strstr(response, "\"error\":null") != NULL);
+
+    /* A follow-up with an explicit null score and cutoff, HA's error code, and
+       no measured steps: every reading stays null. */
+    snprintf(args, sizeof(args),
+             "{\"generation\":%llu,\"ha_conversation\":\"ha-turn-1\","
+             "\"continued\":1,\"status\":\"assistant_failed\","
+             "\"transcript\":\"and the hallway?\","
+             "\"wake_score\":null,\"wake_cutoff\":null,"
+             "\"ha_error_code\":\"timeout\"}",
+             generation);
+    PAGE_CHECK(call(socket_path, "voice_log_report", args,
+                    response, sizeof(response)) == 0);
+    id = json_u64_at(response, "id", 0);
+    PAGE_CHECK(id != ULLONG_MAX && id != 0);
+    snprintf(args, sizeof(args), "{\"id\":%llu}", id);
+    PAGE_CHECK(call(socket_path, "voice_history_entry", args,
+                    response, sizeof(response)) == 0);
+    PAGE_CHECK(json_valid(response));
+    PAGE_CHECK(strstr(response, "\"kind\":\"follow_up\"") != NULL);
+    PAGE_CHECK(json_u64_at(response, "turn_index", 0) == 1);
+    PAGE_CHECK(strstr(response,
+                     "\"steps\":{\"wake_ms\":null,\"capture_start_ms\":null,")
+               != NULL);
+    PAGE_CHECK(strstr(response, "\"end_of_playback_ms\":null") != NULL);
+    PAGE_CHECK(strstr(response,
+                     "\"wake\":{\"word\":null,\"score\":null,"
+                     "\"cutoff\":null,\"playback_active\":false,"
+                     "\"pre_roll_ms\":null}") != NULL);
+    PAGE_CHECK(strstr(
+        response,
+        "\"home_assistant\":{\"conversation_id\":\"ha-turn-1\","
+        "\"continue_conversation\":false,\"streamed_reply\":false,"
+        "\"error_code\":\"timeout\"}") != NULL);
+    PAGE_CHECK(strstr(response, "\"status\":\"assistant_failed\"") != NULL);
+    PAGE_CHECK(strstr(response, "\"error\":null") == NULL);
+    return 0;
+}
+
 /* A turn is refused while the previous reply is still playing, so retry briefly. */
 static int respond_when_idle(const char *socket_path, const char *text,
                              char *response, size_t size)
@@ -415,6 +530,7 @@ int main(void)
     char body_path[256];
     char persisted_history[LE_ADAPTER_MSG_MAX];
     char response[LE_ADAPTER_MSG_MAX];
+    char entry_args[64];
     struct stat status;
     struct timespec delay = {0, 10000000L};
     pid_t child = -1;
@@ -648,18 +764,68 @@ int main(void)
     CHECK(count_occurrences(response,
                            "\"transcript_preview\":\"mock transcription\"") ==
           2);
-    /* The follow-up turn begins without a new wake, so only the wake turn
-       carries the mock's first-stage score. */
-    CHECK(count_occurrences(response, "\"first_stage\":0.800") == 1);
-    CHECK(count_occurrences(response, "\"wake_ms\":0") == 2);
-    /* Page order is newest first: the wake turn is the second record. */
-    CHECK(json_u64_at(response, "end_of_speech_ms", 1) != ULLONG_MAX);
+    /* A page record is the summary form: steps, the wake that opened the turn
+       and the Home Assistant side belong to the per-record entry only. */
+    CHECK(strstr(response, "\"steps\":") == NULL);
+    CHECK(strstr(response, "\"wake\":") == NULL);
+    CHECK(strstr(response, "\"home_assistant\":") == NULL);
+    CHECK(strstr(response, "\"wake_ms\":") == NULL);
+    CHECK(strstr(response, "\"end_of_speech_ms\":") == NULL);
     {
         unsigned long long conversation =
             json_u64_at(response, "conversation_id", 0);
 
         CHECK(conversation != ULLONG_MAX && conversation != 0);
         CHECK(json_u64_at(response, "conversation_id", 1) == conversation);
+    }
+    /*
+     * Page order is newest first: record 0 is the follow-up and record 1 the
+     * wake turn. The follow-up begins without a wake of its own, so its wake
+     * readings are null, and the local path has no Home Assistant side.
+     */
+    {
+        unsigned long long ids[2];
+        unsigned record;
+
+        for (record = 0; record < 2; ++record) {
+            ids[record] = json_u64_at(response, "id", record);
+            CHECK(ids[record] != ULLONG_MAX && ids[record] != 0);
+        }
+        snprintf(entry_args, sizeof(entry_args), "{\"id\":%llu}", ids[0]);
+        CHECK(call(socket_path, "voice_history_entry", entry_args,
+                   response, sizeof(response)) == 0);
+        CHECK(json_valid(response));
+        CHECK(strstr(response, "\"kind\":\"follow_up\"") != NULL);
+        CHECK(strstr(response,
+                     "\"wake\":{\"word\":null,\"score\":null,"
+                     "\"cutoff\":null,\"playback_active\":false,"
+                     "\"pre_roll_ms\":0}") != NULL);
+        CHECK(strstr(response, "\"home_assistant\":null") != NULL);
+        CHECK(strstr(response, "\"capture_start_ms\":0") != NULL);
+        CHECK(strstr(response, "\"speech_start_ms\":null") != NULL);
+        snprintf(entry_args, sizeof(entry_args), "{\"id\":%llu}", ids[1]);
+        CHECK(call(socket_path, "voice_history_entry", entry_args,
+                   response, sizeof(response)) == 0);
+        CHECK(json_valid(response));
+        CHECK(strstr(response, "\"kind\":\"wake\"") != NULL);
+        CHECK(strstr(response,
+                     "\"wake\":{\"word\":\"mock\",\"score\":0.800,"
+                     "\"cutoff\":0.620,\"playback_active\":false,"
+                     "\"pre_roll_ms\":0}") != NULL);
+        CHECK(strstr(response, "\"home_assistant\":null") != NULL);
+        CHECK(strstr(response, "\"capture_start_ms\":0") != NULL);
+        CHECK(strstr(response, "\"speech_start_ms\":null") != NULL);
+        /* A local turn that reached the model measured both ends of the
+           request, and the end never precedes the start. */
+        {
+            unsigned long long start =
+                json_u64_at(response, "assistant_start_ms", 0);
+            unsigned long long end =
+                json_u64_at(response, "assistant_end_ms", 0);
+
+            CHECK(start != ULLONG_MAX && end != ULLONG_MAX);
+            CHECK(start <= end);
+        }
     }
     kill(child, SIGTERM);
     CHECK(waitpid(child, NULL, 0) == child);
@@ -737,6 +903,8 @@ int main(void)
     puts("agentd: voice log pages 50 turns inside the adapter envelope: ok");
     CHECK(test_voice_log_empty_conversation(socket_path) == 0);
     puts("agentd: voice log accepts an HA turn before its conversation: ok");
+    CHECK(test_voice_log_home_assistant(socket_path) == 0);
+    puts("agentd: voice log entry carries steps, wake and the HA turn: ok");
     CHECK(call(
               socket_path, "configure",
               "{\"provider\":\"openai-compatible\",\"enabled\":true,"

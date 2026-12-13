@@ -886,6 +886,9 @@ static void *capture_worker(void *opaque)
             wake.detection_sample = sample;
             wake.detected_ms = monotonic_milliseconds();
             wake.score = json_float(line, "score", &found);
+            wake.score_reported = found;
+            wake.cutoff = json_float(line, "cutoff", &found);
+            wake.cutoff_reported = found;
             wake.vad_score = json_float(line, "vad_score", &found);
             {
                 int playback_active = 0;

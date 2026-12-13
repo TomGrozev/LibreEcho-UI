@@ -42,6 +42,11 @@ def voice_log_page(socket, offset=0):
     return call(socket, "voice_history", {"offset": offset})
 
 
+def voice_log_entry(socket, record_id):
+    """Return one detail entry: full text, the nine steps and the wake."""
+    return call(socket, "voice_history_entry", {"id": record_id})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--socket", required=True)

@@ -132,6 +132,37 @@ int main(void)
     CHECK(call(socket_path, "voice_log_report", report,
                response, sizeof(response)) == 0);
     CHECK(strstr(response, "\"id\":") != NULL);
+    /* The entry carries the Home Assistant side of the turn; every reading
+       the report did not carry stays null, never 0. */
+    {
+        const char *value = strstr(response, "\"id\":");
+        unsigned long long id;
+        char entry_args[64];
+
+        CHECK(value != NULL);
+        id = strtoull(value + 5, NULL, 10);
+        CHECK(id > 0);
+        snprintf(entry_args, sizeof(entry_args), "{\"id\":%llu}", id);
+        CHECK(call(socket_path, "voice_history_entry", entry_args,
+                   response, sizeof(response)) == 0);
+        CHECK(strstr(response, "\"path\":\"home_assistant\"") != NULL);
+        CHECK(strstr(response,
+                     "\"steps\":{\"wake_ms\":null,"
+                     "\"capture_start_ms\":null,\"speech_start_ms\":null,"
+                     "\"end_of_speech_ms\":null,\"transcript_ms\":null,"
+                     "\"assistant_start_ms\":null,\"assistant_end_ms\":null,"
+                     "\"first_reply_audio_ms\":null,"
+                     "\"end_of_playback_ms\":null}") != NULL);
+        CHECK(strstr(response,
+                     "\"wake\":{\"word\":null,\"score\":null,"
+                     "\"cutoff\":null,\"playback_active\":false,"
+                     "\"pre_roll_ms\":null}") != NULL);
+        CHECK(strstr(
+            response,
+            "\"home_assistant\":{\"conversation_id\":\"conversation-1\","
+            "\"continue_conversation\":false,\"streamed_reply\":false,"
+            "\"error_code\":null}") != NULL);
+    }
 
     CHECK(call(socket_path, "voice_history", NULL,
                response, sizeof(response)) == 0);

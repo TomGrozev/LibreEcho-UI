@@ -72,6 +72,15 @@ for attribute in ("voice-log-path", "voice-log-status", "voice-log-wakes"):
 assert "wakes=all" in source
 assert "voice-keep-audio" not in source
 
+voice_log = source[source.index("/* Voice log (#48)"):source.index("async function voiceLogPage(")]
+row = voice_log[voice_log.index("function voiceLogRowHtml("):voice_log.index("function voiceLogBindRows(")]
+assert "turn.steps" not in row and "turn.wake" not in row
+# Every timeline time goes through one formatter that keeps the exact ms in a title.
+assert '<span class="voice-time" title="${ms} ms">' in voice_log
+for step in ("wake_ms", "capture_start_ms", "speech_start_ms", "end_of_speech_ms", "transcript_ms",
+             "assistant_start_ms", "assistant_end_ms", "first_reply_audio_ms", "end_of_playback_ms"):
+    assert f"['{step}'," in voice_log, f"timeline is missing {step}"
+
 # Privacy owns the Keep audio switch, reads its state through the same route
 # and links to the Voice log.
 privacy = pathlib.Path("web/js/privacy-ui.js").read_text(encoding="utf-8")
